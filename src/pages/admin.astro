@@ -47,7 +47,7 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 
 /* -------------------------------------------------------------- buttons */
 .ad-btn {
-  font: inherit; font-size: 0.875rem; line-height: 1.2;
+  font: inherit; font-size: 0.875rem; line-height: 1.2; white-space: nowrap;
   padding: 0.5rem 0.85rem; border-radius: 0.4rem; cursor: pointer;
   border: 1px solid var(--sl-color-hairline-light);
   background: transparent; color: var(--vw-ink);
@@ -95,7 +95,14 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 .ad-editor-head { display: flex; align-items: center; gap: 1rem; }
 .ad-path { font-family: var(--vw-font-mono); font-size: 0.8rem; color: var(--vw-ink-3); }
 .ad-editor-head .ad-btn { margin-left: auto; }
-.ad-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) 7rem; gap: 0.6rem; }
+.ad-fields {
+  display: grid; gap: 0.6rem;
+  grid-template-columns: minmax(0, 1fr) 7rem;
+  grid-template-areas: 'title order' 'desc desc';
+}
+.ad-field.title { grid-area: title; }
+.ad-field.order { grid-area: order; }
+.ad-field.span { grid-area: desc; }
 .ad-field { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--vw-ink-3); }
 input, textarea {
   font: inherit; font-size: 0.875rem; color: var(--vw-ink);
@@ -131,6 +138,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--vw-accent); box
 .ad-preview th, .ad-preview td { border: 1px solid var(--sl-color-hairline-light); padding: 0.4rem 0.6rem; text-align: left; }
 .ad-actions { display: flex; align-items: center; gap: 0.5rem; }
 .ad-status { margin-left: auto; font-size: 0.8125rem; color: var(--vw-ink-3); }
+#status-global { margin: 0; padding: 0 0.8rem 0.6rem; }
 .ad-status.is-ok { color: var(--sl-color-text-accent); }
 .ad-status.is-warn { color: #d8a94a; }
 .ad-status.is-err { color: #e0746c; }

@@ -338,16 +338,15 @@ footer .meta {
   overflow-wrap: anywhere;
 }
 
-/* code blocks read as a hairline box in the site palette, not a foreign slab */
+/* code blocks: the site surface and a hairline, set through Expressive Code's
+   own theme variables so long code lines still scroll normally */
 .expressive-code {
-  --code-background: var(--vw-surface);
-  --code-border-color: var(--sl-color-hairline-light);
-  --code-border-radius: var(--vw-radius);
-}
-
-/* inset shadow instead of a border: no layout shift on long code lines */
-.expressive-code pre {
-  box-shadow: inset 0 0 0 1px var(--sl-color-hairline-light);
+  --ec-codeBg: var(--vw-surface);
+  --ec-brdCol: var(--sl-color-hairline-light);
+  --ec-brdRad: var(--vw-radius);
+  --ec-codePadBlk: 0.8rem;
+  --ec-sbThumbCol: var(--vw-line);
+  --ec-sbThumbHoverCol: var(--vw-ink-3);
 }
 
 /* a brighter lead paragraph under every page title */

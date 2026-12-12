@@ -137,7 +137,7 @@ export function start(config: ConsoleConfig) {
   let filter = '';
 
   const setStatus = (kind: 'ok' | 'warn' | 'err' | 'idle', text: string, href?: string) => {
-    const bar = document.getElementById('status');
+    const bar = document.getElementById('status') ?? document.getElementById('status-global');
     if (!bar) return;
     bar.className = 'ad-status is-' + kind;
     bar.innerHTML = href
@@ -231,6 +231,7 @@ export function start(config: ConsoleConfig) {
       '<button id="refresh" class="ad-btn ghost small">Reload list</button>' +
       '<button id="signout" class="ad-btn ghost small">Sign out</button>' +
       '</div>' +
+      '<div id="status-global" class="ad-status is-idle"></div>' +
       '</aside>' +
       '<section id="editor" class="ad-editor"><div class="ad-empty">Pick a page, or create one.</div></section>' +
       '</div>';
@@ -300,7 +301,12 @@ export function start(config: ConsoleConfig) {
           .map((file) => {
             const rel = file.path.slice(config.contentRoot.length + 1);
             const active = page?.path === file.path ? ' is-active' : '';
-            const label = rel.replace(/\.mdx?$/, '').replace(/\//g, ' / ');
+            const label = rel
+              .replace(/\.mdx?$/, '')
+              .split('/')
+              .pop()!
+              .replace(/[-_]+/g, ' ')
+              .replace(/^./, (c) => c.toUpperCase());
             return '<button class="ad-file' + active + '" data-path="' + enc(file.path) + '">' + enc(label) + '</button>';
           })
           .join('');
@@ -346,9 +352,9 @@ export function start(config: ConsoleConfig) {
       '<a class="ad-btn ghost small" href="' + enc(livePath) + '" target="_blank" rel="noreferrer">View live</a>' +
       '</div>' +
       '<div class="ad-fields">' +
-      '<label class="ad-field"><span>Title</span><input id="f-title" value="' + enc(fieldValue(doc, 'title')) + '"></label>' +
-      '<label class="ad-field wide"><span>Description</span><input id="f-desc" maxlength="160" value="' + enc(fieldValue(doc, 'description')) + '"></label>' +
-      '<label class="ad-field narrow"><span>Sidebar order</span><input id="f-order" type="number" value="' + enc(String(doc.getIn(['sidebar', 'order']) ?? '')) + '"></label>' +
+      '<label class="ad-field title"><span>Title</span><input id="f-title" value="' + enc(fieldValue(doc, 'title')) + '"></label>' +
+      '<label class="ad-field span"><span>Description</span><textarea id="f-desc" rows="2" maxlength="160">' + enc(fieldValue(doc, 'description')) + '</textarea></label>' +
+      '<label class="ad-field order"><span>Order</span><input id="f-order" type="number" value="' + enc(String(doc.getIn(['sidebar', 'order']) ?? '')) + '"></label>' +
       '</div>' +
       '<div class="ad-tabs">' +
       '<button id="tab-write" class="ad-tab is-active">Markdown</button>' +
