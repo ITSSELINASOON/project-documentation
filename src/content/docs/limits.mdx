@@ -1,0 +1,122 @@
+---
+title: Limits, errors and gotchas
+description: The hard limits of the format, every error the module raises, and the behaviours that surprise people.
+sidebar:
+  order: 31
+---
+## Hard limits
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Block IDs | `1` to `65,535` | Stored as unsigned 16-bit; `0` is air |
+| Chunk edge | `1` to `32` blocks | The row bitmasks and export format assume 32 |
+| Blocks per chunk | `32,768` | `32³` |
+| `chunk.Data` size | exactly `65,536` bytes | `32,768 × 2` |
+| Chunk coordinates | `-32,768` to `32,767` | The hash packs three coordinates with a 32,768 offset |
+| World extent | ≈ ±1,048,576 blocks / ±4,194,304 studs | Derived from the chunk coordinate range |
+| Metadata in an export | `255` bytes per cuboid | Its length is stored in one byte |
+| Export compression | zstd level 22 | Fixed in `ExportChunks` |
+
+The chunk coordinate limit is the one that bites eventually: it is far beyond any playable world, but if you generate
+procedural coordinates without bounds you will silently alias chunks near the edge of the range.
+
+## Errors the module raises
+
+| Message | Raised by | Cause |
+| --- | --- | --- |
+| `World already exists.` | `VoxelWorld.new` | That name is already registered in this environment |
+| `No id detected.` | `VoxelWorld.new` | A catalog record has no `Id` |
+| `Block does not exist.` | Any API taking a reference | Unknown block name or Id. Also raised by `DrawVoxelCircle` / `DrawVoxelSphere` when you pass `0` |
+| `Invalid mode` | `createQueryInfo`, `QueryChunks` | Unknown query mode string |
+| `Missing query info.` | `QueryChunks` | `queryInfo` was `nil` |
+| `Invalid voxels data` | `BulkReadVoxel`, `BulkWriteVoxel` | A coordinate list length is not a multiple of 3 |
+| `Invalid groupMetadata data` | `BulkWriteVoxel` | A group `Reference` length is not a multiple of 3 |
+| `Invalid uniqueMetadata data` | `BulkWriteVoxel` | The flat list length is not a multiple of 4 |
+| `Attempt to change a read-only table.` | Assigning a new field on a world | Worlds reject new keys |
+| `No folder found. VoxelWorld deleted before` | `Destroy` (warning) | The Terrain folder was already gone |
+
+`getmetatable(world)` returns the string `"This metatable is locked."`, not a table. That is intentional; do not rely on
+inspecting the metatable.
+
+## Gotchas
+
+### A read of `0` does not tell you whether the chunk exists
+
+`ReadVoxel` returns `0` for air **and** for a chunk that does not exist. If the difference matters, check first:
+
+```lua
+local exists = world.Chunks:Peek(x // 32, y // 32, z // 32) ~= nil
+```
+
+### `WriteWithXYZ` has no bounds check
+
+It takes chunk-relative coordinates `0..31`. A coordinate outside that range writes the wrong cell, or errors later
+when the byte offset leaves the buffer. Use the World methods unless you are certain of the local coordinate.
+
+### `Chunks:Set` trusts you
+
+It does not validate the buffer size, does not copy, and does not mark the chunk dirty. A short buffer is accepted and
+fails at read time; a buffer you keep mutating changes the world.
+
+### Which functions accept `0` as "erase"
+
+| Function | Erase with |
+| --- | --- |
+| `WriteVoxel` | `nil` |
+| `BulkWriteVoxel` | `nil` value or the key `0` |
+| `DrawVoxelCuboid` | `nil` or `0` |
+| `DrawVoxelCircle` | `nil` only — `0` raises `Block does not exist.` |
+| `DrawVoxelSphere` | `nil` only — `0` raises `Block does not exist.` |
+
+### Metadata disappears with its block
+
+Erasing a block, or writing a different block over it, drops the metadata. Writing the **same** block with new metadata
+does update it. Air never keeps metadata, including when metadata is applied after block writes in `BulkWriteVoxel`.
+
+### Metaproperties are not exported
+
+`ExportChunks` writes coordinates, block Ids and per-cuboid metadata only. If your client or your save file needs
+metaproperties, send and store them separately.
+
+### Queries return live chunks
+
+`QueryChunks` does not copy. Mutating a returned chunk's `Data` directly changes the world, and does not mark it dirty.
+Use the World methods so the dirty queue stays correct.
+
+### `createQueryInfo("All")` is not frozen
+
+Every other descriptor is frozen. Mutating an `All` descriptor works, and is not something to depend on.
+
+### `from` is typed as non-nil but can return `nil`
+
+`VoxelWorld.from` is annotated `-> World` but returns `nil` for an unknown name. Under `--!strict` the type checker
+will not warn you, so guard it yourself.
+
+### Writes never render
+
+A write changes data and queues the chunk. Nothing appears until a renderer pops the queue. If the world looks frozen,
+check that `renderer:Process` is actually running.
+
+### `ChunkRenderer.Reconcile` keys are part of the contract
+
+If you rename Parts or store something other than the cuboid key in `partMap`, reconciliation stops reusing parts and you
+get a full rebuild every edit.
+
+## Performance notes
+
+| Situation | Guidance |
+| --- | --- |
+| Writing many blocks | Prefer `BulkWriteVoxel` or the shape functions over loops of `WriteVoxel` |
+| Reading many blocks | Prefer `BulkReadVoxel`; group coordinates that share a chunk |
+| Reading one block repeatedly in the same chunk | Keep the chunk from `Peek` and read `chunk.Data` yourself |
+| Querying every frame | Query results allocate a table; reuse the chunks, not the table |
+| Rendering a large load | Spread `Process` across frames with a 2–5 ms budget, or mesh in actors |
+| Raycasting per frame | Skip the cast when the camera and cursor did not move |
+| Mostly-empty chunks | The block filters skip empty 32-bit pairs, so they are cheaper than they look |
+
+## Compatibility
+
+- Requires current Luau: if-then-else expressions, string interpolation, `buffer`, `vector`,
+  `setmetatable<>` types, `keyof<>`, `read`/`write` property modifiers.
+- Client and server must agree on `UnitConfiguration` and on the block catalog.
+- Saved chunks are only valid for the scale and catalog they were written with. Store both beside your save data.

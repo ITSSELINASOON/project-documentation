@@ -1,0 +1,90 @@
+---
+title: Voxel World
+description: A chunked voxel data layer for Roblox — store, edit, query, raycast, mesh and export block worlds.
+sidebar:
+  order: 2
+  label: "Overview"
+---
+`VoxelWorld` is the data layer of a voxel engine. It stores blocks in chunks, edits them, searches them, casts rays at
+them, meshes them and packs whole chunks for the network or for storage. It never creates a Part by itself: rendering is
+a separate step that reads what the data layer produced (see [Rendering](../guides/rendering/)).
+
+Nothing in the module assumes a game genre. It is a container for block data with fast reads, fast writes and cheap
+spatial queries — the world you build on top of it is yours.
+
+## What you can do with it
+
+- **Read and write single blocks** by world block coordinate, with optional per-block metadata.
+- **Read and write in bulk**, packing thousands of coordinates into one call.
+- **Draw shapes** — cuboids, circles and spheres, filled or hollow, optionally rotated.
+- **Raycast voxel data** to find the block under a camera ray and which face it was hit from.
+- **Query chunks** by radius, by player position, by region, by neighbour, by chunk metaproperties or with your own
+  callback, then narrow the result with block-count and block-type filters.
+- **Mesh a chunk** into greedy cuboids, and **export** chunks as compressed buffers for remotes or DataStores.
+- **Tag whole chunks** with metaproperties, such as a biome name, and query by them.
+
+## The modules
+
+The system is four ModuleScripts plus your block catalog. Only `VoxelWorld` is required to use the data layer; the
+others are required by it or by the renderer.
+
+| Module | Role | Require it directly? |
+| --- | --- | --- |
+| `VoxelWorld` | The data layer and its public API | Yes — this is the entry point |
+| `Types` | Type declarations for autocomplete and `--!strict` | Only for type annotations |
+| `UnitConfiguration` | Shared scale and interaction constants | Yes, for coordinate maths in your own code |
+| `ChunkRenderer` | Turns meshed chunks into Parts | Yes, if you render |
+| `BlocksCollection/Overworld` | Your block catalog (name to Id and custom fields) | Yes, to create a world |
+
+`VoxelWorld` is a ModuleScript with children, so it is both the entry point and the folder that keeps everything
+together:
+
+```text
+ReplicatedStorage
+└─ VoxelWorld            ModuleScript — require this
+   ├─ Types              ModuleScript
+   ├─ UnitConfiguration  ModuleScript
+   ├─ ChunkRenderer      ModuleScript
+   └─ BlocksCollection   Folder
+      └─ Overworld       ModuleScript — your block catalog
+```
+
+## At a glance
+
+| Setting | Value | Defined in |
+| --- | --- | --- |
+| Block edge | 4 studs | `Unit.BlockScale` |
+| Chunk edge | 32 blocks | `Unit.ChunkScaleInBlock` |
+| Chunk edge | 128 studs | `Unit.ChunkScaleInStuds` |
+| Blocks per chunk | 32,768 | `32³` |
+| Block ID storage | unsigned 16-bit | `chunk.Data` |
+| Raw ID buffer per chunk | 65,536 bytes | `32,768 × 2` |
+| Air | `0` | — |
+| Usable block IDs | `1` to `65,535` | — |
+| Metadata | per block, sparse, `buffer` | `chunk.Metadata` |
+| Metaproperties | per chunk, any Luau value | `chunk.Metaproperties` |
+| Export compression | zstd, level 22 | `ExportChunks` |
+
+## How data moves
+
+The server is authoritative. A typical setup looks like this:
+
+1. **Server** creates its world and edits it. Edits mark chunks dirty.
+2. Server **exports** chunks (`ExportChunks`) and sends the compressed buffers to clients.
+3. **Client** decodes each buffer into a flat chunk and a cuboid list, then installs the chunk with
+   `world.Chunks:Set` and builds a Model from the cuboid list.
+4. Client edits are **predicted** locally and sent to the server; the server validates and applies them, then tells
+   the client the final result.
+5. On the client, re-meshing of changed chunks is spread across frames by `ChunkRenderer:Process`.
+
+You do not have to follow that model — a single-player place can edit and render in the same script — but the
+[client and server guide](../guides/client-server/) explains this one end to end.
+
+## Where to go next
+
+- **New here?** [Getting started](../getting-started/) builds a working world in six short steps.
+- **Learn the rules first.** [Core concepts](../concepts/) explains block coordinates, studs, chunks, metadata and the
+  dirty queue — everything the reference pages assume.
+- **Looking up a method?** [API reference](../api/module/) starts with the module table, then the World methods, the
+  chunk store, the renderer and the types.
+- **Just want code?** [Recipes](../recipes/) has copy-paste answers for common tasks.

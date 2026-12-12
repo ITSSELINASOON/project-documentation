@@ -1,0 +1,135 @@
+---
+title: Configuration
+description: Every value in UnitConfiguration — scales, placement offsets, coordinate helpers and interaction limits.
+sidebar:
+  order: 5
+---
+`UnitConfiguration` is the one place for values shared between the client and the server, so a block-reach change only
+needs one edit. Require it directly:
+
+```lua
+local Unit = require(ReplicatedStorage.VoxelWorld.UnitConfiguration)
+```
+
+The same table is also exposed as `VoxelWorld.Unit`, from the main module.
+
+The table is **frozen** — assigning to `Unit.BlockScale` raises an error. Change the source values if you need
+different scales, and change them on both sides.
+
+## Scale constants
+
+| Field | Current value | Meaning |
+| --- | --- | --- |
+| `Unit.BlockScale` | `4` | Studs per block edge |
+| `Unit.ChunkScaleInBlock` | `32` | Blocks per chunk edge. Must stay between 1 and 32 |
+| `Unit.ChunkScaleInStuds` | `128` | Derived: blocks per chunk × block scale |
+| `Unit.BlockPlacementOffset` | `vector(2, 2, 2)` | Half a block — converts a block corner to its centre |
+| `Unit.ChunkPlacementOffset` | `vector(64, 64, 64)` | Half a chunk |
+| `Unit.ChunkScaleInBlockSquared` | `1,024` | Derived: `ChunkScaleInBlock ^ 2` |
+
+`ChunkScaleInBlock` is capped at **32** because the chunk storage, the row bitmasks and the export format all assume a
+chunk fits in a 32-bit row. The source comment says values above 32 cause an error.
+
+## Interaction constants
+
+These are used by the mining and placing example; they are here so the client and the server agree.
+
+| Field | Current value | Meaning |
+| --- | --- | --- |
+| `Unit.BlockReach` | `100` | Studs a block can be mined or placed from (camera ray origin to block centre) |
+| `Unit.ReachTolerance` | `10` | Extra studs the server accepts, because the player kept moving while the request travelled |
+| `Unit.MaxOriginDistance` | `game.StarterPlayer.CameraMaxZoomDistance` | Camera distance from the character before the server ignores a request |
+| `Unit.MinActionInterval` | `1 / 60` | Minimum seconds between two mine/place requests from one player |
+
+They are not used by the data layer at all. Change them only if you use the same validation rules.
+
+## Coordinate helpers
+
+All of them accept `vector` or `Vector3` (the module types this as `Coordinate`).
+
+### `Unit.ToBlocks(studs)`
+
+Studs to blocks as a float: `Unit.ToBlocks(280)` returns `70`. Use it when you want a block-space position without
+flooring.
+
+### `Unit.ToBlockPosition(worldPosition)`
+
+A stud-space position to a float block-space position:
+
+```lua
+local p = Unit.ToBlockPosition(vector.create(280, 0, 0))   -- vector(70, 0, 0)
+```
+
+### `Unit.ToChunkCoordinate(worldPosition)`
+
+The chunk coordinate containing a stud-space position, using floor division:
+
+```lua
+Unit.ToChunkCoordinate(vector.create(280, 0, 0))    -- vector(2, 0, 0)
+Unit.ToChunkCoordinate(vector.create(-1, 0, 0))     -- vector(-1, 0, 0)
+```
+
+The `+ vector.zero` in the implementation normalises `-0` to `0`, so chunk comparisons behave.
+
+### `Unit.ToChunkRelativeCoordinate(worldPosition)`
+
+Where inside its chunk a position is, in block units:
+
+```lua
+Unit.ToChunkRelativeCoordinate(vector.create(280, 0, 0))   -- vector(6, 0, 0)
+```
+
+### `Unit.ToChunkIndex(chunkRelativeCoordinate)`
+
+A chunk-relative coordinate to the flat index used by `chunk.Data` and `chunk.Metadata`:
+
+```lua
+Unit.ToChunkIndex(vector.create(6, 0, 2))   -- 6 + 2*32 + 0*1024 = 70
+```
+
+### `Unit.Inverse.ToChunkRelativeCoordinate(chunkIndex)`
+
+The inverse: flat index back to a chunk-relative coordinate.
+
+```lua
+Unit.Inverse.ToChunkRelativeCoordinate(70)   -- vector(6, 0, 2)
+```
+
+### `Unit.Inverse.ToWorldPosition(chunkRelativeCoordinate, chunkCoordinate)`
+
+Block position to a stud-space position. The result is the block's **minimum corner**, not its centre:
+
+```lua
+Unit.Inverse.ToWorldPosition(vector.create(6, 0, 2), vector.create(2, 0, 0))   -- vector(280, 0, 8)
+```
+
+Add `Unit.BlockPlacementOffset` to get the centre.
+
+## Example: placing a Part on a block
+
+```lua
+local Unit = require(ReplicatedStorage.VoxelWorld.UnitConfiguration)
+
+local function partAtBlock(x: number, y: number, z: number): Part
+    local part = Instance.new("Part")
+    part.Anchored = true
+    part.Size = Vector3.one * Unit.BlockScale
+    part.Position = Vector3.new(
+        x * Unit.BlockScale + Unit.BlockPlacementOffset.x,
+        y * Unit.BlockScale + Unit.BlockPlacementOffset.y,
+        z * Unit.BlockScale + Unit.BlockPlacementOffset.z
+    )
+    return part
+end
+```
+
+## Changing the scale
+
+If you change `BlockScale` or `ChunkScaleInBlock`:
+
+1. Change it in `UnitConfiguration` only — every module reads from there.
+2. Make sure **client and server use the same values**, or chunk boundaries will not line up and exports will decode
+   into the wrong coordinates.
+3. Re-check the export format: it stores 16-bit block IDs and packs cuboid indices with the chunk size, so
+   `ChunkScaleInBlock` must stay at or below 32.
+4. Existing saved worlds are only valid for the scale they were written with. Store the scale next to your save data.

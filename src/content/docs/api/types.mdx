@@ -1,0 +1,174 @@
+---
+title: "API: Types"
+description: Every exported type in the Types module — chunks, queries, filters, hits, meshes and the world shape.
+sidebar:
+  order: 24
+---
+`Types` holds the Luau declarations used by the module and by anything you write against it. They exist for
+autocomplete and `--!strict`; they do no work at runtime.
+
+```lua
+local Types = require(game:GetService("ReplicatedStorage").VoxelWorld.Types)
+```
+
+:::caution
+The module returns `nil` at runtime. Use `Types` **only in type positions** — `chunk: Types.Chunk`,
+`local hit: Types.RaycastHit?` — never as a value.
+:::
+
+## Storage
+
+### `Types.Chunk`
+
+One chunk of blocks.
+
+| Field | Type | Read/write | Meaning |
+| --- | --- | --- | --- |
+| `Data` | `buffer` | read-only | `u16` block Id per cell at byte `flatIndex * 2`; `0` is air |
+| `Metadata` | `{[number]: buffer}` | read-only | Sparse: only blocks carrying metadata have an entry |
+| `Hash` | `number` | read-only | This chunk's key in `ChunkSystem.DataBase` |
+| `Metaproperties` | `{[string]: any}` | read-only | Chunk-wide named values |
+| `Dirty` | `boolean` | writable | `true` while queued for re-mesh or save |
+
+`read` in the type means "do not assign the field"; the tables and buffer inside are still mutable.
+
+### `Types.ChunkSystem`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `DataBase` | `{[number]: Chunk}` | Every existing chunk, keyed by hash |
+| `DirtyQueue` | `{Chunk}` | Internal queue storage |
+| `DirtyHead`, `DirtyTail` | `number` | Internal cursors |
+| `Get` | `(self, cx, cy, cz) -> Chunk` | Get or create |
+| `Peek` | `(self, cx, cy, cz) -> Chunk?` | Get without creating |
+| `WriteWithXYZ` | `(self, chunk, x, y, z, id?, metadata?) -> ()` | Write a block inside a chunk |
+| `Set` | `(self, cx, cy, cz, data, metadata, metaproperties?) -> ()` | Install a chunk |
+| `Remove` | `(self, cx, cy, cz) -> ()` | Delete a chunk |
+| `PopDirty` | `(self) -> Chunk?` | Oldest changed chunk |
+
+See [API: chunks](../chunks/).
+
+### `Types.Meshed`
+
+The result of `MeshChunk` and of decoding an export.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `ChunkX`, `ChunkY`, `ChunkZ` | `number` | Chunk coordinates |
+| `Count` | `number` | Number of cuboids |
+| `Positions` | `{vector}` | Cuboid centre in studs |
+| `Sizes` | `{vector}` | Cuboid size in studs |
+| `Ids` | `{number}` | Block Id of each cuboid |
+| `Keys` | `{number}` | Identity of the cuboid inside its chunk |
+| `CuboidMetadata` | `{[number]: buffer}` | Sparse metadata by cuboid number |
+
+## Catalog
+
+### `Types.WorldBlocksCollection`
+
+```lua
+type WorldBlocksCollection = {
+    [string]: {
+        Id: number,        -- required, 1..65535
+        [any]: any,        -- your own fields
+    },
+}
+```
+
+The shape of the catalog passed to `VoxelWorld.new`. See [Blocks and the catalog](../../blocks/).
+
+## Queries
+
+### `Types.metaproperties`
+
+A rule map used by `ByMetaproperties`:
+
+```lua
+type metaproperties = {
+    [string]: {
+        Value: any,
+        Determinant: ((chunkValue: any, value: any) -> boolean)?,
+    },
+}
+```
+
+Without a `Determinant` the chunk's value must equal `Value`; with one, it decides. A missing property arrives as
+`nil`, which is why a rule with `Value = nil` matches chunks without the property.
+
+### Query descriptors
+
+| Type | Shape |
+| --- | --- |
+| `Types.AllQuery` | `{ Mode: "All" }` |
+| `Types.WithinRadiusQuery` | `{ Mode: "WithinRadius", WorldOrigin: vector, Radius: number, MinimumRadius: number? }` |
+| `Types.WithinPlayersRadiusQuery` | `{ Mode: "WithinPlayersRadius", Radius: number, IncludePlayers: {Player}?, ExcludePlayers: {Player}? }` |
+| `Types.NeighbouringChunksQuery` | `{ Mode: "NeighbouringChunks", ChunksList: {vector} }` |
+| `Types.ByRegionsQuery` | `{ Mode: "ByRegions", IncludeRegions: {Region}?, ExcludeRegions: {Region}? }` |
+| `Types.ByMetapropertiesQuery` | `{ Mode: "ByMetaproperties", Metaproperties: metaproperties }` |
+| `Types.CustomQuery` | `{ Mode: "Custom", Callback: (chunk: Chunk) -> boolean }` |
+| `Types.ChunksQueryInfo` | Union of all seven |
+| `Types.modeUnion` | `"All" \| "WithinRadius" \| "WithinPlayersRadius" \| "ByRegions" \| "NeighbouringChunks" \| "ByMetaproperties" \| "Custom"` |
+
+`Types.queryInfoFunction` is the type of `VoxelWorld.createQueryInfo`: one overload per mode, so the arguments are
+checked against the mode string you pass.
+
+### `Types.ChunkFilterInfo`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `MinimumBlockCount` | `number?` | At least this many non-air blocks |
+| `MaximumBlockCount` | `number?` | At most this many non-air blocks |
+| `ExcludeContainingBlocks` | `{string}?` | Drop chunks containing any of these blocks |
+| `IncludeContainingBlocks` | `{string}?` | Keep chunks containing at least one of these blocks |
+| `ReviewCallback` | `((chunk: Chunk) -> boolean)?` | Runs last, on chunks that passed everything else |
+
+## Results
+
+### `Types.RaycastHit`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `ChunkX`, `ChunkY`, `ChunkZ` | `number` | Chunk of the hit block |
+| `LocalRelativeX`, `LocalRelativeY`, `LocalRelativeZ` | `number` | Block position inside the chunk (`0..31`) |
+| `WorldPosition` | `vector` | Centre of the hit block in studs |
+| `BlockId` | `number` | Block Id that was hit |
+| `Metadata` | `buffer?` | Metadata of the hit block |
+| `Normal` | `vector` | Unit vector out of the face the ray entered; `vector.zero` if the ray started inside |
+
+### `Types.Region`
+
+```lua
+type Region = {
+    CFrame: CFrame,
+    Size: vector | Vector3,
+}
+```
+
+An axis-aligned box in studs for `ByRegions`. Only the position is read from the `CFrame`; rotation is ignored.
+
+## The world
+
+### `Types.World`
+
+The full object. In practice you will use the narrower pieces:
+
+| Field | Type |
+| --- | --- |
+| `Name` | `string` |
+| `BlocksCollection` | generic, the catalog you passed |
+| `ReferenceId` | `{[string]: number}` (frozen) |
+| `CrossReferenceId` | `{[number]: string}` (frozen) |
+| `Chunks` | `ChunkSystem` |
+
+plus every method documented in [API: World](../world/).
+
+It is generic over the catalog type, so `world.BlocksCollection.Stone.MaxHealth` autocompletes if you keep the
+catalog's inferred literal type — which `VoxelWorld.new` preserves:
+
+```lua
+local Blocks = {
+    Stone = { Id = 1, MaxHealth = 100 },
+}
+local world = VoxelWorld.new("Overworld", Blocks)
+print(world.BlocksCollection.Stone.MaxHealth)   -- 100, and typed
+```

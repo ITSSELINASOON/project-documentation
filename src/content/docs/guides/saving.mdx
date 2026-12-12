@@ -1,0 +1,218 @@
+---
+title: Saving and loading
+description: The exact export buffer format, how to decode it, and how to install a chunk back into a world.
+sidebar:
+  order: 14
+---
+`world:ExportChunks(chunks)` turns chunks into compressed buffers. The same bytes go over a RemoteEvent or into a
+DataStore. The module has **no built-in decoder** — the format is small and documented here, and
+`ClientEXAMPLE.WorkerTemplate` contains a reference implementation.
+
+## Exporting
+
+```lua
+local all = world:QueryChunks({ VoxelWorld.createQueryInfo("All") })
+local snapshots = world:ExportChunks(all)   -- {buffer}
+
+for _, compressed in snapshots do
+    -- send, store, or write it
+end
+```
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `chunks` | `{[number]: Chunk}` | Chunks keyed by hash — the shape `QueryChunks` returns and `world.Chunks.DataBase` has |
+
+Returns an **array** of compressed buffers, one per input chunk. Array order is not guaranteed because the input is a
+hash-keyed table.
+
+### What is in a snapshot
+
+| Included | Not included |
+| --- | --- |
+| Chunk coordinates | Chunk **metaproperties** |
+| Every block Id | The **world name** |
+| Per-cuboid metadata | The **block catalog** (names, Ids, custom fields) |
+| | Which block Ids are valid |
+
+So a snapshot is only meaningful together with the catalog that produced it. Store the catalog (or a version tag) beside
+your saves.
+
+## The format
+
+Each buffer from `ExportChunks` is **zstd-compressed at level 22**, produced by
+`EncodingService:CompressBuffer` with `Enum.CompressionAlgorithm.Zstd`. Decompress it first:
+
+```lua
+local raw = EncodingService:DecompressBuffer(compressed, Enum.CompressionAlgorithm.Zstd)
+```
+
+The decompressed buffer is:
+
+### Header — 9 bytes
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0` | 2 | Chunk X, signed 16-bit (`readi16`) |
+| `2` | 2 | Chunk Y, signed 16-bit |
+| `4` | 2 | Chunk Z, signed 16-bit |
+| `6` | 3 | Byte offset where the metadata section starts (24-bit, `readbits(raw, 48, 24)`) |
+
+### Cuboid section — offset `9` to metadata start
+
+A sequence of cuboid records, each one of two shapes:
+
+| Shape | Size | Layout |
+| --- | --- | --- |
+| Single block | 4 bytes | `u16 first \| 32768`, then `u16 id` |
+| Run | 6 bytes | `u16 first`, `u16 last`, `u16 id` |
+
+`first` and `last` are **flat indices** into the chunk, and a run covers a rectangular box from `first` to `last`
+whose sides are `32`, `1024` and `32` strides. Decode them the same way as the chunk layout:
+
+```lua
+local first = buffer.readu16(raw, cursor)
+local last, id
+if bit32.band(first, 32768) ~= 0 then
+    first = bit32.bxor(first, 32768)     -- clear the single-block flag
+    last = first
+    id = buffer.readu16(raw, cursor + 2)
+    cursor += 4
+else
+    last = buffer.readu16(raw, cursor + 2)
+    id = buffer.readu16(raw, cursor + 4)
+    cursor += 6
+end
+
+local x0, y0, z0 = first % 32, first // 1024, (first // 32) % 32
+local x1, y1, z1 = last % 32, last // 1024, (last // 32) % 32
+```
+
+The `32768` flag is the chunk's block count (`32 ^ 3`), i.e. the high bit of a `u16`, so a solo record can never be
+confused with a run.
+
+### Metadata section — metadata start to the end
+
+Each entry:
+
+| Size | Field |
+| --- | --- |
+| 2 | Flat index of the cuboid's **first** block |
+| 1 | Length of the metadata in bytes (max `255`) |
+| `length` | The metadata bytes |
+
+Metadata is attached per **cuboid**, and applies to every block in it. A metadata buffer longer than 255 bytes cannot be
+represented — clamp or redesign before exporting.
+
+## Decoding into a loadable chunk
+
+```lua
+type DecodedChunk = {
+    ChunkX: number, ChunkY: number, ChunkZ: number,
+    Data: buffer,
+    Metadata: {[number]: buffer},
+}
+
+local function decode(compressed: buffer): DecodedChunk
+    local raw = EncodingService:DecompressBuffer(compressed, Enum.CompressionAlgorithm.Zstd)
+    local rawLength = buffer.len(raw)
+    local cx, cy, cz = buffer.readi16(raw, 0), buffer.readi16(raw, 2), buffer.readi16(raw, 4)
+    local metadataStart = buffer.readbits(raw, 48, 24)
+
+    -- metadata: [first flat index of the cuboid] = buffer
+    local byStart = {}
+    local entry = metadataStart
+    while entry < rawLength do
+        local length = buffer.readu8(raw, entry + 2)
+        local meta = buffer.create(length)
+        buffer.copy(meta, 0, raw, entry + 3, length)
+        byStart[buffer.readu16(raw, entry)] = meta
+        entry += 3 + length
+    end
+    local anyMetadata = metadataStart < rawLength
+
+    local data = buffer.create(32768 * 2)
+    local metadata = {}
+
+    local cursor = 9
+    while cursor < metadataStart do
+        local first = buffer.readu16(raw, cursor)
+        local last, id
+        if bit32.band(first, 32768) ~= 0 then
+            first = bit32.bxor(first, 32768)
+            last = first
+            id = buffer.readu16(raw, cursor + 2)
+            cursor += 4
+        else
+            last = buffer.readu16(raw, cursor + 2)
+            id = buffer.readu16(raw, cursor + 4)
+            cursor += 6
+        end
+
+        local x0, y0, z0 = first % 32, first // 1024, (first // 32) % 32
+        local x1, y1, z1 = last % 32, last // 1024, (last // 32) % 32
+        local meta = if anyMetadata then byStart[first] else nil
+
+        for y = y0, y1 do
+            for z = z0, z1 do
+                local row = (y * 32 + z) * 32
+                for x = x0, x1 do
+                    buffer.writeu16(data, (row + x) * 2, id)
+                    if meta then
+                        metadata[row + x] = meta
+                    end
+                end
+            end
+        end
+    end
+
+    return { ChunkX = cx, ChunkY = cy, ChunkZ = cz, Data = data, Metadata = metadata }
+end
+```
+
+## Installing a decoded chunk
+
+```lua
+local decoded = decode(compressed)
+world.Chunks:Set(decoded.ChunkX, decoded.ChunkY, decoded.ChunkZ, decoded.Data, decoded.Metadata)
+```
+
+`Chunks:Set(cx, cy, cz, data, metadata, metaproperties?)` replaces whatever was stored there.
+
+- The chunk is installed as **clean** — whoever built it is assumed to have meshed it. Nothing is queued.
+- `data` must be exactly `65,536` bytes (`32 ^ 3 * 2`). `Set` does **not** validate this, so a short buffer produces a
+  chunk that fails later, at read time.
+- `metadata` is keyed by flat index. Sharing one buffer across many blocks is normal and expected.
+- If you render, call `renderer:Forget(cx, cy, cz)` afterwards, or the renderer will keep updating the model it built
+  from the old data.
+
+## Saving to a DataStore
+
+A snapshot is already compressed and contains no Lua tables, so it stores cheaply:
+
+```lua
+-- save one chunk
+store:SetAsync("chunk:" .. cx .. ":" .. cy .. ":" .. cz, compressed)
+
+-- load it
+local compressed = store:GetAsync("chunk:" .. cx .. ":" .. cy .. ":" .. cz)
+if compressed then
+    local decoded = decode(compressed)
+    world.Chunks:Set(decoded.ChunkX, decoded.ChunkY, decoded.ChunkZ, decoded.Data, decoded.Metadata)
+end
+```
+
+Practical notes:
+
+- Save **per chunk**, not the whole world in one key. A single chunk is usually a few kilobytes; a whole world is not.
+- Store the coordinates with the chunk (they are inside the buffer) and your catalog version beside them.
+- Metaproperties are not in the snapshot. Save them separately and restore them with `SetChunkMetaproperty` — note that
+  this marks the chunk dirty, which is fine, but it will be re-meshed.
+
+## Round trip checklist
+
+1. Same `BlockScale` and `ChunkScaleInBlock` on both sides.
+2. Same block catalog — Ids must mean the same blocks.
+3. Decompress with `Zstd` before parsing.
+4. `Set` the chunk, then `Forget` it in the renderer.
+5. Re-apply metaproperties if you rely on them.

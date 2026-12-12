@@ -1,0 +1,136 @@
+---
+title: Reading and raycasting
+description: Read one block, read thousands in a packed buffer, and find the block under a camera ray.
+sidebar:
+  order: 11
+---
+Reads never create a chunk. Reading an unexplored area returns air and leaves the world untouched, which makes these
+functions safe to call every frame.
+
+## One block
+
+### `world:ReadVoxel(x, y, z, includeMetadata?)`
+
+```lua
+local id = world:ReadVoxel(12, 0, -3)                 -- number, 0 means air
+local id2, meta = world:ReadVoxel(12, 0, -3, true)   -- also the metadata, if any
+```
+
+| Return | Meaning |
+| --- | --- |
+| `number` | The block Id, or `0` for air **and** for "this chunk does not exist" |
+| `buffer?` | The block's metadata, only when `includeMetadata` is `true` and the block has some |
+
+Negative coordinates work correctly: the implementation uses modulo arithmetic, so `-1` lands in chunk `-1` at local
+`31`, not at local `-1`.
+
+## Thousands of blocks
+
+### `world:BulkReadVoxel(voxels, includeMetadata?)`
+
+```lua
+local ids, metadata = world:BulkReadVoxel({
+    0, 0, 0,
+    1, 0, 0,
+    2, 0, 0,
+}, true)
+
+print(buffer.readu16(ids, 0))   -- block at (0, 0, 0)
+print(buffer.readu16(ids, 2))   -- block at (1, 0, 0)
+print(buffer.readu16(ids, 4))   -- block at (2, 0, 0)
+print(metadata[1])              -- metadata of the first requested block, if any
+```
+
+- `voxels` is a **flat** list of `x, y, z` triples, in that order, in the order you want results.
+- Length must be a multiple of 3, or the call raises `Invalid voxels data`.
+- Returns a `buffer` of unsigned 16-bit Ids: cell `n` (1-based) is at byte offset `(n - 1) * 2`.
+- With `includeMetadata`, also returns a sparse table keyed by the **1-based cell number in your request**, not by block
+  coordinate and not by flat index.
+- Coordinates are not sorted or checked; the result does not depend on their order, only the speed does. Grouping
+  coordinates that share a chunk is faster, because the last chunk looked up is remembered.
+
+## Raycasting
+
+### `world:Raycast(origin, direction, distance?)`
+
+Finds the first non-air block along a ray. Coordinates are **studs** here, not blocks.
+
+```lua
+local hit = world:Raycast(vector.create(0, 50, 0), vector.create(0, -1, 0), 100)
+if hit then
+    print(hit.BlockId, hit.WorldPosition, hit.Normal)
+end
+```
+
+The two modes:
+
+| `distance` | What the `direction` must be | Effect |
+| --- | --- | --- |
+| omitted | any length | The **length of the direction is the maximum distance**, and the module normalises it |
+| given | **already normalised** | The direction is used as-is; the module does not normalise it |
+
+Mixing these up is the most common raycast bug: pass a normalised direction *with* a distance, or a
+non-normalised direction *without* one. A direction of length `0` with no distance produces an empty ray.
+
+### What you get back
+
+A frozen table, or `nil` when the ray leaves the world without hitting a block:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `ChunkX`, `ChunkY`, `ChunkZ` | `number` | Chunk coordinate of the hit block |
+| `LocalRelativeX/Y/Z` | `number` | Position of the block inside its chunk (`0` to `31`) |
+| `WorldPosition` | `vector` | **Centre of the hit block**, in studs |
+| `BlockId` | `number` | The block Id that was hit |
+| `Metadata` | `buffer?` | The block's metadata, if it has any |
+| `Normal` | `vector` | Unit vector pointing out of the face the ray entered through |
+
+`Normal` is `vector.zero` when the ray **started inside** the block — there is no face to build on in that case, so
+guard before placing.
+
+Convert the hit to a block coordinate like this:
+
+```lua
+local ChunkBlocks = Unit.ChunkScaleInBlock
+local bx = hit.ChunkX * ChunkBlocks + hit.LocalRelativeX
+local by = hit.ChunkY * ChunkBlocks + hit.LocalRelativeY
+local bz = hit.ChunkZ * ChunkBlocks + hit.LocalRelativeZ
+```
+
+### Mining and placing from a hit
+
+```lua
+-- mine the hit block
+world:WriteVoxel(bx, by, bz, nil)
+
+-- place against the face the ray hit
+local normal = hit.Normal
+if normal ~= vector.zero then
+    world:WriteVoxel(bx + normal.x, by + normal.y, bz + normal.z, "Stone")
+end
+```
+
+`Normal` points *out of* the block, so adding it steps to the empty block in front of the face — exactly where a
+placed block belongs. Because `Normal` is a unit vector on a single axis, its components are `-1`, `0` or `1` and can
+be added to integers directly.
+
+### Picking from the camera
+
+```lua
+local camera = workspace.CurrentCamera
+local mouse = UserInputService:GetMouseLocation()
+local ray = camera:ViewportPointToRay(mouse.X, mouse.Y)
+
+-- ray.Direction is a unit vector, so give Raycast the distance explicitly
+local hit = world:Raycast(ray.Origin, ray.Direction, 512)
+```
+
+`ViewportPointToRay` already returns a unit direction, so use the `distance` form. The reference client also skips the
+cast entirely while neither the camera nor the cursor moved, because a raycast per frame per player adds up.
+
+## Cheap reads
+
+- `ReadVoxel` and `BulkReadVoxel` never allocate a chunk. The cost is one `Peek` per distinct chunk.
+- Prefer `BulkReadVoxel` to a loop of `ReadVoxel` when you are reading more than a handful of blocks per frame.
+- If you need many scattered single reads, remember that each one does a chunk lookup; keeping your own small cache for
+  the current chunk is often faster than calling out repeatedly.

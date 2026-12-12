@@ -1,0 +1,134 @@
+---
+title: "API: ChunkRenderer"
+description: BuildModel, ChunkName, Reconcile and the renderer object — the optional module that turns cuboids into Parts.
+sidebar:
+  order: 23
+---
+```lua
+local ChunkRenderer = require(game:GetService("ReplicatedStorage").VoxelWorld.ChunkRenderer)
+```
+
+A sibling ModuleScript of `VoxelWorld`, next to `Types` and `UnitConfiguration`. It converts a `Meshed` chunk into
+Parts. The feature guide, including the worker path, is in [Rendering](../../guides/rendering/).
+
+It is entirely optional. Every function here is public so you can use the pieces without the renderer object.
+
+## Static functions
+
+### `ChunkRenderer.BuildModel(name, mesh)`
+
+```lua
+ChunkRenderer.BuildModel(name: string, mesh: Meshed): Model
+```
+
+Builds a complete Model from a mesh and returns it **unparented**. Parent it in one write so the DataModel sees a single
+insertion instead of one per Part:
+
+```lua
+local model = ChunkRenderer.BuildModel(ChunkRenderer.ChunkName(cx, cy, cz), mesh)
+model.Parent = workspace.Terrain.VoxelWorld_Overworld
+```
+
+Each Part is:
+
+| Property | Value |
+| --- | --- |
+| `Name` | `tostring(cuboidKey)` — the key that lets `Reconcile` reuse it |
+| `Anchored` | `true` |
+| `CanTouch` | `false` |
+| `Material` | `SmoothPlastic` |
+| `Size` | The cuboid size in studs |
+| `Position` | The cuboid centre in studs |
+| `Color` | A stable hue derived from the block Id |
+
+No textures, materials or lighting setup are applied — replace `NewPart` behaviour in your own renderer if you need more.
+
+### `ChunkRenderer.ChunkName(cx, cy, cz)`
+
+```lua
+ChunkRenderer.ChunkName(chunkX: number, chunkY: number, chunkZ: number): string
+```
+
+The canonical model name for a chunk: `"<cx>, <cy>, <cz>"`, for example `"0, 0, 0"`. Use it whenever you need the same
+name the renderer uses — for `Forget`, for `pendingEdits` keys, or for finding a model under the folder.
+
+### `ChunkRenderer.Reconcile(partMap, mesh, create, destroy)`
+
+```lua
+ChunkRenderer.Reconcile<T>(
+    partMap: {[number]: T},
+    mesh: Meshed,
+    create: (index: number) -> T,
+    destroy: (part: T) -> ()
+): (number, number)
+```
+
+Brings an existing `[cuboidKey] = object` map in line with a new mesh:
+
+- Keys that are still in the mesh: **untouched**.
+- Keys in the mesh but not the map: `create(index)` is called and the result stored.
+- Keys in the map but not the mesh: `destroy(object)` is called and the entry removed.
+
+Returns `created, destroyed`.
+
+```lua
+local created, destroyed = ChunkRenderer.Reconcile(partMap, mesh,
+    function(index: number): Part
+        local part = makePartFromCuboid(mesh, index)
+        part.Parent = model
+        return part
+    end,
+    function(part: Part)
+        part:Destroy()
+    end
+)
+```
+
+It is generic, so the objects do not have to be Parts — a mesh handle or your own record works just as well.
+
+## The renderer object
+
+### `ChunkRenderer.new(world, folderName)`
+
+```lua
+ChunkRenderer.new(world: World, folderName: string): Renderer
+```
+
+Creates the object. `folderName` is the folder under `workspace.Terrain` that holds chunk models; `new` does not create
+it. The convention is `"VoxelWorld_" .. world.Name`, which is exactly what `VoxelWorld.new` creates.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `World` | `World` | The world being rendered |
+| `FolderName` | `string` | Terrain folder to render into |
+| `Models` | `{[string]: Model}` | `[chunkName]` to Model |
+| `PartMaps` | `{[string]: {[number]: Part}}` | `[chunkName]` to `[cuboidKey]` to Part |
+
+### `renderer:Process(budgetSeconds)`
+
+```lua
+renderer:Process(budgetSeconds: number): ()
+```
+
+Pops dirty chunks until the time budget is spent, meshes each, and reconciles its model.
+
+```lua
+RunService.PreRender:Connect(function()
+    renderer:Process(0.004)
+end)
+```
+
+- The budget is checked **between** chunks, so a single huge chunk can overshoot it.
+- Returns immediately when the queue is empty, so it is safe to call every frame unconditionally.
+- If the world's Terrain folder does not exist, chunks are popped and skipped (with `continue`), not re-queued.
+
+### `renderer:Forget(cx, cy, cz)`
+
+```lua
+renderer:Forget(chunkX: number, chunkY: number, chunkZ: number): ()
+```
+
+Drops the cached Model and PartMap for that chunk name. The Parts themselves are **not** destroyed — this only makes
+the renderer rebuild from whatever is under the folder next time.
+
+Call it after `world.Chunks:Set`, or after a worker replaced the chunk's model.

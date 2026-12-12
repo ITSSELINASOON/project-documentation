@@ -1,0 +1,101 @@
+/*
+ * Voxel World docs — design tokens.
+ * One palette, two themes. Everything else in theme.css reads from these.
+ * Warm-neutral canvas + a single signal accent (lime), because a voxel
+ * debug view is exactly that: a grid of quiet cells with a few lit ones.
+ */
+
+:root {
+  --vw-font-display: 'Bricolage Grotesque', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --vw-font-text: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --vw-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --vw-radius: 0.5rem;
+  --vw-dur: 140ms;
+  --vw-ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+/* ---------------------------------------------------------------- dark */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --vw-canvas: #0b0e0c;
+  --vw-surface: #11150f;
+  --vw-surface-2: #171d16;
+  --vw-line: #242c24;
+  --vw-line-soft: #1a211a;
+  --vw-ink: #edf0e8;
+  --vw-ink-2: #a7b1a2;
+  --vw-ink-3: #778173;
+  --vw-accent: #bfe97e;
+  --vw-accent-ink: #0d1109;
+  --vw-accent-wash: #1a2612;
+
+  /* map onto Starlight's token surface */
+  --sl-color-white: var(--vw-ink);
+  --sl-color-gray-1: #e2e8dc;
+  --sl-color-gray-2: var(--vw-ink-2);
+  --sl-color-gray-3: #8b9685;
+  --sl-color-gray-4: #6b7567;
+  --sl-color-gray-5: #343d34;
+  --sl-color-gray-6: var(--vw-surface);
+  --sl-color-gray-7: var(--vw-surface-2);
+  --sl-color-black: var(--vw-canvas);
+  --sl-color-accent: var(--vw-accent);
+  --sl-color-accent-low: var(--vw-accent-wash);
+  --sl-color-accent-high: #d9f2b6;
+  --sl-color-text: var(--vw-ink-2);
+  --sl-color-text-accent: var(--vw-accent);
+  --sl-color-text-invert: var(--vw-accent-ink);
+  --sl-color-bg: var(--vw-canvas);
+  --sl-color-bg-nav: var(--vw-surface);
+  --sl-color-bg-sidebar: var(--vw-surface);
+  --sl-color-bg-inline-code: var(--vw-surface-2);
+  --sl-color-bg-accent: var(--vw-accent);
+  --sl-color-hairline: var(--vw-line-soft);
+  --sl-color-hairline-light: var(--vw-line);
+  --sl-color-hairline-shade: var(--vw-canvas);
+  --sl-color-backdrop-overlay: rgba(5, 8, 5, 0.72);
+}
+
+/* --------------------------------------------------------------- light */
+[data-theme='light'] {
+  color-scheme: light;
+
+  --vw-canvas: #fbfaf4;
+  --vw-surface: #f5f4ea;
+  --vw-surface-2: #edecdf;
+  --vw-line: #dcdbcb;
+  --vw-line-soft: #e7e6d8;
+  --vw-ink: #131711;
+  --vw-ink-2: #4c5548;
+  --vw-ink-3: #6f7a68;
+  --vw-accent: #3d6a12;
+  --vw-accent-ink: #fbfaf4;
+  --vw-accent-wash: #e6f1d4;
+
+  --sl-color-white: var(--vw-ink);
+  --sl-color-gray-1: #1b2019;
+  --sl-color-gray-2: var(--vw-ink-2);
+  --sl-color-gray-3: #737d6c;
+  --sl-color-gray-4: #8b9485;
+  --sl-color-gray-5: #c9c8b8;
+  --sl-color-gray-6: var(--vw-surface);
+  --sl-color-gray-7: var(--vw-canvas);
+  --sl-color-black: var(--vw-canvas);
+  --sl-color-accent: var(--vw-accent);
+  --sl-color-accent-low: var(--vw-accent-wash);
+  --sl-color-accent-high: #2c4d0c;
+  --sl-color-text: var(--vw-ink-2);
+  --sl-color-text-accent: var(--vw-accent);
+  --sl-color-text-invert: var(--vw-accent-ink);
+  --sl-color-bg: var(--vw-canvas);
+  --sl-color-bg-nav: var(--vw-surface);
+  --sl-color-bg-sidebar: var(--vw-surface);
+  --sl-color-bg-inline-code: var(--vw-surface-2);
+  --sl-color-bg-accent: var(--vw-accent);
+  --sl-color-hairline: var(--vw-line-soft);
+  --sl-color-hairline-light: var(--vw-line);
+  --sl-color-hairline-shade: var(--vw-line-soft);
+  --sl-color-backdrop-overlay: rgba(60, 60, 45, 0.55);
+}

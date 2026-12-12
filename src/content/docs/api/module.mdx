@@ -1,0 +1,156 @@
+---
+title: "API: the module"
+description: VoxelWorld.new, from, createQueryInfo and Unit — the frozen module table and the world object it returns.
+sidebar:
+  order: 20
+---
+```lua
+local VoxelWorld = require(game:GetService("ReplicatedStorage").VoxelWorld)
+```
+
+The module returns a **frozen** table. Assigning to `VoxelWorld.new` raises an error.
+
+| Export | Type | Purpose |
+| --- | --- | --- |
+| `VoxelWorld.new` | `(name, blocks) -> World` | Create and register a world |
+| `VoxelWorld.from` | `(name) -> World` | Look up a registered world |
+| `VoxelWorld.createQueryInfo` | `(mode, ...) -> ChunksQueryInfo` | Build a query descriptor |
+| `VoxelWorld.Unit` | `table` | The `UnitConfiguration` table |
+
+## `VoxelWorld.new`
+
+```lua
+VoxelWorld.new(worldName: string, blocksCollection: WorldBlocksCollection): World
+```
+
+Creates a world, registers it under `worldName` **in this script environment**, and creates
+`workspace.Terrain.VoxelWorld_<worldName>` if that folder does not exist yet.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `worldName` | `string` | yes | Registry key, and the suffix of the Terrain folder (`VoxelWorld_<name>`) |
+| `blocksCollection` | `{[string]: {Id: number, ...}}` | yes | Your catalog: block name to a record with an integer `Id` |
+
+What it does, in order:
+
+1. Errors if a world with that name is already registered in this environment.
+2. Builds `ReferenceId` (name to Id) and `CrossReferenceId` (Id to name) and **freezes** both.
+3. Creates the Terrain folder if it is missing. An existing folder is reused, not cleared.
+4. Registers the world and returns it.
+
+| Error | Cause |
+| --- | --- |
+| `World already exists.` | The name is taken in this environment |
+| `No id detected.` | A catalog record has no `Id` |
+
+```lua
+local Blocks = require(ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld)
+local world = VoxelWorld.new("Overworld", Blocks)
+print(world.Name)                     -- "Overworld"
+print(world.ReferenceId["Stone"])     -- 1
+```
+
+Notes:
+
+- The catalog is **not** validated for duplicate Ids, integer-ness or range. Check it yourself.
+- Server and client can each register a world with the same name; they are separate tables in separate environments.
+- The Terrain folder is shared by name. If two scripts create worlds with the same name in one environment, the second
+  `new` fails before it can touch the folder.
+
+## `VoxelWorld.from`
+
+```lua
+VoxelWorld.from(worldName: string): World
+```
+
+| Return | Meaning |
+| --- | --- |
+| `World` | The registered world |
+| `nil` | Nothing is registered under that name |
+
+The annotation says `World`, but the runtime returns `nil` for a missing name, so always guard:
+
+```lua
+local world = VoxelWorld.from("Overworld")
+if not world then
+    error("Overworld was not created in this environment")
+end
+```
+
+It never creates a world and never creates a folder.
+
+## `VoxelWorld.createQueryInfo`
+
+```lua
+VoxelWorld.createQueryInfo(mode: modeUnion, ...: any): ChunksQueryInfo
+```
+
+Packages the inputs for one query mode. It does **not** run the query — pass the result to
+[`world:QueryChunks`](../world/#querychunks).
+
+| Mode | Remaining positional arguments |
+| --- | --- |
+| `"All"` | none |
+| `"WithinRadius"` | `worldOrigin`, `radius`, `minimumRadius?` |
+| `"WithinPlayersRadius"` | `radius`, `includePlayers?`, `excludePlayers?` |
+| `"NeighbouringChunks"` | `chunksList` |
+| `"ByRegions"` | `includeRegions?`, `excludeRegions?` |
+| `"ByMetaproperties"` | `metaproperties` |
+| `"Custom"` | `callback` |
+
+| Error | Cause |
+| --- | --- |
+| `Invalid mode` | `mode` is not one of the seven strings |
+
+```lua
+local ring = VoxelWorld.createQueryInfo("WithinRadius", vector.create(0, 0, 0), 512, 256)
+local all = VoxelWorld.createQueryInfo("All")
+```
+
+The returned table is **frozen** — except for `"All"`, which returns before the freeze call. Treat every descriptor as
+read-only; do not mutate one between queries.
+
+Full argument meaning and selection rules: [Chunk queries](../../guides/queries/).
+
+## `VoxelWorld.Unit`
+
+The `UnitConfiguration` ModuleScript, re-exported so one require is enough:
+
+```lua
+local Unit = VoxelWorld.Unit
+print(Unit.BlockScale)          -- 4
+print(Unit.ChunkScaleInBlock)   -- 32
+```
+
+It is the same frozen table as `require(ReplicatedStorage.VoxelWorld.UnitConfiguration)`. See
+[Configuration](../../configuration/).
+
+## The world object
+
+```lua
+type World = {
+    Name: string,
+    BlocksCollection: WorldBlocksCollection,
+    Chunks: ChunkSystem,
+    ReferenceId: {[string]: number},
+    CrossReferenceId: {[number]: string},
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `Name` | `string` | The name passed to `new` |
+| `BlocksCollection` | `table` | Your catalog, including custom fields |
+| `Chunks` | `ChunkSystem` | The chunk store — see [API: chunks](../chunks/) |
+| `ReferenceId` | `{[string]: number}` | Frozen name to Id |
+| `CrossReferenceId` | `{[number]: string}` | Frozen Id to name |
+
+The metatable is locked and read-only:
+
+- `world.NewField = 1` raises `Attempt to change a read-only table.`
+- `getmetatable(world)` returns the string `"This metatable is locked."`
+- `tostring(world)` returns `world.Name`.
+- Existing fields `Name`, `BlocksCollection`, `Chunks` etc. **can** be reassigned — do not.
+
+Worlds are plain tables, so they are garbage collected like any other value; `Destroy` is for releasing the registry
+entry and the Terrain folder, not for freeing memory.

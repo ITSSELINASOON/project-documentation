@@ -1,0 +1,172 @@
+---
+title: "API: chunks"
+description: The ChunkSystem store — Get, Peek, WriteWithXYZ, Set, Remove, PopDirty — and the Chunk record.
+sidebar:
+  order: 22
+---
+`world.Chunks` is the store. The World methods are the convenient layer on top of it; these functions are the ones you
+need for direct chunk work: installing a decoded snapshot, checking existence without creating, draining the dirty
+queue, or editing inside a chunk you already hold.
+
+```lua
+local chunks = world.Chunks
+```
+
+## The store
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `DataBase` | `{[number]: Chunk}` | Every existing chunk, keyed by chunk hash |
+| `DirtyQueue` | `{Chunk}` | Internal queue storage — use `PopDirty` instead |
+| `DirtyHead` | `number` | Internal queue cursor — do not touch |
+| `DirtyTail` | `number` | Internal queue cursor — do not touch |
+
+Reading `DataBase` is normal — `QueryChunks` returns its keys. Writing to it directly is not: you would skip the queue
+bookkeeping. Use `Set` and `Remove`.
+
+## The chunk record
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `Data` | `buffer` | `65,536` bytes, one `u16` block Id per block, flat index order |
+| `Metadata` | `{[number]: buffer}` | Sparse: only blocks that have metadata have an entry |
+| `Metaproperties` | `{[string]: any}` | Chunk-wide named values |
+| `Hash` | `number` | This chunk's key in `DataBase` |
+| `Dirty` | `boolean` | `true` while waiting in the dirty queue |
+
+`Data` and `Metadata` are the storage format, shared with the export format. Flat index is
+`x + z * 32 + y * 1024` for local block coordinates `0` to `31`.
+
+## `chunks:Get(cx, cy, cz)`
+
+```lua
+chunks:Get(chunkX: number, chunkY: number, chunkZ: number): Chunk
+```
+
+Returns the chunk, **creating an empty one** if it does not exist.
+
+```lua
+local chunk = world.Chunks:Get(0, 0, 0)   -- a new, all-air chunk if none existed
+```
+
+Creating a chunk costs a 65,536-byte buffer, so `Get` in a loop over unexplored space is expensive. Use `Peek` when you
+only want to look.
+
+## `chunks:Peek(cx, cy, cz)`
+
+```lua
+chunks:Peek(chunkX: number, chunkY: number, chunkZ: number): Chunk?
+```
+
+Like `Get`, but returns `nil` instead of creating.
+
+```lua
+if world.Chunks:Peek(cx, cy, cz) then
+    -- the chunk exists
+end
+```
+
+## `chunks:WriteWithXYZ(chunk, x, y, z, data?, metadata?)`
+
+```lua
+chunks:WriteWithXYZ(
+    chunk: Chunk,
+    x: number, y: number, z: number,
+    data: number?,
+    metadata: buffer?
+): ()
+```
+
+Writes one block **inside a chunk you already have**, using the chunk-relative coordinates `0` to `31`.
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `chunk` | `Chunk` | The chunk to write into |
+| `x`, `y`, `z` | `number` | Local block coordinate, `0` to `31` |
+| `data` | `number?` | Block Id, or `nil`/`0` for air |
+| `metadata` | `buffer?` | Metadata for the block; ignored when the write makes the block air |
+
+Behaviour:
+
+- Writing the value that is already stored is a **no-op** — no queue entry.
+- A real change marks the chunk dirty (queued once).
+- Setting air drops the metadata, because metadata only exists on a block.
+- **No bounds check.** Passing a coordinate outside `0..31` silently writes the wrong cell, or errors if the computed
+  byte offset falls outside the buffer. Clamp or use the World methods, which compute the local coordinate for you.
+
+```lua
+local chunk = world.Chunks:Get(0, 0, 0)
+world.Chunks:WriteWithXYZ(chunk, 3, 0, 5, world.ReferenceId["Stone"])
+```
+
+## `chunks:Set(cx, cy, cz, data, metadata, metaproperties?)`
+
+```lua
+chunks:Set(
+    chunkX: number, chunkY: number, chunkZ: number,
+    data: buffer,
+    metadata: {[number]: buffer},
+    metaproperties: {[string]: any}?
+): ()
+```
+
+Installs a chunk built elsewhere — typically decoded from an export — replacing whatever was stored there.
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `data` | `buffer` | Must be `65,536` bytes |
+| `metadata` | `{[number]: buffer}` | Sparse, keyed by flat index |
+| `metaproperties` | `{[string]: any}?` | Optional; defaults to empty |
+
+Key points:
+
+- **Takes ownership** of both objects. Do not mutate or reuse them afterwards unless you intend to change the chunk.
+- The installed chunk is **clean**. Nothing is queued — the builder is assumed to have meshed it already.
+- **No validation.** A short `data` buffer is accepted now and fails later, when something reads past its end.
+- If you are rendering, call `renderer:Forget(cx, cy, cz)` after `Set`, or the renderer keeps updating the model it
+  built from the old data.
+
+```lua
+world.Chunks:Set(0, 0, 0, decoded.Data, decoded.Metadata)
+renderer:Forget(0, 0, 0)
+```
+
+## `chunks:Remove(cx, cy, cz)`
+
+```lua
+chunks:Remove(chunkX: number, chunkY: number, chunkZ: number): ()
+```
+
+Deletes the chunk from the store. Idempotent — removing a chunk that does not exist does nothing.
+
+```lua
+world.Chunks:Remove(0, 0, 0)
+```
+
+If the chunk was already queued as dirty, `PopDirty` will skip it: it checks that the queued chunk is still the one in
+`DataBase` before returning it. That is also why replacing a chunk with `Set` cannot resurrect a stale queue entry.
+
+Removing a chunk does not remove its rendered Model. Call `renderer:Forget` for that.
+
+## `chunks:PopDirty()`
+
+```lua
+chunks:PopDirty(): Chunk?
+```
+
+Returns the **oldest** chunk that changed since it was last popped, or `nil` when the queue is empty.
+
+```lua
+local chunk = world.Chunks:PopDirty()
+if chunk then
+    local mesh = world:MeshChunk(chunk)
+    -- ...
+end
+```
+
+- Pops one chunk per call; loop until `nil` to drain, and stop when your time budget runs out.
+- Clears `chunk.Dirty` and skips chunks that were removed or replaced after being queued.
+- Resets the queue indices when it drains, so the internal arrays do not grow without bound.
+- The chunk it returns is live: editing it queues it again.
+
+This is what `ChunkRenderer:Process` consumes. See [Rendering](../../guides/rendering/).

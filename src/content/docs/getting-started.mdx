@@ -1,0 +1,120 @@
+---
+title: Getting started
+description: Put VoxelWorld in your place, create a world, write a block, read it back and render it.
+sidebar:
+  order: 1
+---
+Six steps, no prior knowledge of the module.
+
+## 1. Install
+
+Copy the `VoxelWorld` ModuleScript into your own `ReplicatedStorage`, together with its children. The modules only
+work as a group: `VoxelWorld` requires `Types` and `UnitConfiguration` from next to itself, and `ChunkRenderer`
+requires `Types` from its parent.
+
+```text
+ReplicatedStorage
+└─ VoxelWorld            ModuleScript
+   ├─ Types              ModuleScript
+   ├─ UnitConfiguration  ModuleScript
+   ├─ ChunkRenderer      ModuleScript
+   └─ BlocksCollection   Folder
+      └─ Overworld       ModuleScript
+```
+
+The `ClientEXAMPLE`, `Inputs` and `Remotes` instances in the reference place are an integration example. Keep them only
+if you want a working mining and placing demo; the four modules above are the reusable part.
+
+## 2. Describe your blocks
+
+A world is created from a **block catalog**: a table that maps a block name to a record with an `Id`.
+
+```lua
+-- ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld
+return {
+    ["Stone"] = { Id = 1, MaxHealth = 100 },
+    ["Dirt"]  = { Id = 2 },
+    ["Grass"] = { Id = 3 },
+}
+```
+
+Two rules:
+
+- Every record **must** have an `Id`, an integer from `1` to `65,535`. `0` means air and cannot be a block.
+- IDs must be **unique**. The constructor does not check this, so a duplicate ID silently makes one of the two names
+  resolve to the other's block.
+
+Any other field is yours — `MaxHealth` above is never read by VoxelWorld, but it is available on
+`world.BlocksCollection` for your gameplay code. See [Blocks and the catalog](../blocks/).
+
+## 3. Create a world
+
+```lua
+-- ServerScriptService/HelloVoxel.server.lua
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VoxelWorld = require(ReplicatedStorage.VoxelWorld)
+local Blocks = require(ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld)
+
+local world = VoxelWorld.new("Overworld", Blocks)
+```
+
+`VoxelWorld.new` does three things: builds frozen name-to-ID and ID-to-name lookup tables, registers the world under
+that name, and creates `workspace.Terrain.VoxelWorld_Overworld` for rendered chunks.
+
+Worlds live in the script environment that created them. A server world and a client world with the same name are two
+independent tables — that is how the server stays authoritative while the client keeps its own copy.
+
+## 4. Write and read blocks
+
+Coordinates are **block coordinates**, not studs: block `(0, 0, 0)` spans `0` to `4` studs on each axis.
+
+```lua
+world:WriteVoxel(0, 0, 0, "Stone")
+world:WriteVoxel(1, 0, 0, "Grass")
+world:WriteVoxel(2, 0, 0, nil)          -- nil erases the block
+
+print(world:ReadVoxel(0, 0, 0))         -- 1   (the Id of Stone)
+print(world:ReadVoxel(9, 9, 9))         -- 0   (air)
+```
+
+Writes create the chunk they land in. Reads never do — reading an empty area leaves the world exactly as it was.
+
+## 5. See it
+
+Writing blocks changes data only. Nothing appears in the world until something renders it:
+
+```lua
+local ChunkRenderer = require(ReplicatedStorage.VoxelWorld.ChunkRenderer)
+
+local renderer = ChunkRenderer.new(world, "VoxelWorld_Overworld")
+
+while true do
+    renderer:Process(0.004)   -- re-mesh changed chunks, at most 4 ms per call
+    task.wait()
+end
+```
+
+`Process` pops chunks from the dirty queue, meshes each one into greedy cuboids and turns them into Parts under
+`Terrain.VoxelWorld_Overworld`. Spread across frames, this is what makes editing feel instant without a frame spike.
+
+This synchronous loop is fine for a small test place. For a large or networked world, the same work normally runs in
+actors — see [Rendering](../guides/rendering/) and [Client and server](../guides/client-server/).
+
+## 6. Clean up
+
+```lua
+world:Destroy()
+```
+
+`Destroy` clears the world's chunks, unregisters the name and removes its Terrain folder. The world table itself stays
+usable but empty.
+
+## Common first mistakes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Block does not exist.` | A name that is not in the catalog, or the numeric ID of a block you never defined | Check spelling and `Id` values |
+| Nothing appears in the world | You wrote blocks but never called `renderer:Process` | Run the renderer, see step 5 |
+| The whole world looks empty on the client | The client created its own world but nothing was sent to it | Send exports from the server, see [Client and server](../guides/client-server/) |
+| `World already exists.` | `VoxelWorld.new` called twice with the same name in one environment | Reuse the first world, or call `Destroy` first |
+| Blocks appear one stud off | You are mixing block coordinates with studs | Read [Core concepts](../concepts/) |

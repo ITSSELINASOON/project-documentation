@@ -1,0 +1,180 @@
+---
+title: Core concepts
+description: Coordinates, the chunk grid, block IDs, metadata, metaproperties, the dirty queue and world lifecycle.
+sidebar:
+  order: 3
+---
+Read this once. Every reference page afterwards assumes these nine ideas.
+
+## 1. Three coordinate systems
+
+The module is strict about which one a function takes, and most beginner bugs are a mix-up between them.
+
+| System | Type | Unit | Used by |
+| --- | --- | --- | --- |
+| **Block coordinate** | integer | one block | `ReadVoxel`, `WriteVoxel`, `BulkWriteVoxel`, shape drawing, chunk relative offsets |
+| **Chunk coordinate** | integer | one chunk (32 blocks) | `Chunks:Get`, `SetChunkMetaproperty`, `NeighbouringChunks` |
+| **World position (studs)** | float `vector` | one stud | `Raycast`, `WithinRadius`, `ByRegions`, `Unit` conversions |
+
+Conversions:
+
+```lua
+local blockX = 70
+local chunkX = blockX // 32          -- 2   (floor division, works for negatives)
+local localX = blockX % 32           -- 6   (0 to 31)
+
+local studs = blockX * 4             -- 280 (the block's minimum corner)
+```
+
+Block `(70, 0, 0)` therefore occupies studs `280` to `284` on X. The **block centre** is at `282`, which is what
+`Raycast` returns in `WorldPosition` and what `MeshChunk` returns in `Positions`.
+
+## 2. The grid
+
+```
+BlockScale          = 4 studs per block edge
+ChunkScaleInBlock   = 32 blocks per chunk edge
+ChunkScaleInStuds   = 128 studs per chunk edge
+Blocks per chunk    = 32 × 32 × 32 = 32,768
+```
+
+A chunk is a cube of blocks. Chunks are indexed by integer chunk coordinates, so chunk `(0, 0, 0)` covers block
+coordinates `0` to `31` on every axis, chunk `(1, 0, 0)` covers `32` to `63`, and chunk `(-1, 0, 0)` covers
+`-32` to `-1`.
+
+The three scales live in `UnitConfiguration`; see [Configuration](../configuration/). Client and server must agree on them.
+
+## 3. Flat index
+
+Inside a chunk, a block is stored at the **flat index**
+
+```
+index = x + z * 32 + y * 1024
+```
+
+where `x`, `y` and `z` are local block coordinates from `0` to `31`. That is the same formula as `Unit.ToChunkIndex`,
+and the same order the export format and `MeshChunk` use. Note that **Z is the middle term** — this is not the usual
+row-major `x + y * 32` layout.
+
+You rarely need the index yourself: the public API takes block coordinates. It matters when you read `chunk.Data` or
+`chunk.Metadata` directly, which only the renderer and the export decoder do.
+
+## 4. Block IDs
+
+`chunk.Data` is one unsigned 16-bit number per block, so:
+
+- `0` means air, always.
+- `1` to `65,535` are usable block IDs.
+- The numeric ID is never guessed: it comes from your catalog (`Id` field), and every API that accepts a *reference*
+  takes either the block name or that ID.
+
+The world carries two frozen lookup tables for you:
+
+```lua
+world.ReferenceId["Stone"]   -- 1
+world.CrossReferenceId[1]    -- "Stone"
+```
+
+## 5. Metadata — per block
+
+Some blocks need extra bytes: orientation, growth stage, a serialised inventory. That is **metadata**: a single
+`buffer` attached to one block.
+
+- Stored sparsely: only blocks that have metadata occupy a slot (`chunk.Metadata[flatIndex] = buffer`).
+- Read and written through the optional `metadata` argument of `WriteVoxel`, `BulkWriteVoxel`,
+  `DrawVoxelCuboid`, `DrawVoxelCircle` and `DrawVoxelSphere`.
+- **Erasing a block, or overwriting it with a different block, drops its metadata.** Metadata only exists on a block
+  that exists.
+- The same buffer can be shared by many blocks (that is what group metadata in `BulkWriteVoxel` does). Buffers are
+  mutable, so treat a shared one as read-only, or copy it with `buffer.copy` before editing.
+
+Metadata is not validated in any way: the module stores bytes and returns them. Its meaning is entirely yours.
+
+## 6. Metaproperties — per chunk
+
+A chunk can carry arbitrary named values: biome, temperature, whether it has been generated, your own flags. These are
+**metaproperties**:
+
+```lua
+world:SetChunkMetaproperty(0, 0, 0, "Biome", "Forest")
+print(world:GetChunkMetaproperty(0, 0, 0, "Biome"))   -- "Forest"
+```
+
+- Keyed by chunk coordinate, not block coordinate.
+- The value can be any Luau value, including tables.
+- Setting a property queues the chunk as changed; setting the value it already has does not.
+- `GetChunkMetaproperty` never creates a chunk. `SetChunkMetaproperty` does.
+- Metaproperties can be queried directly with a `ByMetaproperties` query.
+- **They are not included in `ExportChunks`.** If you need them on the client or in a save file, send and store them
+  yourself.
+
+## 7. Chunks and the chunk hash
+
+A chunk is a plain table:
+
+| Field | Meaning |
+| --- | --- |
+| `Data` | `buffer` of 65,536 bytes — one `u16` per block, flat index order |
+| `Metadata` | sparse table, `[flatIndex]` to `buffer` |
+| `Metaproperties` | table, `[name]` to any value |
+| `Hash` | the key this chunk has in `world.Chunks.DataBase` |
+| `Dirty` | `true` while the chunk is waiting to be re-meshed or saved |
+
+`world.Chunks.DataBase` maps a **chunk hash** to the chunk. The hash packs the three chunk coordinates into one number
+so the store is a flat table lookup, and it is what every query returns:
+
+```lua
+local chunks = world:QueryChunks({ VoxelWorld.createQueryInfo("All") })
+for hash, chunk in chunks do
+    -- hash is opaque; the coordinates are the ones you queried with, or decode them from chunk.Hash
+end
+```
+
+Treat the hash as opaque. If you need the coordinates of a chunk you got from a query, `MeshChunk` returns
+`ChunkX`, `ChunkY` and `ChunkZ`, and `Chunks:Get` and `Chunks:Peek` are keyed by coordinates instead.
+
+Because coordinates are packed with an offset of 32,768, valid chunk coordinates run from `-32,768` to `32,767`.
+That is roughly ±1,048,576 blocks, or ±4,194,304 studs — far beyond any playable world, but it is a real limit.
+See [Limits](../limits/).
+
+## 8. The dirty queue
+
+Editing a block does not re-mesh anything. It marks the chunk **dirty** and puts it on a queue, and whoever renders or
+saves pops it:
+
+```lua
+local chunk = world.Chunks:PopDirty()   -- oldest changed chunk, or nil
+```
+
+Rules worth knowing:
+
+- A chunk is queued **at most once** at a time, even after a hundred edits.
+- Writing a value that is already stored does **not** queue the chunk — no wasted re-mesh.
+- `Chunks:Set` installs a chunk as **clean**; whoever built it is assumed to have meshed it already.
+- If a chunk is removed or replaced after it was queued, `PopDirty` skips it, so you never re-mesh a chunk that no
+  longer exists.
+- When the queue drains, its indices reset, so the internal arrays do not grow forever.
+
+That is how `ChunkRenderer:Process(budget)` works: it pops dirty chunks until its time budget is spent.
+
+## 9. The world registry and lifecycle
+
+`VoxelWorld.new(name, blocks)` registers the world in the script environment that called it. There is one registry per
+environment: server scripts share one, and each client shares its own.
+
+```lua
+local world = VoxelWorld.new("Overworld", Blocks)
+assert(VoxelWorld.from("Overworld") == world)
+
+world:Destroy()
+assert(VoxelWorld.from("Overworld") == nil)   -- the name is free again
+```
+
+Rules:
+
+- A name can only be registered once per environment. `new` raises `World already exists.` otherwise.
+- `from` returns `nil` when nothing is registered, even though its type annotation says `World`. Guard it.
+- The world metatable is locked and read-only: you cannot add fields to a world, and `getmetatable(world)` returns the
+  string `"This metatable is locked."`. Existing fields can still be reassigned.
+- `Destroy` clears the chunk store, unregisters the name and destroys `Terrain.VoxelWorld_<name>`. It only removes the
+  folder if this world still owns the name, so destroying a stale object cannot delete a newer world's parts.

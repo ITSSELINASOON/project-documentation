@@ -1,0 +1,186 @@
+---
+title: Chunk queries
+description: Select chunks by radius, players, region, neighbours, metaproperties or your own callback, then narrow the result.
+sidebar:
+  order: 12
+---
+`world:QueryChunks(queryInfo, filterInfo?)` answers "which chunks match this?". It always returns whole **chunks**, not
+blocks — use [reading](../reading/) for blocks.
+
+```lua
+local query = VoxelWorld.createQueryInfo("WithinRadius", vector.create(0, 0, 0), 256, 64)
+local chunks = world:QueryChunks({ query }, {
+    IncludeContainingBlocks = { "Stone" },
+    MinimumBlockCount = 1,
+})
+```
+
+## How it behaves
+
+1. Every query in the `queryInfo` array runs and its selection is **added** to one result table. Queries are unioned,
+   never intersected — to intersect, use one query plus filters.
+2. `filterInfo`, when given, then removes chunks that fail it. Every field you set must pass.
+3. The result is a **new table keyed by chunk hash**, containing the **live chunk objects**. Editing one of those chunks
+   edits the world; the query did not copy anything.
+
+Because the result is keyed by hash and not an array, `#chunks` is not meaningful. Iterate with `for hash, chunk in
+chunks`, or count with a loop.
+
+## Building a query
+
+`VoxelWorld.createQueryInfo(mode, ...)` takes positional arguments. It only packages the inputs — it does not run
+anything. Descriptors other than `All` are frozen; an unknown mode raises `Invalid mode`.
+
+| Mode | Arguments | Selects |
+| --- | --- | --- |
+| `"All"` | — | Every existing chunk |
+| `"WithinRadius"` | `worldOrigin` (studs), `radius` (studs), `minimumRadius?` (studs) | Chunks whose box touches the sphere of `radius` around `worldOrigin`, and reaches at least `minimumRadius` away from it |
+| `"WithinPlayersRadius"` | `radius` (studs), `includePlayers?`, `excludePlayers?` | `WithinRadius` around every listed player's character, or every player when the list is omitted |
+| `"NeighbouringChunks"` | `chunksList` (array of chunk-coordinate vectors) | The up to 26 chunks around each listed chunk, **excluding** the listed chunks themselves |
+| `"ByRegions"` | `includeRegions?`, `excludeRegions?` | Chunks overlapping any include region (everything when omitted), minus those overlapping any exclude region |
+| `"ByMetaproperties"` | `metaproperties` rule map | Chunks whose metaproperties satisfy every rule |
+| `"Custom"` | `callback(chunk) -> boolean` | Chunks for which the callback returns true |
+
+### WithinRadius — rings, not just balls
+
+```lua
+local function chunksInRing(origin: vector, outer: number, inner: number)
+    return world:QueryChunks({ VoxelWorld.createQueryInfo("WithinRadius", origin, outer, inner) })
+end
+```
+
+A chunk is included when its nearest point is within `outer` **and** its farthest corner is at least `inner` away. So:
+
+- `inner = 0` (or omitted) is a solid ball.
+- `inner > 0` is a ring — useful for "unload what is far, keep what is near".
+
+Both radii are in **studs**, measured to the chunk's box, not to its centre.
+
+### WithinPlayersRadius
+
+```lua
+local nearby = VoxelWorld.createQueryInfo("WithinPlayersRadius", 512)
+local notMine = VoxelWorld.createQueryInfo("WithinPlayersRadius", 512, nil, { somePlayer })
+```
+
+- Uses `player.Character:GetPivot().Position`; players with no character are skipped.
+- `includePlayers` omitted means **all** players at query time.
+- Excluded players are removed even if they are in the include list.
+
+### NeighbouringChunks
+
+```lua
+local query = VoxelWorld.createQueryInfo("NeighbouringChunks", {
+    vector.create(0, 0, 0),
+    vector.create(1, 0, 0),
+})
+```
+
+Use this after you change a chunk's edge: a neighbour's mesh can depend on it. Only chunks that exist are returned, and
+the listed chunks themselves are never included.
+
+### ByRegions
+
+A region is axis-aligned:
+
+```lua
+local region: Types.Region = {
+    CFrame = CFrame.new(0, 50, 0),
+    Size = vector.create(256, 100, 256),
+}
+
+local query = VoxelWorld.createQueryInfo("ByRegions", { region })
+```
+
+- `IncludeRegions` omitted means every chunk; then exclusions apply.
+- Overlap is **strict**: a chunk that only touches a region boundary does not overlap it.
+- The region's rotation is ignored — only `CFrame.Position` and `Size` are used, as an axis-aligned box.
+
+### ByMetaproperties
+
+```lua
+world:SetChunkMetaproperty(0, 0, 0, "Biome", "Forest")
+world:SetChunkMetaproperty(1, 0, 0, "Biome", "Desert")
+
+local forests = world:QueryChunks({
+    VoxelWorld.createQueryInfo("ByMetaproperties", {
+        Biome = { Value = "Forest" },
+    }),
+})
+```
+
+A rule map is `[property name] = rule`, and **every** rule must match:
+
+| Rule field | Meaning |
+| --- | --- |
+| `Value` | The required value |
+| `Determinant` | Optional `(chunkValue, ruleValue) -> boolean`. When present it decides, and `Value` is just an argument |
+
+Without a `Determinant`, the chunk's value must equal `Value` — including `Value = nil`, which matches chunks that do
+not have the property at all.
+
+With a `Determinant`, it is called as `Determinant(chunkValue, Value)`, and `chunkValue` is `nil` when the chunk lacks
+the property:
+
+```lua
+local warm = world:QueryChunks({
+    VoxelWorld.createQueryInfo("ByMetaproperties", {
+        Temperature = {
+            Value = 25,
+            Determinant = function(chunkValue, wanted)
+                return type(chunkValue) == "number" and chunkValue >= wanted
+            end,
+        },
+    }),
+})
+```
+
+### Custom
+
+```lua
+local tall = world:QueryChunks({
+    VoxelWorld.createQueryInfo("Custom", function(chunk)
+        return chunk.Metaproperties.Height and chunk.Metaproperties.Height > 64
+    end),
+})
+```
+
+The callback receives a live chunk and runs for every existing chunk, so keep it cheap. It runs **before** filters.
+
+## Filters
+
+`filterInfo` narrows the union. Set only the fields you need.
+
+| Field | Type | Effect |
+| --- | --- | --- |
+| `MinimumBlockCount` | `number?` | Keep chunks with at least this many non-air blocks |
+| `MaximumBlockCount` | `number?` | Keep chunks with at most this many non-air blocks |
+| `IncludeContainingBlocks` | `{string}?` | Keep chunks containing **at least one** of these blocks |
+| `ExcludeContainingBlocks` | `{string}?` | Drop chunks containing **any** of these blocks |
+| `ReviewCallback` | `((chunk) -> boolean)?` | Runs last, on chunks that passed everything else |
+
+```lua
+local filtered = world:QueryChunks({ VoxelWorld.createQueryInfo("All") }, {
+    MinimumBlockCount = 100,
+    MaximumBlockCount = 30000,
+    ExcludeContainingBlocks = { "Water" },
+    IncludeContainingBlocks = { "Stone", "Dirt" },
+})
+```
+
+Notes:
+
+- Both block lists are **arrays of block names**, not a set. Unknown names raise `Block does not exist.`
+- The block-count and block-type filters are answered in **one pass** over the chunk's data, and empty 32-bit pairs are
+  skipped, so a mostly-empty chunk costs almost nothing.
+- `MinimumBlockCount = 0` is not the same as omitting it: an empty chunk still has to exist to match.
+
+## Performance
+
+- A query that walks every existing chunk costs one table iteration per chunk. That is what `All`,
+  `ByMetaproperties` and `Custom` do.
+- Region and radius queries walk a box of chunk coordinates, and switch to iterating the existing chunks when the box
+  would need more than 20,000 lookups — so a very large radius does not explode.
+- Filters that inspect blocks cost time proportional to the number of selected chunks, not the size of the world.
+- Queries allocate a result table proportional to the number of matches. Reuse the chunks, not the table, if you query
+  every frame.

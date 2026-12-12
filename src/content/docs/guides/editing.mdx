@@ -1,0 +1,205 @@
+---
+title: Editing voxels
+description: Write one block, write thousands, and draw cuboids, circles and spheres — with metadata and without surprises.
+sidebar:
+  order: 10
+---
+Every write in the module ends in the same place: a chunk is updated and marked dirty, and the renderer picks it up
+later. Writes create the chunk they land in; nothing else is created.
+
+## One block
+
+### `world:WriteVoxel(x, y, z, reference, metadata?)`
+
+```lua
+world:WriteVoxel(0, 0, 0, "Stone")
+world:WriteVoxel(0, 0, 0, 1)              -- same block, by Id
+world:WriteVoxel(0, 0, 0, nil)            -- erase
+world:WriteVoxel(10, 2, 3, "Grass", data) -- with metadata
+```
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `x`, `y`, `z` | `number` | yes | Block coordinate. Any integer, negative allowed |
+| `reference` | `string \| number \| nil` | yes | Block name, block Id, or `nil` to erase |
+| `metadata` | `buffer?` | no | Bytes for this block, or `nil` for none |
+
+Notes:
+
+- Erasing drops the block's metadata. Writing a different block over a block also drops its old metadata.
+- Writing the value that is already stored is a **no-op**: it does not queue the chunk, so no re-mesh is wasted. This
+  makes it safe to call in a loop that mostly writes the same thing.
+- An unknown name or Id raises `Block does not exist.`
+
+## Thousands of blocks
+
+### `world:BulkWriteVoxel(voxels, groupMetadata?, uniqueMetadata?)`
+
+One call for many blocks, one dirty mark per chunk touched.
+
+```lua
+world:BulkWriteVoxel({
+    Stone = { 0, 0, 0,  1, 0, 0,  2, 0, 0 },   -- three Stone blocks
+    Dirt  = { 0, 1, 0 },                         -- one Dirt block
+    [0]   = { 9, 9, 9 },                         -- 0 as a key erases
+})
+```
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `voxels` | `{[string \| number]: {number}}` | yes | Each key is a block name, a block Id, or `0` to erase. Each value is a flat `x, y, z` list |
+| `groupMetadata` | `{{Metadata: buffer, Reference: {number}}}?` | no | One buffer applied to every listed coordinate |
+| `uniqueMetadata` | `{number \| buffer}?` | no | Flat `x, y, z, buffer` groups, four values per block |
+
+Order of effects, which decides who wins when a coordinate appears twice:
+
+1. **All blocks** are written. Writing over an existing block clears its metadata, exactly like `WriteVoxel`.
+2. **Group metadata** is applied.
+3. **Unique metadata** is applied.
+
+So later stages win. Metadata is applied to **whatever block is at that coordinate at that moment**, whether this call
+wrote it or not — and air never keeps metadata.
+
+Every array shape is validated **before** anything is written, so a malformed call changes nothing:
+
+| Error | Cause |
+| --- | --- |
+| `Invalid voxels data` | A coordinate list whose length is not a multiple of 3 |
+| `Invalid groupMetadata data` | A group `Reference` list whose length is not a multiple of 3 |
+| `Invalid uniqueMetadata data` | A flat list whose length is not a multiple of 4 |
+| `Block does not exist.` | An unknown name or Id — raised while writing, so earlier groups may already be applied |
+
+Table iteration order is not guaranteed. Do not let two keys write the same coordinate and expect a specific winner;
+write it once, or make the last write an explicit `WriteVoxel`.
+
+### Why it is fast
+
+`BulkWriteVoxel` resolves the block once per key, then walks each list keeping the last chunk looked up, because
+neighbouring coordinates usually share a chunk. Coordinates are used in the order you provide them — sorting is not
+required for correctness, only for speed.
+
+## Shapes
+
+All three shape functions take **block** coordinates and a name/Id, and `nil` **erases** the cells they cover.
+
+### `world:DrawVoxelCuboid(x000, y000, z000, dx, dy, dz, isfilled, name?, metadata?)`
+
+Draws from block `(x000, y000, z000)` to block `(x000 + dx, y000 + dy, z000 + dz)`, **both corners included**.
+
+```lua
+world:DrawVoxelCuboid(0, 0, 0, 8, 4, 8, true, "Dirt")      -- 9 × 5 × 9 solid box
+world:DrawVoxelCuboid(0, 0, 0, 8, 4, 8, false, "Stone")    -- a one-block-thick shell
+world:DrawVoxelCuboid(0, 0, 0, 8, 0, 8, false, nil)        -- erase a flat frame
+```
+
+- Negative deltas are allowed, so the corner can be any corner.
+- A zero delta makes a plane (two dimensions) or a line (one dimension).
+- `isfilled = false` keeps a shell exactly one block thick, so a box needs at least 3 blocks on an axis to look hollow.
+- `name` accepts a block name, a block Id, `nil`, or `0`. **This is the one shape that accepts `0`.**
+
+### `world:DrawVoxelCircle(radius, isfilled, name?, ox, oy, oz, rxOrMetadata?, ry?, rz?, metadata?)`
+
+A circle of the given radius around block `(ox, oy, oz)`, lying flat in the XZ plane by default.
+
+```lua
+world:DrawVoxelCircle(8, false, "Grass", 0, 4, 0)                        -- flat ring
+world:DrawVoxelCircle(8, true, "Stone", 0, 4, 0)                          -- filled disc
+world:DrawVoxelCircle(8, false, "Grass", 0, 4, 0, math.pi / 4, 0, 0)     -- tilted ring
+world:DrawVoxelCircle(8, true, "Stone", 0, 4, 0, metadataBuffer)          -- flat, with metadata
+```
+
+The seventh argument is overloaded:
+
+| You pass | Interpretation |
+| --- | --- |
+| A `buffer` | Flat circle, that buffer as metadata. Remaining arguments ignored |
+| A `number` | `rx` rotation in radians; `ry` and `rz` optional, default `0` |
+| `nil` | Flat circle, no metadata |
+
+Rotation is `CFrame.fromEulerAnglesXYZ(rx, ry, rz)` — the same order as `CFrame.Angles` — applied to a circle that
+starts flat in the XZ plane. A rotation that keeps the circle's normal vertical (including flipping it over) produces
+the same set of cells, so the module takes a cheaper path for it.
+
+Unlike the cuboid, **this function does not accept `0` as a name** — it resolves the reference and `0` is not a block.
+Use `nil` to erase.
+
+### `world:DrawVoxelSphere(radius, hollow, name?, ox, oy, oz, metadata?)`
+
+```lua
+world:DrawVoxelSphere(6, true, "Stone", 8, 5, 8)     -- shell
+world:DrawVoxelSphere(6, false, "Water", 8, 5, 8)    -- solid ball
+world:DrawVoxelSphere(6, true, nil, 8, 5, 8)         -- erase a spherical shell
+```
+
+- Radius and centre are in blocks.
+- A cell is inside when its **centre** is within `radius + 0.5` of the centre, so a radius of `0` is one block.
+- `hollow = true` keeps a shell one cell thick. Below radius `1` it draws the filled centre instead.
+- Again, `nil` erases; `0` is not accepted.
+
+## What happens after a write
+
+Nothing is rendered yet. Each touched chunk:
+
+1. Gets its `Data` (and `Metadata`) updated.
+2. Is marked dirty and queued **once**, if the value actually changed.
+
+The queue is drained by `world.Chunks:PopDirty()` — which `ChunkRenderer:Process` does for you. If you write 10,000
+blocks across 400 chunks, there are at most 400 queue entries, not 10,000.
+
+## Common patterns
+
+### Clearing a volume
+
+```lua
+world:DrawVoxelCuboid(x0, y0, z0, x1 - x0, y1 - y0, z1 - z0, true, nil)
+```
+
+### A floor
+
+```lua
+for x = -32, 32 do
+    for z = -32, 32 do
+        world:WriteVoxel(x, 0, z, "Grass")
+    end
+end
+```
+
+Use `BulkWriteVoxel` for anything bigger:
+
+```lua
+local coords = {}
+for x = -32, 32 do
+    for z = -32, 32 do
+        table.insert(coords, x)
+        table.insert(coords, 0)
+        table.insert(coords, z)
+    end
+end
+world:BulkWriteVoxel({ Grass = coords })
+```
+
+### Undo
+
+You do not need to snapshot chunks. Record what each edit replaced and write it back:
+
+```lua
+local history = {} :: {{x: number, y: number, z: number, id: number?}}
+
+local function edit(x: number, y: number, z: number, reference: string | number | nil)
+    local previous = world:ReadVoxel(x, y, z)
+    table.insert(history, {
+        x = x, y = y, z = z,
+        id = if previous ~= 0 then previous else nil,
+    })
+    world:WriteVoxel(x, y, z, reference)
+end
+
+local function undo()
+    local last = table.remove(history)
+    if last then
+        world:WriteVoxel(last.x, last.y, last.z, last.id)
+    end
+end
+```
+
+Metadata is not captured by that snippet. For a real undo, also store what `ReadVoxel(x, y, z, true)` returned.

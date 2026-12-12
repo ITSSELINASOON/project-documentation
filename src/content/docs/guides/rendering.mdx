@@ -1,0 +1,146 @@
+---
+title: Rendering
+description: Turn meshed chunks into Parts with ChunkRenderer — a per-frame budget, stable part keys, and the worker path.
+sidebar:
+  order: 13
+---
+VoxelWorld stores data; it never creates a Part. `ChunkRenderer` is the optional module that turns chunks into
+Instance geometry. You can ignore it and build your own renderer — everything it needs is in `world:MeshChunk(chunk)`.
+
+The split matters: **the data layer is the source of truth**, and rendering can run at a different rate, in a different
+place, or on a different machine.
+
+## How it works
+
+```
+edit → chunk marked dirty → ChunkRenderer:Process → PopDirty → MeshChunk → Model + Parts under Terrain[FolderName]
+```
+
+- One **Model** per chunk, named `"<cx>, <cy>, <cz>"`.
+- One **Part** per greedy cuboid, named by its numeric **cuboid key**.
+- A chunk with 20,000 blocks is typically 100–2,000 parts, not 20,000 — greedy meshing merges flat areas.
+- Parts are anchored, non-touchable, `SmoothPlastic`, and coloured from the block Id (a stable hue per Id). No material,
+  texture or lighting setup is applied.
+
+Part names are the key to cheap updates: when a chunk is re-meshed, parts whose key is unchanged are **reused**, only
+new cuboids are created and only vanished ones destroyed. That is what `Reconcile` does.
+
+## The renderer object
+
+```lua
+local ChunkRenderer = require(ReplicatedStorage.VoxelWorld.ChunkRenderer)
+local renderer = ChunkRenderer.new(world, "VoxelWorld_" .. world.Name)
+```
+
+`ChunkRenderer.new(world, folderName)` returns a renderer with four fields:
+
+| Field | Meaning |
+| --- | --- |
+| `World` | The world being rendered |
+| `FolderName` | Name of the folder under `workspace.Terrain` that holds the chunk models |
+| `Models` | `[chunkName] = Model` |
+| `PartMaps` | `[chunkName] = [cuboidKey] = Part` |
+
+The folder must exist — `VoxelWorld.new` creates `Terrain.VoxelWorld_<worldName>`, which is why the convention
+`"VoxelWorld_" .. world.Name` works.
+
+### `renderer:Process(budgetSeconds)`
+
+Pops dirty chunks until the budget is exhausted, meshes each and reconciles its model.
+
+```lua
+RunService.PreRender:Connect(function()
+    renderer:Process(0.004)   -- at most 4 ms of work this frame
+end)
+```
+
+The budget is checked *between* chunks, so one pathologically large chunk can still exceed it. Values around 2–5 ms keep
+frame time stable; a smaller budget spreads a big edit over more frames.
+
+Returns nothing. When the queue is empty it returns almost immediately — it is safe to call unconditionally every frame.
+
+### `renderer:Forget(cx, cy, cz)`
+
+Drops the cached model and part map for a chunk. Call it when something else replaced that chunk's geometry — most
+importantly after `world.Chunks:Set`, because the parts on screen no longer correspond to the new data.
+
+```lua
+world.Chunks:Set(cx, cy, cz, data, metadata)
+renderer:Forget(cx, cy, cz)
+```
+
+## The building blocks
+
+These are public because the worker path uses them directly.
+
+### `ChunkRenderer.BuildModel(name, mesh)`
+
+Builds a complete Model from a `Meshed` result, **not parented**. Parent it in one step so the DataModel sees a single
+insertion per chunk instead of one per Part:
+
+```lua
+local model = ChunkRenderer.BuildModel("0, 0, 0", mesh)
+model.Parent = worldFolder
+```
+
+### `ChunkRenderer.ChunkName(cx, cy, cz)`
+
+The model name for a chunk: `"<cx>, <cy>, <cz>"`. Use it whenever you need the same name the renderer uses.
+
+### `ChunkRenderer.Reconcile(partMap, mesh, create, destroy)`
+
+Brings a `[cuboidKey] = Part` map in line with a new mesh. Returns `created, destroyed`.
+
+```lua
+local created, destroyed = ChunkRenderer.Reconcile(partMap, mesh,
+    function(index) return makePartFor(mesh, index) end,
+    function(part) part:Destroy() end
+)
+```
+
+Parts whose key still exists are untouched. Write `create` and `destroy` for whatever object type you store — the
+function is generic, so you can reconcile Parts, meshes, or your own handles.
+
+## A complete render loop
+
+```lua
+-- StarterPlayerScripts/RenderVoxel.client.lua
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local VoxelWorld = require(ReplicatedStorage.VoxelWorld)
+local ChunkRenderer = require(ReplicatedStorage.VoxelWorld.ChunkRenderer)
+local Blocks = require(ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld)
+
+local world = VoxelWorld.new("Overworld", Blocks)
+local renderer = ChunkRenderer.new(world, "VoxelWorld_Overworld")
+
+RunService.PreRender:Connect(function()
+    renderer:Process(0.004)
+end)
+
+-- later, when data arrives:
+-- world:WriteVoxel(x, y, z, "Stone")   -- the renderer picks the chunk up automatically
+```
+
+## Large worlds: render in actors
+
+`Process` meshes on whatever thread calls it. For initial loads of hundreds of chunks that is too much for one frame,
+so the reference implementation does the expensive part in parallel actors:
+
+1. The server sends **compressed exports** (not chunks).
+2. An actor calls `EncodingService:DecompressBuffer` and decodes the buffer into a flat chunk **and** a cuboid list —
+   this is pure data work, ideal for `BindToMessageParallel`.
+3. `task.synchronize()`, then `ChunkRenderer.BuildModel` and one `.Parent` write per chunk.
+4. The actor fires a BindableEvent with the flat chunk; the main script calls `world.Chunks:Set(...)` and
+   `renderer:Forget(...)`, so the renderer does not fight the worker's model.
+
+`ClientEXAMPLE.WorkerTemplate` is the reference implementation of steps 2–4, including `DecodeExport` — the decoder for
+the export format documented in [Saving and loading](../saving/).
+
+## When not to use the renderer
+
+- If you need custom materials, textures or per-face geometry, write your own renderer on top of `MeshChunk`.
+- If you only need collision, use the block data with your own collision setup; the renderer's Parts are
+  `CanTouch = false` and are not meant for physics.
+- If you already have a streaming system, keep the data layer and replace both the renderer and the transport.

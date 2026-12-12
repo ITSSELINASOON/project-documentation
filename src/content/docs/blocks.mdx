@@ -1,0 +1,116 @@
+---
+title: Blocks and the catalog
+description: How to define block types, what the Id rules are, and how to use the two lookup tables.
+sidebar:
+  order: 4
+---
+A world is built from a catalog: a plain table that gives every block type a name and a numeric `Id`.
+
+```lua
+-- ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld
+return {
+    ["Stone"] = { Id = 1, MaxHealth = 100 },
+    ["Dirt"]  = { Id = 2 },
+    ["Grass"] = { Id = 3 },
+}
+```
+
+Pass it to `VoxelWorld.new`:
+
+```lua
+local Blocks = require(ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld)
+local world = VoxelWorld.new("Overworld", Blocks)
+```
+
+## Rules
+
+| Rule | Detail |
+| --- | --- |
+| `Id` is required | A record without `Id` raises `No id detected.` during `VoxelWorld.new` |
+| `Id` is an integer | `1` to `65,535`. `0` is reserved for air and cannot be a block |
+| `Id` is unique | **Not checked.** Two names sharing an ID makes the second overwrite the first in the reverse lookup |
+| The name is the key | It is what you pass to `WriteVoxel`, shape drawing and queries |
+| Extra fields are free | Anything besides `Id` is ignored by VoxelWorld and kept for your own code |
+
+The constructor builds both directions once and freezes them:
+
+```lua
+world.ReferenceId["Stone"]   -- 1
+world.CrossReferenceId[1]    -- "Stone"
+```
+
+Because they are frozen, you cannot add a block at runtime. Define the full catalog before you create the world.
+
+## A larger catalog
+
+Nothing stops you from carrying gameplay data on each block:
+
+```lua
+return {
+    ["Air"]    = { Id = 1 },   -- not needed: air is a missing block, but a named one is allowed if you want an Id for it
+    ["Stone"]  = { Id = 2, MaxHealth = 100, Hardness = 3, Drops = "Cobblestone" },
+    ["Dirt"]   = { Id = 3, MaxHealth = 40,  Hardness = 1, Drops = "Dirt" },
+    ["Grass"]  = { Id = 4, MaxHealth = 40,  Hardness = 1, Drops = "Dirt" },
+    ["Sand"]   = { Id = 5, MaxHealth = 30,  Hardness = 1, Drops = "Sand" },
+    ["Wood"]   = { Id = 6, MaxHealth = 80,  Hardness = 2, Drops = "Wood" },
+    ["Leaves"] = { Id = 7, MaxHealth = 10,  Hardness = 1, Drops = nil },
+    ["Water"]  = { Id = 8, MaxHealth = math.huge, Hardness = 0 },
+}
+```
+
+`MaxHealth`, `Hardness` and `Drops` are never read by the module. Read them from your own code:
+
+```lua
+local definition = world.BlocksCollection[world.CrossReferenceId[id]]
+if definition and definition.Hardness then
+    -- mining time, loot table, sound, ...
+end
+```
+
+## Ids and air
+
+- `0` in `chunk.Data` always means air.
+- To erase a block, pass `nil` as the reference. Passing the numeric `0` works for most APIs, but not all — see
+  [Limits](../limits/) for the exact difference.
+- There is no requirement to define an "Air" block. Air is the absence of a block.
+
+## Resolving a reference yourself
+
+Everything that takes a reference accepts a name or an ID and calls the same internal resolver, which raises
+`Block does not exist.` for anything unknown. If you need to resolve in your own code, use the lookup tables rather
+than parsing:
+
+```lua
+local function resolve(reference: string | number): number
+    if type(reference) == "number" then
+        if world.CrossReferenceId[reference] then
+            return reference
+        end
+    elseif world.ReferenceId[reference] then
+        return world.ReferenceId[reference]
+    end
+    error("Block does not exist.")
+end
+```
+
+## Splitting catalogs per world
+
+A catalog is just a table, so you can build one programmatically — for example, merge a shared base with
+world-specific blocks, as long as the IDs stay unique:
+
+```lua
+local function merge(...: {{[string]: {Id: number}}})
+    local result = {}
+    for _, catalog in { ... } do
+        for name, record in catalog do
+            if result[name] then
+                error("Duplicate block name: " .. name)
+            end
+            result[name] = record
+        end
+    end
+    return result
+end
+```
+
+Each world has its own catalog, so two worlds in the same place can use different block sets.

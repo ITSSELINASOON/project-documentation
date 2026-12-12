@@ -1,0 +1,163 @@
+---
+title: Client and server
+description: The authority model, the remote contract, prediction, and the validation the server is expected to do.
+sidebar:
+  order: 15
+---
+The data layer does not talk over the network. It gives you two things that make networking straightforward: worlds are
+per-environment, and chunks export to plain buffers.
+
+The rule that everything else follows: **the server owns the world, the client owns a copy.**
+
+```text
+server                          client
+  world (authoritative)           world (a copy) + prediction
+      │                              │
+      │  export chunks ────────────► │  decode → Chunks:Set → BuildModel
+      │                              │
+      │ ◄──────────── mine / place ── │  predict locally, then ask
+      │  validate + apply            │
+      │  export the change ────────► │  install the confirmed result
+```
+
+## The reference remote contract
+
+The example place uses four RemoteEvents under `VoxelWorld.Remotes`:
+
+| Remote | Direction | Payload | Purpose |
+| --- | --- | --- | --- |
+| `ClientRender` | client → server | world name | "Send me this world" |
+| `ClientRender` | server → client | world name, `{buffer}` | The compressed chunks |
+| `MineAction` | client → server | ray origin, ray direction, block x, y, z | Request to break a block |
+| `PlaceAction` | client → server | ray origin, ray direction, block name, x, y, z | Request to place a block |
+| `BlockEdit` | server → client | x, y, z, block Id | The final, accepted edit — also used to correct a prediction |
+
+The two action remotes carry the **ray**, not just the coordinate. That is deliberate: the server re-casts the ray and
+checks that the requested block is actually reachable, instead of trusting a coordinate the client made up.
+
+## Joining
+
+```lua
+-- client
+Remotes.ClientRender:FireServer("Overworld")
+Remotes.ClientRender.OnClientEvent:Connect(function(worldName, chunks)
+    for _, compressed in chunks do
+        -- hand it to a worker (see Rendering) or decode inline
+    end
+end)
+```
+
+```lua
+-- server
+Remotes.ClientRender.OnServerEvent:Connect(function(player, worldName)
+    local world = VoxelWorld.from(worldName)
+    if not world then return end
+
+    local all = world:QueryChunks({ VoxelWorld.createQueryInfo("All") })
+    Remotes.ClientRender:FireClient(player, worldName, world:ExportChunks(all))
+end)
+```
+
+For a big world, do not send everything at once: split the export by region or by distance, and send the rest as the
+player moves. The query modes in [Chunk queries](../queries/) exist for exactly that.
+
+## Prediction
+
+Clicking a block must feel instant, so the client applies its own edit **before** the server confirms it:
+
+```lua
+local function predict(x: number, y: number, z: number, id: number)
+    world:WriteVoxel(x, y, z, if id ~= 0 then id else nil)
+    Remotes.MineAction:FireServer(rayOrigin, rayDirection, x, y, z)
+end
+```
+
+Then the server's `BlockEdit` arrives and either confirms the same value — in which case the write is a no-op and no
+re-mesh happens — or corrects it.
+
+### The race the example solves
+
+A snapshot and a prediction can arrive out of order: the player edits a chunk whose snapshot has not been decoded yet,
+and the snapshot then overwrites the edit. The example keeps a `pendingEdits` list per chunk name and replays it when
+the snapshot is installed:
+
+```lua
+local function onBlockEdit(x: number, y: number, z: number, id: number)
+    local cx, cy, cz = x // 32, y // 32, z // 32
+    if isLoading() and not world.Chunks:Peek(cx, cy, cz) then
+        -- the snapshot is not here yet: remember the edit
+        local list = pendingEdits[ChunkRenderer.ChunkName(cx, cy, cz)]
+        if not list then
+            list = {}
+            pendingEdits[ChunkRenderer.ChunkName(cx, cy, cz)] = list
+        end
+        table.insert(list, x); table.insert(list, y)
+        table.insert(list, z); table.insert(list, id)
+    else
+        world:WriteVoxel(x, y, z, if id ~= 0 then id else nil)
+    end
+end
+```
+
+Replay it right after `Chunks:Set` for that chunk. If you ever store a snapshot over a chunk that already has local
+edits, you need this or you will lose them.
+
+## What the server must validate
+
+The action remotes are client input. Treat every value as hostile until checked. `UnitConfiguration` holds the constants
+the example uses, so client and server share the numbers:
+
+| Check | Constant | Rule |
+| --- | --- | --- |
+| Reach | `Unit.BlockReach` | Distance from the ray origin to the block centre must be within reach |
+| Latency tolerance | `Unit.ReachTolerance` | The server accepts reach plus this, because the player moved while the packet travelled |
+| Camera sanity | `Unit.MaxOriginDistance` | Ignore requests whose origin is further from the character than this |
+| Rate limit | `Unit.MinActionInterval` | At most one action per player per interval |
+
+Also validate the obvious: the ray direction is a unit vector, the block is not air when mining, the block name exists in
+the catalog, and the target block is adjacent to the face the server's own raycast hit.
+
+```lua
+-- server
+Remotes.MineAction.OnServerEvent:Connect(function(player, origin, direction, bx, by, bz)
+    if typeof(origin) ~= "vector" or typeof(direction) ~= "vector" then return end
+    if typeof(bx) ~= "number" then return end
+
+    local character = player.Character
+    if not character then return end
+    if (origin - character:GetPivot().Position).Magnitude > Unit.MaxOriginDistance then return end
+
+    local hit = world:Raycast(origin, direction, Unit.BlockReach + Unit.ReachTolerance)
+    if not hit then return end
+
+    -- the client must have targeted the block the server's ray actually hits
+    if hit.ChunkX * 32 + hit.LocalRelativeX ~= bx then return end
+    -- ... same for y and z
+
+    world:WriteVoxel(bx, by, bz, nil)
+end)
+```
+
+## Keeping clients in sync after a join
+
+Once the initial snapshot is installed, every accepted edit is broadcast:
+
+```lua
+local function applyAndBroadcast(x: number, y: number, z: number, id: number)
+    world:WriteVoxel(x, y, z, if id ~= 0 then id else nil)
+    workspace.Terrain:SetAttribute("LastEdit", os.clock())   -- if you stream edits some other way
+    Remotes.BlockEdit:FireAllClients(x, y, z, id)
+end
+```
+
+A client that was not connected at the time simply does not receive the edit — which is correct, because its snapshot
+already includes it.
+
+## Simpler setups
+
+- **Single player / no networking:** create the world once, edit and render on the client, and let `Process` handle
+  re-meshing. No remotes needed.
+- **Small server-side worlds:** skip prediction. The round trip is usually under a frame at normal latencies; apply
+  edits on the server and broadcast.
+- **Big worlds:** stream by chunk query around each player, unload with a ring query, and keep exports in flight bounded
+  — the example caps chunks at the workers to avoid an unbounded queue.
