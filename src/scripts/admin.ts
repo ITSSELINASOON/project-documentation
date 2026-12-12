@@ -97,7 +97,8 @@ class Api {
     return data;
   }
 
-  repo() {
+  /** Cheap call that proves the token can see the repository. */
+  ping() {
     return this.call('GET', '');
   }
 
@@ -181,19 +182,27 @@ export function start(config: ConsoleConfig) {
     const input = document.getElementById('token') as HTMLInputElement;
     input.focus();
 
+    const button = document.getElementById('connect') as HTMLButtonElement;
+
     const connect = async () => {
       const value = input.value.trim();
-      if (!value) return;
-      setStatus('idle', 'Checking token...');
+      if (!value) {
+        input.focus();
+        return;
+      }
+      button.disabled = true;
+      button.textContent = 'Checking...';
       try {
         const candidate = new Api(value, config.repo, config.branch);
-        await candidate.repo();
+        await candidate.ping();
         token = value;
         api = candidate;
         localStorage.setItem(LS_TOKEN, value);
         renderShell();
         await loadFiles();
       } catch (err) {
+        button.disabled = false;
+        button.textContent = 'Connect';
         const message = err instanceof ApiError
           ? err.status === 401
             ? 'Token rejected (401). Check that it is current and has Contents access.'
@@ -205,7 +214,7 @@ export function start(config: ConsoleConfig) {
       }
     };
 
-    document.getElementById('connect')!.addEventListener('click', connect);
+    button.addEventListener('click', connect);
     input.addEventListener('keydown', (event) => {
       if ((event as KeyboardEvent).key === 'Enter') connect();
     });
