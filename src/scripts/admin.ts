@@ -579,7 +579,8 @@ export function start(config: ConsoleConfig) {
         .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
 
       renderRail();
-      setStatus('ok', projects.length + ' projects · ' + tree.length + ' pages');
+      const totalPages = [...counted.values()].reduce((sum, count) => sum + count, 0);
+      setStatus('ok', projects.length + ' projects · ' + totalPages + ' pages');
     } catch (err) {
       setStatus('err', 'Could not load projects: ' + errorText(err));
     }
@@ -971,8 +972,8 @@ export function start(config: ConsoleConfig) {
   /* ----------------------------------------------------------------- boot */
   async function boot() {
     renderShell();
-    await loadProjects();
     renderPane('<div class="ad-empty">Pick a project, or create one.</div>');
+    await loadProjects();
   }
 
   if (!token) {
