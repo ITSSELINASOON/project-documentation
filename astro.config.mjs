@@ -27,7 +27,7 @@ function projectSidebar() {
   /** @type {Map<string, any>} */
   const meta = new Map();
   try {
-    const list = existsSync(metaFile) ? JSON.parse(readFileSync(metaFile, 'utf8')) : [];
+    const list = existsSync(metaFile) ? JSON.parse(readFileSync(metaFile, 'utf8').replace(/^\uFEFF/, '')) : [];
     if (Array.isArray(list)) {
       for (const entry of list) if (entry && entry.slug) meta.set(entry.slug, entry);
     }

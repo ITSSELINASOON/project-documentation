@@ -168,7 +168,7 @@ class Api {
   async readText(path: string): Promise<{ text: string; sha: string } | null> {
     try {
       const data = await this.read(path);
-      return { text: b64decode(data.content), sha: data.sha };
+      return { text: b64decode(data.content).replace(/^\uFEFF/, ''), sha: data.sha };
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) return null;
       throw err;
