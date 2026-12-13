@@ -254,8 +254,17 @@ export function start(config: ConsoleConfig) {
   document.getElementById('signout')?.addEventListener('click', () => signOut());
 
   const setStatus = (kind: 'ok' | 'warn' | 'err' | 'idle', text: string, href?: string) => {
-    const bar = document.getElementById('status') ?? document.getElementById('status-global');
+    const local = document.getElementById('status');
+    const bar = local ?? document.getElementById('status-global');
     if (!bar) return;
+    // the editor has its own status line; do not leave a stale one in the rail
+    if (local) {
+      const global = document.getElementById('status-global');
+      if (global) {
+        global.textContent = '';
+        global.className = 'ad-status is-idle';
+      }
+    }
     bar.className = 'ad-status is-' + kind;
     bar.innerHTML = href
       ? enc(text) + ' <a href="' + enc(href) + '" target="_blank" rel="noreferrer">open</a>'

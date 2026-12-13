@@ -154,7 +154,8 @@ input:disabled { color: var(--vw-ink-3); }
   font-family: var(--vw-font-mono); font-size: 0.8125rem; line-height: 1.75;
   tab-size: 2;
 }
-.ad-preview-host { flex: 1; min-height: 12rem; display: flex; }
+.ad-preview-host { flex: 1; min-height: 12rem; }
+.ad-preview-host:not([hidden]) { display: flex; }
 .ad-preview { flex: 1; width: 100%; min-height: 12rem; border: 1px solid var(--sl-color-hairline-light); border-radius: 0.4rem; background: var(--vw-canvas); }
 .ad-actions { display: flex; align-items: center; gap: 0.5rem; }
 .ad-status { margin-left: auto; font-size: 0.8125rem; color: var(--vw-ink-3); }
