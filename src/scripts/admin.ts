@@ -923,6 +923,7 @@ export function start(config: ConsoleConfig) {
       if (description) nextDoc.set('description', description);
       if (order) nextDoc.setIn(['sidebar', 'order'], Number(order));
       const content = joinPage(nextDoc.toString({ lineWidth: 0 }), bodyEl.value);
+      const wasNew = !page.sha;
       setStatus('idle', 'Committing...');
       try {
         const result = await api.write(
@@ -937,6 +938,12 @@ export function start(config: ConsoleConfig) {
         page.dirty = false;
         const badge = document.getElementById('page-path');
         if (badge) badge.textContent = rel;
+        if (wasNew) {
+          pages.push({ path: page.path, name: page.path.split('/').pop() || '', sha: page.sha || '' });
+          pages.sort((a, b) => a.path.localeCompare(b.path));
+          if (project) project.pages = pages.length;
+          renderPages();
+        }
         setStatus('ok', 'Saved. The site rebuilds in about a minute.', result.commit.html_url);
       } catch (err) {
         const message =
@@ -977,12 +984,13 @@ export function start(config: ConsoleConfig) {
     if (!api || !project || !guardDirty()) return;
     const input = prompt(
       'New page path inside ' + project.slug + '\n\nFor example: guides/streaming or api/events',
-      'guides/'
+      'guides/streaming'
     );
     if (!input) return;
-    const rel = input.trim().replace(/^\/+/, '').replace(/\.mdx?$/, '');
-    if (!validPath(rel)) {
-      setStatus('err', 'Use letters, numbers, dashes and slashes only.');
+    const raw = input.trim().replace(/\.mdx?$/, '');
+    const rel = raw.replace(/^\/+/, '');
+    if (raw !== rel || !validPath(rel) || rel.endsWith('/')) {
+      setStatus('err', 'Use a relative path of letters, numbers, dashes and slashes.');
       return;
     }
     const path = config.contentRoot + '/' + project.slug + '/' + rel + '.mdx';
