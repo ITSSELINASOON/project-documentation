@@ -249,6 +249,8 @@ export function start(config: ConsoleConfig) {
   let pages: RepoFile[] = [];
   let page: OpenPage | null = null;
   let filter = '';
+  // Set by the editor while a page is open: repaints the preview from current state.
+  let onPreview: (() => void) | null = null;
 
   document.getElementById('theme-toggle')?.addEventListener('click', () => toggleTheme());
   document.getElementById('signout')?.addEventListener('click', () => signOut());
@@ -294,6 +296,7 @@ export function start(config: ConsoleConfig) {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     localStorage.setItem(LS_THEME, next);
+    onPreview?.();
   }
 
   function signOut() {
@@ -529,6 +532,7 @@ export function start(config: ConsoleConfig) {
   }
 
   function renderPane(html: string) {
+    onPreview = null;
     document.getElementById('editor')!.innerHTML = html;
   }
 
@@ -881,7 +885,6 @@ export function start(config: ConsoleConfig) {
     const bodyEl = document.getElementById('f-body') as HTMLTextAreaElement;
     bodyEl.value = page.body;
     const previewHost = document.getElementById('preview-host')!;
-    let frame: HTMLIFrameElement | null = null;
 
     bodyEl.addEventListener('input', markDirty);
     ['f-title', 'f-desc', 'f-order'].forEach((id) =>
@@ -889,21 +892,28 @@ export function start(config: ConsoleConfig) {
     );
 
     /* The preview never touches this document: marked does not sanitise, and a
-     * pasted <img onerror> would otherwise run here with access to localStorage. */
-    const renderPreview = async () => {
-      const rendered = await marked.parse(bodyEl.value);
-      if (!frame) {
-        frame = document.createElement('iframe');
-        frame.className = 'ad-preview' + (document.documentElement.dataset.theme === 'light' ? ' is-light' : '') + '';
-        frame.title = 'Preview';
-        frame.setAttribute('sandbox', '');
-        previewHost.appendChild(frame);
-      }
+     * pasted <img onerror> would otherwise run here with access to localStorage.
+     *
+     * Every show builds a fresh frame and sets srcdoc before attaching it. Reusing
+     * one frame means a navigation issued in the same tick as the pane swap can be
+     * dropped, which is what left the pane blank until something forced a repaint. */
+    const showPreview = async () => {
       const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+      const rendered = await marked.parse(bodyEl.value);
+      const frame = document.createElement('iframe');
+      frame.className = 'ad-preview';
+      frame.title = 'Preview';
+      frame.setAttribute('sandbox', '');
       frame.srcdoc =
         '<!doctype html><html><head><meta charset="utf-8"><style>' +
         previewCss(theme) +
         '</style></head><body>' + rendered + '</body></html>';
+      previewHost.replaceChildren(frame);
+    };
+
+    // theme toggles while the preview is up repaint it in the new palette
+    onPreview = () => {
+      if (!previewHost.hidden) void showPreview();
     };
 
     document.getElementById('tab-write')!.addEventListener('click', () => {
@@ -913,12 +923,12 @@ export function start(config: ConsoleConfig) {
       document.getElementById('tab-preview')!.classList.remove('is-active');
     });
 
-    document.getElementById('tab-preview')!.addEventListener('click', async () => {
+    document.getElementById('tab-preview')!.addEventListener('click', () => {
       bodyEl.hidden = true;
       previewHost.hidden = false;
       document.getElementById('tab-preview')!.classList.add('is-active');
       document.getElementById('tab-write')!.classList.remove('is-active');
-      await renderPreview();
+      void showPreview();
     });
 
     document.getElementById('save')!.addEventListener('click', async () => {

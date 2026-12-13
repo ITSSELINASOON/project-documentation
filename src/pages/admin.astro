@@ -50,6 +50,9 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 }
 .ad-brand { display: flex; align-items: center; gap: 0.55rem; font-family: var(--vw-font-display); font-weight: 600; letter-spacing: -0.02em; }
 .ad-brand img { width: 1.35rem; height: 1.35rem; }
+.ad-brand .ad-mark-light { display: none; }
+html[data-theme='light'] .ad-brand .ad-mark-dark { display: none; }
+html[data-theme='light'] .ad-brand .ad-mark-light { display: inline; }
 .ad-brand small { font-family: var(--vw-font-text); font-weight: 400; font-size: 0.75rem; letter-spacing: 0.09em; text-transform: uppercase; color: var(--vw-ink-3); }
 .ad-top .ad-repo { margin-left: auto; font-size: 0.78rem; color: var(--vw-ink-3); font-family: var(--vw-font-mono); }
 
@@ -177,7 +180,8 @@ input:disabled { color: var(--vw-ink-3); }
   <body>
     <header class="ad-top">
       <span class="ad-brand">
-        <img src={base + 'mark-dark.svg'} alt="" width="22" height="22" />
+        <img class="ad-mark-dark" src={base + 'mark-dark.svg'} alt="" width="22" height="22" />
+        <img class="ad-mark-light" src={base + 'mark-light.svg'} alt="" width="22" height="22" />
         Documentation <small>console</small>
       </span>
       <span class="ad-repo">{REPO}</span>
