@@ -6,5 +6,13 @@
     "accent": "#bfe97e",
     "accentLight": "#3d6a12",
     "order": 1
+  },
+  {
+    "slug": "seed-check",
+    "name": "Seed Check",
+    "description": "Checks the seeded landing page.",
+    "accent": "#f0a883",
+    "accentLight": "#a04a24",
+    "order": 2
   }
 ]
