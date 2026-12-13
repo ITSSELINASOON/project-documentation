@@ -243,6 +243,7 @@ export function start(config: ConsoleConfig) {
   let api: Api | null = null;
   let presets: Preset[] = [];
   let projects: ProjectMeta[] = [];
+  let projectsSha = '';
   let rail: 'projects' | 'pages' = 'projects';
   let project: ProjectMeta | null = null;
   let pages: RepoFile[] = [];
@@ -528,6 +529,7 @@ export function start(config: ConsoleConfig) {
     setStatus('idle', 'Loading projects...');
     try {
       const file = await api.readText(config.projectsFile);
+      projectsSha = file?.sha ?? '';
       let declared: Partial<ProjectMeta>[] = [];
       if (file) {
         try {
@@ -587,20 +589,36 @@ export function start(config: ConsoleConfig) {
   }
 
   /** Write the project list, retrying once if someone else committed first. */
+  /**
+   * Write the project list. GitHub's contents API can answer with the previous
+   * commit for a moment right after a write, so a conflict is retried with a
+   * short backoff instead of being reported as a failure.
+   */
+  /**
+   * Write the project list. The sha we keep from the last write is the only one
+   * we trust: a read straight after a commit can still describe the commit
+   * before it, which makes the follow-up save look like a conflict.
+   */
   async function writeProjects(entries: ProjectMeta[], message: string) {
     if (!api) throw new ApiError(0, 'Not connected');
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const fresh = await api.readText(config.projectsFile);
+    const payload = JSON.stringify(entries, null, 2) + '\n';
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        await api.write(config.projectsFile, JSON.stringify(entries, null, 2) + '\n', message, fresh?.sha ?? null);
+        const result = await api.write(config.projectsFile, payload, message, projectsSha || null);
+        projectsSha = result.content.sha;
         return;
       } catch (err) {
-        if (attempt === 0 && err instanceof ApiError && err.status === 409) continue;
+        const retryable = err instanceof ApiError && (err.status === 409 || err.status === 422);
+        if (attempt < 3 && retryable) {
+          await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1) * 2));
+          const fresh = await api.readText(config.projectsFile);
+          projectsSha = fresh?.sha ?? '';
+          continue;
+        }
         throw err;
       }
     }
   }
-
   function projectEntries(): ProjectMeta[] {
     return projects.map((item) => ({
       slug: item.slug,
@@ -743,7 +761,9 @@ export function start(config: ConsoleConfig) {
             'title: ' + name,
             ...(description ? ['description: ' + description] : []),
             'sidebar:',
+            '  label: Overview',
             '  order: 1',
+            'prev: false',
           ].join('\n');
           await api.write(config.contentRoot + '/' + slug + '/index.mdx', joinPage(fm, ''), 'docs: start project ' + slug, null);
         }
