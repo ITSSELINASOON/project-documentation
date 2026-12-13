@@ -9,16 +9,29 @@ per-environment, and chunks export to plain buffers.
 
 The rule that everything else follows: **the server owns the world, the client owns a copy.**
 
-```text
-server                          client
-  world (authoritative)           world (a copy) + prediction
-      │                              │
-      │  export chunks ────────────► │  decode → Chunks:Set → BuildModel
-      │                              │
-      │ ◄──────────── mine / place ── │  predict locally, then ask
-      │  validate + apply            │
-      │  export the change ────────► │  install the confirmed result
-```
+<figure class="vw-flow">
+  <div class="vw-flow-actors">
+    <div class="vw-flow-actor"><span class="vw-flow-who">server</span><span class="vw-flow-what">world · authoritative</span></div>
+    <div class="vw-flow-actor is-end"><span class="vw-flow-who">client</span><span class="vw-flow-what">world · a copy + prediction</span></div>
+  </div>
+  <ol class="vw-flow-rows">
+    <li class="vw-flow-row">
+      <div class="vw-flow-step">Export chunks</div>
+      <div class="vw-flow-link" data-dir="right" aria-hidden="true"></div>
+      <div class="vw-flow-step">Decode → <code>Chunks:Set</code> → <code>BuildModel</code></div>
+    </li>
+    <li class="vw-flow-row">
+      <div class="vw-flow-step">Validate, then apply</div>
+      <div class="vw-flow-link" data-dir="left" aria-hidden="true"></div>
+      <div class="vw-flow-step">Mine or place, predict locally, then ask</div>
+    </li>
+    <li class="vw-flow-row">
+      <div class="vw-flow-step">Export the change</div>
+      <div class="vw-flow-link" data-dir="right" aria-hidden="true"></div>
+      <div class="vw-flow-step">Install the confirmed result</div>
+    </li>
+  </ol>
+</figure>
 
 ## The reference remote contract
 

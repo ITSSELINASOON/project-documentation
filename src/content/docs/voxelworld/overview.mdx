@@ -5,6 +5,9 @@ sidebar:
   order: 2
   label: "Overview"
 ---
+
+import { FileTree } from '@astrojs/starlight/components';
+
 `VoxelWorld` is the data layer of a voxel engine. It stores blocks in chunks, edits them, searches them, casts rays at
 them, meshes them and packs whole chunks for the network or for storage. It never creates a Part by itself: rendering is
 a separate step that reads what the data layer produced (see [Rendering](../guides/rendering/)).
@@ -39,15 +42,15 @@ others are required by it or by the renderer.
 `VoxelWorld` is a ModuleScript with children, so it is both the entry point and the folder that keeps everything
 together:
 
-```text
-ReplicatedStorage
-└─ VoxelWorld            ModuleScript — require this
-   ├─ Types              ModuleScript
-   ├─ UnitConfiguration  ModuleScript
-   ├─ ChunkRenderer      ModuleScript
-   └─ BlocksCollection   Folder
-      └─ Overworld       ModuleScript — your block catalog
-```
+<FileTree>
+- ReplicatedStorage/
+  - **VoxelWorld** ModuleScript — require this
+    - Types ModuleScript
+    - UnitConfiguration ModuleScript
+    - ChunkRenderer ModuleScript
+    - BlocksCollection/
+      - Overworld ModuleScript — your block catalog
+</FileTree>
 
 ## At a glance
 

@@ -1,0 +1,53 @@
+---
+/*
+ * Starlight renders every project from one build, so the only per-project thing
+ * in the document is a handful of custom properties. They are emitted here, after
+ * Starlight's stylesheet, with a specificity that beats tokens.css.
+ *
+ * Colours are validated as plain hex before they reach the style tag: a project
+ * entry is data, and data never gets to break out of a stylesheet.
+ */
+import Default from '@astrojs/starlight/components/Head.astro';
+import { projectOf } from '../lib/projects';
+
+const route: any = (Astro.locals as any).starlightRoute || {};
+const id = String(route.id || route.entry?.id || '');
+const project = projectOf(id);
+
+const hex = (value: unknown): string | null => {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return /^#[0-9a-f]{6}$/i.test(text) ? text : null;
+};
+
+const dark = project ? hex(project.accent) : null;
+const light = project ? hex(project.accentLight) : null;
+
+const accentCss =
+  dark && light
+    ? "html[data-theme='dark']{--vw-accent:" + dark +
+      ";--vw-accent-wash:color-mix(in oklab," + dark + " 18%,var(--vw-canvas))" +
+      ";--sl-color-accent-high:color-mix(in oklab," + dark + " 78%,white)}" +
+      "html[data-theme='light']{--vw-accent:" + light +
+      ";--vw-accent-wash:color-mix(in oklab," + light + " 14%,var(--vw-canvas))" +
+      ";--sl-color-accent-high:color-mix(in oklab," + light + " 82%,black)}"
+    : '';
+
+/* GitHub Pages cannot send response headers, so this is the only place a policy
+ * can be declared. It is skipped in dev, where Vite's HMR socket would trip it. */
+const csp = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+---
+
+{import.meta.env.PROD && <meta http-equiv="content-security-policy" content={csp} />}
+<Default />
+{accentCss && <style is:inline set:html={accentCss}></style>}

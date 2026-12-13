@@ -1,6 +1,11 @@
 // @ts-check
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+
+const SITE = 'https://itsselinasoon.github.io';
+const BASE = '/project-documentation';
+const REPO = 'ITSSELINASOON/project-documentation';
 
 const FONTS =
   'https://fonts.googleapis.com/css2' +
@@ -9,38 +14,77 @@ const FONTS =
   '&family=JetBrains+Mono:wght@400;500' +
   '&display=swap';
 
+/**
+ * One collapsed sidebar group per project, labelled from src/data/projects.json
+ * and ordered by that file. The directories under src/content/docs are the source
+ * of truth for what exists, so a project created in the console appears in the
+ * sidebar after the next build without anyone editing this file.
+ */
+function projectSidebar() {
+  const docsDir = new URL('./src/content/docs/', import.meta.url);
+  const metaFile = new URL('./src/data/projects.json', import.meta.url);
+
+  /** @type {Map<string, any>} */
+  const meta = new Map();
+  try {
+    const list = existsSync(metaFile) ? JSON.parse(readFileSync(metaFile, 'utf8')) : [];
+    if (Array.isArray(list)) {
+      for (const entry of list) if (entry && entry.slug) meta.set(entry.slug, entry);
+    }
+  } catch {
+    // A malformed projects.json must not break the build; directories still list.
+  }
+
+  const groups = readdirSync(docsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .map((slug) => ({
+      slug,
+      order: typeof meta.get(slug)?.order === 'number' ? meta.get(slug).order : 99,
+      group: {
+        label: meta.get(slug)?.name || slug,
+        collapsed: true,
+        items: [{ autogenerate: { directory: slug } }],
+      },
+    }))
+    .sort((a, b) => a.order - b.order || a.slug.localeCompare(b.slug))
+    .map((item) => item.group);
+
+  return [{ label: 'All projects', link: '/' }, ...groups];
+}
+
 export default defineConfig({
-  site: 'https://itsselinasoon.github.io',
-  base: '/voxelworld-docs',
+  site: SITE,
+  base: BASE,
   integrations: [
     starlight({
-      title: 'Voxel World',
+      title: 'Documentation',
       description:
-        'Documentation for the Voxel World Luau module: a chunked voxel data layer for Roblox that stores, edits, queries, raycasts, meshes and exports block worlds.',
+        'Documentation for the projects I build: reference and guides, project by project, each with its own section.',
       logo: {
         light: './src/assets/mark-light.svg',
         dark: './src/assets/mark-dark.svg',
-        alt: 'Voxel World',
+        alt: 'Documentation',
         replacesTitle: false,
       },
       favicon: '/favicon.svg',
       customCss: ['./src/styles/theme.css'],
+      components: {
+        Head: './src/components/Head.astro',
+      },
 
-      // Navigation is generated from the content folder, so pages created in
-      // the /admin dashboard appear automatically. Ordering comes from each
-      // page's sidebar.order frontmatter.
-      sidebar: [{ autogenerate: { directory: '' } }],
+      sidebar: projectSidebar(),
 
       lastUpdated: true,
       credits: false,
       editLink: {
-        baseUrl: 'https://github.com/ITSSELINASOON/voxelworld-docs/edit/main/',
+        baseUrl: 'https://github.com/' + REPO + '/edit/main/',
       },
       social: [
         {
           icon: 'github',
           label: 'GitHub',
-          href: 'https://github.com/ITSSELINASOON/voxelworld-docs',
+          href: 'https://github.com/' + REPO,
         },
       ],
       expressiveCode: {

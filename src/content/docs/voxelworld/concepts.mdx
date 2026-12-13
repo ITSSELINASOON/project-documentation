@@ -31,12 +31,12 @@ Block `(70, 0, 0)` therefore occupies studs `280` to `284` on X. The **block cen
 
 ## 2. The grid
 
-```
-BlockScale          = 4 studs per block edge
-ChunkScaleInBlock   = 32 blocks per chunk edge
-ChunkScaleInStuds   = 128 studs per chunk edge
-Blocks per chunk    = 32 × 32 × 32 = 32,768
-```
+<div class="vw-meta">
+  <div><span class="vw-meta-k">Block edge</span><span class="vw-meta-v">4 studs · <code>Unit.BlockScale</code></span></div>
+  <div><span class="vw-meta-k">Chunk edge</span><span class="vw-meta-v">32 blocks · <code>Unit.ChunkScaleInBlock</code></span></div>
+  <div><span class="vw-meta-k">Chunk edge</span><span class="vw-meta-v">128 studs · <code>Unit.ChunkScaleInStuds</code></span></div>
+  <div><span class="vw-meta-k">Per chunk</span><span class="vw-meta-v">32,768 blocks · 32 × 32 × 32</span></div>
+</div>
 
 A chunk is a cube of blocks. Chunks are indexed by integer chunk coordinates, so chunk `(0, 0, 0)` covers block
 coordinates `0` to `31` on every axis, chunk `(1, 0, 0)` covers `32` to `63`, and chunk `(-1, 0, 0)` covers

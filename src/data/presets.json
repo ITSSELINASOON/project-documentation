@@ -1,0 +1,10 @@
+[
+  { "id": "lime", "name": "Lime", "dark": "#bfe97e", "light": "#3d6a12" },
+  { "id": "moss", "name": "Moss", "dark": "#a6cf8e", "light": "#3f6b34" },
+  { "id": "ember", "name": "Ember", "dark": "#f0a883", "light": "#a04a24" },
+  { "id": "amber", "name": "Amber", "dark": "#e6c580", "light": "#7a5a14" },
+  { "id": "sky", "name": "Sky", "dark": "#93c9e6", "light": "#2b6076" },
+  { "id": "violet", "name": "Violet", "dark": "#c2abec", "light": "#5a3f91" },
+  { "id": "rose", "name": "Rose", "dark": "#eda9b5", "light": "#913a4c" },
+  { "id": "slate", "name": "Slate", "dark": "#b9c3cd", "light": "#3b4a57" }
+]

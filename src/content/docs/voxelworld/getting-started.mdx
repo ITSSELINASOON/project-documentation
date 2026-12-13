@@ -4,6 +4,9 @@ description: Put VoxelWorld in your place, create a world, write a block, read i
 sidebar:
   order: 1
 ---
+
+import { FileTree } from '@astrojs/starlight/components';
+
 Six steps, no prior knowledge of the module.
 
 ## 1. Install
@@ -12,15 +15,15 @@ Copy the `VoxelWorld` ModuleScript into your own `ReplicatedStorage`, together w
 work as a group: `VoxelWorld` requires `Types` and `UnitConfiguration` from next to itself, and `ChunkRenderer`
 requires `Types` from its parent.
 
-```text
-ReplicatedStorage
-└─ VoxelWorld            ModuleScript
-   ├─ Types              ModuleScript
-   ├─ UnitConfiguration  ModuleScript
-   ├─ ChunkRenderer      ModuleScript
-   └─ BlocksCollection   Folder
-      └─ Overworld       ModuleScript
-```
+<FileTree>
+- ReplicatedStorage/
+  - **VoxelWorld** ModuleScript — require this
+    - Types ModuleScript
+    - UnitConfiguration ModuleScript
+    - ChunkRenderer ModuleScript
+    - BlocksCollection/
+      - Overworld ModuleScript — your block catalog
+</FileTree>
 
 The `ClientEXAMPLE`, `Inputs` and `Remotes` instances in the reference place are an integration example. Keep them only
 if you want a working mining and placing demo; the four modules above are the reusable part.

@@ -381,3 +381,227 @@ starlight-toc a[aria-current='true'] {
 #starlight__sidebar nav.sidebar a.large {
   color: var(--vw-ink);
 }
+
+/* ================================================== project grid (hub) */
+.vw-tiles-projects {
+  grid-template-columns: repeat(auto-fit, minmax(16.5rem, 1fr));
+}
+
+.vw-tile-link {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color var(--vw-dur) var(--vw-ease);
+}
+
+.vw-tile-link:hover {
+  background: var(--vw-surface);
+}
+
+.vw-tile-link:hover h3 {
+  color: var(--sl-color-text-accent);
+}
+
+.vw-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.45rem;
+}
+
+.vw-tile-head h3 {
+  margin: 0;
+}
+
+.vw-dot {
+  flex: none;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--vw-ink) 14%, transparent);
+}
+
+.vw-tile-count {
+  display: block;
+  margin: 0.9rem 0 0;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--vw-ink-3);
+}
+
+.vw-meta-v {
+  overflow-wrap: anywhere;
+}
+
+.vw-meta-v code {
+  font-size: 0.85em;
+}
+
+/* ================================================ pipeline (linear flow) */
+.vw-pipeline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  margin: 1.25rem 0 1.75rem;
+  padding: 0.85rem 1rem;
+  list-style: none;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: var(--vw-radius);
+  background: var(--vw-surface);
+}
+
+.vw-pipeline li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--vw-ink-2);
+}
+
+.vw-pipeline li + li::before {
+  content: '→';
+  font-size: 0.95rem;
+  line-height: 1;
+  color: var(--vw-ink-3);
+}
+
+.vw-pipeline code {
+  padding: 0.12em 0.36em;
+  border-radius: 0.25rem;
+  background: var(--vw-surface-2);
+  color: var(--vw-ink);
+  font-size: 0.82em;
+}
+
+/* ============================================= flow (server <-> client) */
+.vw-flow {
+  margin: 1.5rem 0 1.75rem;
+  padding: 0.9rem 1.1rem 1.1rem;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: var(--vw-radius);
+  background: var(--vw-surface);
+}
+
+.vw-flow-actors,
+.vw-flow-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+}
+
+.vw-flow-actors {
+  padding-bottom: 0.7rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+.vw-flow-actor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.vw-flow-actor.is-end {
+  grid-column: 3;
+}
+
+.vw-flow-who {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--vw-ink-3);
+}
+
+.vw-flow-what {
+  font-size: 0.8125rem;
+  color: var(--vw-ink-2);
+}
+
+.vw-flow-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.vw-flow-row {
+  padding-top: 0.7rem;
+}
+
+.vw-flow-step {
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--vw-ink);
+}
+
+.vw-flow-step code {
+  padding: 0.1em 0.3em;
+  border-radius: 0.22rem;
+  background: var(--vw-surface-2);
+  font-size: 0.85em;
+}
+
+.vw-flow-link {
+  position: relative;
+  height: 1px;
+  background: var(--sl-color-hairline-light);
+}
+
+.vw-flow-link::after {
+  content: '';
+  position: absolute;
+  top: -3.5px;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+}
+
+.vw-flow-link[data-dir='right']::after {
+  right: 0;
+  border-left: 6px solid var(--vw-ink-3);
+}
+
+.vw-flow-link[data-dir='left']::after {
+  left: 0;
+  border-right: 6px solid var(--vw-ink-3);
+}
+
+@media (max-width: 40rem) {
+  .vw-flow-actors,
+  .vw-flow-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vw-flow-actor.is-end {
+    grid-column: auto;
+  }
+
+  .vw-flow-actors .vw-flow-actor + .vw-flow-actor {
+    margin-top: 0.35rem;
+  }
+
+  .vw-flow-link {
+    width: 1px;
+    height: 1.1rem;
+    margin-inline-start: 0.55rem;
+  }
+
+  .vw-flow-link::after {
+    top: auto;
+    bottom: 0;
+    left: -3.5px;
+    right: auto;
+    border-inline: 4px solid transparent;
+    border-top: 6px solid var(--vw-ink-3);
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+  }
+}
+
+/* ==================================================== starlight widgets */
+starlight-file-tree {
+  border-radius: var(--vw-radius);
+}

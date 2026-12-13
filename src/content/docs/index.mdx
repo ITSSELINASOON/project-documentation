@@ -1,70 +1,31 @@
 ---
-title: Documentation
-description: A chunked voxel data layer for Roblox. Store, edit, query, raycast, mesh and export block worlds from Luau.
+title: Projects
+description: Reference and guides for the projects I build — the systems, the API and the reasoning behind them.
 template: splash
 sidebar:
   hidden: true
 editUrl: false
 lastUpdated: false
+prev: false
+next: false
 hero:
-  title: A chunked voxel data layer for Roblox
-  tagline: Blocks live in flat 16-bit chunks. You get fast reads, fast writes, spatial queries, raycasts, greedy-meshed parts and a packed export for the network, and the module never creates a Part behind your back.
-  image:
-    file: ../../assets/hero-grid.svg
-    alt: ''
-  actions:
-    - text: Get started
-      link: ./getting-started/
-      icon: right-arrow
-    - text: API reference
-      link: ./api/module/
-      variant: secondary
+  title: Project documentation
+  tagline: Every project gets its own section, its own navigation and its own accent. Reference pages and guides, written and kept honest by hand.
 ---
 
-<div class="vw-meta">
-  <div><span class="vw-meta-k">Storage</span><span class="vw-meta-v">flat u16 chunks</span></div>
-  <div><span class="vw-meta-k">Block ids</span><span class="vw-meta-v">1 to 65,535</span></div>
-  <div><span class="vw-meta-k">Export</span><span class="vw-meta-v">greedy mesh + zstd</span></div>
-  <div><span class="vw-meta-k">Written in</span><span class="vw-meta-v">Luau</span></div>
+import { projects } from '../../lib/projects';
+
+<div class="vw-tiles vw-tiles-projects">
+  {projects.map((project) => (
+    <a class="vw-tile vw-tile-link" href={project.slug + '/'}>
+      <span class="vw-tile-head">
+        <span class="vw-dot" style={{ background: project.accent }} aria-hidden="true" />
+        <h3>{project.name}</h3>
+      </span>
+      <p>{project.description}</p>
+      <span class="vw-tile-count">{project.pages} pages</span>
+    </a>
+  ))}
 </div>
 
-<div class="vw-tiles">
-  <div class="vw-tile">
-    <h3>Chunked storage</h3>
-    <p>Each chunk is a flat buffer of unsigned 16-bit block ids plus per-cell metadata. Air is <code>0</code>, so an empty chunk costs almost nothing.</p>
-  </div>
-  <div class="vw-tile">
-    <h3>Edit and query</h3>
-    <p>Write single cells, shapes and cuboids. Read them back, raycast for the block under the cursor, or sweep a whole region with <code>QueryChunks</code>.</p>
-  </div>
-  <div class="vw-tile">
-    <h3>Mesh on demand</h3>
-    <p>Changed chunks go on a dirty queue. The renderer greedy-meshes only those and reconciles the parts, leaving untouched chunks alone.</p>
-  </div>
-  <div class="vw-tile">
-    <h3>Cheap to send</h3>
-    <p><code>ExportChunks</code> packs a set of chunks into one buffer, around 13 KB for a sample chunk: small enough to replicate whole regions.</p>
-  </div>
-</div>
-
-## Six lines to a world
-
-```lua
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local VoxelWorld = require(ReplicatedStorage.VoxelWorld)
-local Blocks = require(ReplicatedStorage.VoxelWorld.BlocksCollection.Overworld)
-
-local world = VoxelWorld.new("Overworld", Blocks)
-world:WriteVoxel(12, 0, 8, "Stone")
-print(world:ReadVoxel(12, 0, 8))   -- 1
-```
-
-The data layer stops there. Rendering is a separate step that reads what the module produced, so an unmounted chunk costs
-nothing and a headless server never builds a Part.
-
-## Start here
-
-- **New to the module?** [Getting started](./getting-started/) builds a working, rendered world in six steps.
-- **Want the rules first?** [Core concepts](./concepts/) covers block coordinates versus studs, the chunk grid, metadata and the dirty queue.
-- **Looking up a method?** The [API reference](./api/module/) starts with the module table, then every World method, the chunk store and the renderer.
-- **Just need code?** [Recipes](./recipes/) has copy-paste answers for terrain, editing, picking, saving and querying.
+{projects.length === 0 && <p class="vw-tile-count">No projects yet. Add one from the console.</p>}

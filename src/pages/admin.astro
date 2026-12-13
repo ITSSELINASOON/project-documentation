@@ -2,6 +2,9 @@
 import '../styles/tokens.css';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '') + '/';
+const REPO = 'ITSSELINASOON/project-documentation';
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src https://api.github.com; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..700&family=Inter:wght@400..600&family=JetBrains+Mono:wght@400;500&display=swap";
 ---
 
 <!doctype html>
@@ -10,8 +13,13 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '') + '/';
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
-    <title>Console · Voxel World</title>
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="content-security-policy" content={CSP} />
+    <title>Console · Documentation</title>
     <link rel="icon" href={base + 'favicon.svg'} />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href={FONTS} />
     <script is:inline>
       document.documentElement.dataset.theme =
         localStorage.getItem('vw.docs.theme') ||
@@ -35,7 +43,7 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 :focus-visible { outline: 2px solid var(--vw-accent); outline-offset: 2px; }
 
 .ad-top {
-  display: flex; align-items: center; gap: 0.75rem;
+  display: flex; align-items: center; gap: 0.6rem;
   height: 3.25rem; padding: 0 1rem;
   border-bottom: 1px solid var(--sl-color-hairline-light);
   background: var(--vw-surface);
@@ -64,21 +72,23 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 
 /* -------------------------------------------------------------- connect */
 .ad-connect {
-  max-width: 40rem; margin: 10vh auto; padding: 2rem;
+  max-width: 40rem; margin: 9vh auto; padding: 2rem;
   border: 1px solid var(--sl-color-hairline-light); border-radius: 0.75rem;
   background: var(--vw-surface);
 }
 .ad-connect h1 { margin: 0 0 0.75rem; font-family: var(--vw-font-display); font-size: 1.5rem; letter-spacing: -0.02em; }
 .ad-connect p { margin: 0 0 1rem; color: var(--vw-ink-2); line-height: 1.6; font-size: 0.9rem; }
 .ad-connect .ad-hint { font-size: 0.8125rem; color: var(--vw-ink-3); margin: 1rem 0 0; line-height: 1.6; }
-.ad-connect .ad-error { color: #e0746c; }
+.ad-connect .ad-error, .ad-error { color: #e0746c; }
 .ad-row { display: flex; gap: 0.6rem; margin-top: 1rem; }
 
 /* ---------------------------------------------------------------- grid */
 .ad-grid { display: grid; grid-template-columns: 18rem 1fr; height: calc(100dvh - 3.25rem); }
 .ad-list { display: flex; flex-direction: column; min-height: 0; border-inline-end: 1px solid var(--sl-color-hairline-light); background: var(--vw-surface); }
+.ad-rail-head { display: flex; flex-direction: column; }
 .ad-list-head { display: flex; gap: 0.5rem; padding: 0.7rem; border-bottom: 1px solid var(--sl-color-hairline-light); }
-.ad-list-foot { display: flex; gap: 0.5rem; padding: 0.6rem 0.7rem; border-top: 1px solid var(--sl-color-hairline-light); }
+.ad-list-foot { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.6rem 0.7rem; border-top: 1px solid var(--sl-color-hairline-light); }
+.ad-rail-title { padding: 0.55rem 0.9rem; font-family: var(--vw-font-display); font-weight: 600; font-size: 0.95rem; letter-spacing: -0.01em; color: var(--vw-ink); }
 .ad-files { flex: 1; overflow: auto; padding: 0.35rem 0.5rem 1rem; }
 .ad-group { padding: 0.9rem 0.4rem 0.3rem; font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--vw-ink-3); }
 .ad-file {
@@ -89,17 +99,24 @@ a { color: var(--sl-color-text-accent); text-decoration-color: color-mix(in okla
 .ad-file:hover { background: var(--vw-surface-2); color: var(--vw-ink); }
 .ad-file.is-active { color: var(--sl-color-text-accent); font-weight: 500; box-shadow: inset 2px 0 0 var(--vw-accent); background: var(--vw-surface-2); }
 
+.ad-project { display: flex; flex-direction: column; gap: 0.15rem; padding: 0.5rem 0.45rem; }
+.ad-project-name { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; }
+.ad-project-meta { font-family: var(--vw-font-mono); font-size: 0.72rem; color: var(--vw-ink-3); }
+.ad-dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; box-shadow: 0 0 0 1px color-mix(in oklab, var(--vw-ink) 16%, transparent); }
+
 /* -------------------------------------------------------------- editor */
-.ad-editor { display: flex; flex-direction: column; gap: 0.7rem; min-height: 0; padding: 1rem 1.25rem 1.1rem; }
+.ad-editor { display: flex; flex-direction: column; gap: 0.7rem; min-height: 0; padding: 1rem 1.25rem 1.1rem; overflow: auto; }
 .ad-empty { margin: auto; color: var(--vw-ink-3); font-size: 0.9rem; }
-.ad-editor-head { display: flex; align-items: center; gap: 1rem; }
+.ad-editor-head { display: flex; align-items: center; gap: 0.8rem; }
 .ad-path { font-family: var(--vw-font-mono); font-size: 0.8rem; color: var(--vw-ink-3); }
-.ad-editor-head .ad-btn { margin-left: auto; }
+.ad-editor-head .ad-btn, .ad-editor-head .ad-status { margin-left: auto; }
+.ad-editor-head .ad-btn + .ad-status { margin-left: 0; }
 .ad-fields {
   display: grid; gap: 0.6rem;
   grid-template-columns: minmax(0, 1fr) 7rem;
   grid-template-areas: 'title order' 'desc desc';
 }
+.ad-fields-2 { display: grid; gap: 0.6rem; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .ad-field.title { grid-area: title; }
 .ad-field.order { grid-area: order; }
 .ad-field.span { grid-area: desc; }
@@ -110,6 +127,21 @@ input, textarea {
   border-radius: 0.4rem; padding: 0.5rem 0.6rem; width: 100%;
 }
 input:focus, textarea:focus { outline: none; border-color: var(--vw-accent); box-shadow: 0 0 0 3px var(--vw-accent-wash); }
+input:disabled { color: var(--vw-ink-3); }
+
+/* ------------------------------------------------------------- swatches */
+.ad-swatches { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.15rem; }
+.ad-swatch {
+  display: inline-flex; align-items: center; gap: 0.35rem;
+  padding: 0.3rem 0.5rem; border-radius: 0.4rem; cursor: pointer;
+  border: 1px solid var(--sl-color-hairline-light); background: transparent;
+  font: inherit; font-size: 0.75rem; color: var(--vw-ink-2);
+}
+.ad-swatch:hover { border-color: var(--vw-accent); }
+.ad-swatch span { width: 0.7rem; height: 0.7rem; border-radius: 50%; }
+.ad-swatch em { font-style: normal; }
+
+/* ---------------------------------------------------------------- tabs */
 .ad-tabs { display: flex; gap: 0.1rem; border-bottom: 1px solid var(--sl-color-hairline-light); }
 .ad-tab {
   font: inherit; font-size: 0.8125rem; cursor: pointer; color: var(--vw-ink-3);
@@ -118,35 +150,26 @@ input:focus, textarea:focus { outline: none; border-color: var(--vw-accent); box
 }
 .ad-tab.is-active { color: var(--vw-ink); border-bottom-color: var(--vw-accent); }
 .ad-body {
-  flex: 1; min-height: 12rem; resize: none;
+  flex: 1; min-height: 12rem; resize: vertical;
   font-family: var(--vw-font-mono); font-size: 0.8125rem; line-height: 1.75;
   tab-size: 2;
 }
-.ad-preview {
-  flex: 1; overflow: auto; padding: 0.5rem 1.25rem 1.5rem;
-  border: 1px solid var(--sl-color-hairline-light); border-radius: 0.4rem;
-  background: var(--vw-canvas);
-}
-.ad-preview > :first-child { margin-top: 0.5rem; }
-.ad-preview h1, .ad-preview h2, .ad-preview h3 { font-family: var(--vw-font-display); letter-spacing: -0.015em; line-height: 1.25; }
-.ad-preview h2 { font-size: 1.25rem; margin-top: 1.75rem; padding-top: 1rem; border-top: 1px solid var(--sl-color-hairline-light); }
-.ad-preview h3 { font-size: 1.05rem; margin-top: 1.4rem; }
-.ad-preview code { font-family: var(--vw-font-mono); font-size: 0.85em; background: var(--vw-surface-2); padding: 0.1em 0.3em; border-radius: 0.25rem; }
-.ad-preview pre { background: var(--vw-surface); border: 1px solid var(--sl-color-hairline-light); border-radius: 0.4rem; padding: 0.8rem 1rem; overflow: auto; }
-.ad-preview pre code { background: none; padding: 0; }
-.ad-preview table { border-collapse: collapse; font-size: 0.875rem; }
-.ad-preview th, .ad-preview td { border: 1px solid var(--sl-color-hairline-light); padding: 0.4rem 0.6rem; text-align: left; }
+.ad-preview-host { flex: 1; min-height: 12rem; display: flex; }
+.ad-preview { flex: 1; width: 100%; min-height: 12rem; border: 1px solid var(--sl-color-hairline-light); border-radius: 0.4rem; background: var(--vw-canvas); }
 .ad-actions { display: flex; align-items: center; gap: 0.5rem; }
 .ad-status { margin-left: auto; font-size: 0.8125rem; color: var(--vw-ink-3); }
 #status-global { margin: 0; padding: 0 0.8rem 0.6rem; }
 .ad-status.is-ok { color: var(--sl-color-text-accent); }
 .ad-status.is-warn { color: #d8a94a; }
 .ad-status.is-err { color: #e0746c; }
+.ad-hint { font-size: 0.8125rem; color: var(--vw-ink-3); padding: 0.4rem 0.5rem; margin: 0; }
 
 @media (max-width: 52rem) {
   .ad-grid { grid-template-columns: 1fr; grid-template-rows: 40dvh 1fr; height: auto; }
   .ad-editor { height: 60dvh; }
-  .ad-fields { grid-template-columns: 1fr; }
+  .ad-fields, .ad-fields-2 { grid-template-columns: 1fr; grid-template-areas: none; }
+  .ad-field.title, .ad-field.order, .ad-field.span { grid-area: auto; }
+  .ad-top .ad-repo { display: none; }
 }
 </style>
   </head>
@@ -154,19 +177,22 @@ input:focus, textarea:focus { outline: none; border-color: var(--vw-accent); box
     <header class="ad-top">
       <span class="ad-brand">
         <img src={base + 'mark-dark.svg'} alt="" width="22" height="22" />
-        Voxel World <small>console</small>
+        Documentation <small>console</small>
       </span>
-      <span class="ad-repo">ITSSELINASOON/voxelworld-docs</span>
+      <span class="ad-repo">{REPO}</span>
+      <button id="signout" class="ad-btn ghost small" type="button">Sign out</button>
       <button id="theme-toggle" class="ad-btn ghost small" type="button">Theme</button>
     </header>
     <div id="app"></div>
     <script>
       import { start } from '../scripts/admin';
       start({
-        repo: 'ITSSELINASOON/voxelworld-docs',
+        repo: 'ITSSELINASOON/project-documentation',
         branch: 'main',
         contentRoot: 'src/content/docs',
-        siteBase: '/voxelworld-docs',
+        projectsFile: 'src/data/projects.json',
+        presetsFile: 'src/data/presets.json',
+        siteBase: '/project-documentation',
       });
     </script>
   </body>

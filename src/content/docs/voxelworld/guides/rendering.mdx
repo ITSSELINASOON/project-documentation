@@ -12,9 +12,14 @@ place, or on a different machine.
 
 ## How it works
 
-```
-edit → chunk marked dirty → ChunkRenderer:Process → PopDirty → MeshChunk → Model + Parts under Terrain[FolderName]
-```
+<ol class="vw-pipeline">
+  <li>edit</li>
+  <li>chunk marked dirty</li>
+  <li><code>ChunkRenderer:Process</code></li>
+  <li><code>PopDirty</code></li>
+  <li><code>MeshChunk</code></li>
+  <li>Model and Parts under <code>Terrain[FolderName]</code></li>
+</ol>
 
 - One **Model** per chunk, named `"<cx>, <cy>, <cz>"`.
 - One **Part** per greedy cuboid, named by its numeric **cuboid key**.
