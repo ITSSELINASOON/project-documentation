@@ -612,7 +612,7 @@ export function start(config: ConsoleConfig) {
     }));
   }
 
-  async function openProject(slug: string) {
+  async function openProject(slug: string, seed?: RepoFile[]) {
     if (!api || !guardDirty()) return;
     project = projects.find((item) => item.slug === slug) || null;
     if (!project) return;
@@ -621,7 +621,13 @@ export function start(config: ConsoleConfig) {
     filter = '';
     renderRail();
     renderPane('<div class="ad-empty">Pick a page, or create one.</div>');
-    await loadPages();
+    if (seed) {
+      pages = seed;
+      project.pages = seed.length;
+      renderPages();
+    } else {
+      await loadPages();
+    }
   }
 
   async function openSiteHome() {
@@ -741,9 +747,16 @@ export function start(config: ConsoleConfig) {
           ].join('\n');
           await api.write(config.contentRoot + '/' + slug + '/index.mdx', joinPage(fm, ''), 'docs: start project ' + slug, null);
         }
+        const stored: ProjectMeta = { ...entry, pages: isNew ? 1 : meta ? meta.pages : 0 };
+        const index = projects.findIndex((item) => item.slug === slug);
+        if (index >= 0) projects[index] = stored;
+        else projects.push(stored);
+        projects.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+        await openProject(
+          slug,
+          isNew ? [{ path: config.contentRoot + '/' + slug + '/index.mdx', name: 'index.mdx', sha: '' }] : undefined
+        );
         setStatus('ok', (isNew ? 'Created ' : 'Saved ') + slug + '. The site rebuilds in about a minute.');
-        await loadProjects();
-        await openProject(slug);
       } catch (err) {
         setStatus('err', 'Save failed: ' + errorText(err));
       }
@@ -767,10 +780,11 @@ export function start(config: ConsoleConfig) {
           projectEntries().filter((item) => item.slug !== meta.slug),
           'docs: remove project ' + meta.slug
         );
+        projects = projects.filter((item) => item.slug !== meta.slug);
         rail = 'projects';
         project = null;
         page = null;
-        await loadProjects();
+        renderRail();
         renderPane('<div class="ad-empty">Deleted ' + enc(meta.slug) + ' and ' + doomed.length + ' page(s).</div>');
         setStatus('ok', 'Deleted ' + meta.slug + '. The site rebuilds in about a minute.');
       } catch (err) {
@@ -924,14 +938,12 @@ export function start(config: ConsoleConfig) {
       if (!confirm('Delete ' + rel + ' from the repository? This cannot be undone from here.')) return;
       setStatus('idle', 'Deleting...');
       try {
-        const result = await api.remove(page.path, page.sha, 'docs: remove ' + rel);
+        const removedPath = page.path;
+        const result = await api.remove(removedPath, page.sha, 'docs: remove ' + rel);
         page = null;
-        if (project) {
-          await loadPages();
-        } else {
-          pages = [];
-          renderPages();
-        }
+        pages = pages.filter((file) => file.path !== removedPath);
+        if (project) project.pages = pages.length;
+        renderPages();
         renderPane('<div class="ad-empty">Deleted ' + enc(rel) + '. The site rebuilds in about a minute.</div>');
         setStatus('ok', 'Deleted ' + rel, result.commit.html_url);
       } catch (err) {
