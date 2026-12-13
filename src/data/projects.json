@@ -6,5 +6,13 @@
     "accent": "#bfe97e",
     "accentLight": "#3d6a12",
     "order": 1
+  },
+  {
+    "slug": "test-project",
+    "name": "Test Project",
+    "description": "A scratch project used to check the console.",
+    "accent": "#93c9e6",
+    "accentLight": "#2b6076",
+    "order": 2
   }
 ]
