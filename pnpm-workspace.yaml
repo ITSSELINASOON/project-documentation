@@ -2,3 +2,8 @@ minimumReleaseAgeExclude:
   - '@astrojs/starlight@0.43.3'
   - '@astrojs/vite-plugin-astro@0.1.6'
   - astro@7.5.1
+
+# Astro 7's Sätteri Markdown processor resolves its platform native binding
+# from the project root during prerendering.
+publicHoistPattern:
+  - '@bruits/*'

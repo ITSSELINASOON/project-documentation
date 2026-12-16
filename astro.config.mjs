@@ -2,6 +2,8 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import { unified } from '@astrojs/markdown-remark';
+import { docImagePlugin } from './src/lib/markdown-images.mjs';
 
 const SITE = 'https://itsselinasoon.github.io';
 const BASE = '/project-documentation';
@@ -56,6 +58,12 @@ function projectSidebar() {
 export default defineConfig({
   site: SITE,
   base: BASE,
+  markdown: {
+    // Astro 7 defaults to the Sätteri processor, which has no rehype hook. The
+    // unified processor keeps the image-metadata plugin working with Astro's
+    // image optimisation and Starlight's Markdown features.
+    processor: unified({ rehypePlugins: [docImagePlugin] }),
+  },
   integrations: [
     starlight({
       title: 'Documentation',

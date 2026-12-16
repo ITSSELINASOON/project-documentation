@@ -6,12 +6,27 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "test": "node --test \"tests/*.test.ts\"",
+    "test:e2e": "node scripts/e2e-admin.mjs"
   },
   "dependencies": {
+    "@astrojs/markdown-remark": "^7.4.0",
     "@astrojs/starlight": "^0.43.3",
+    "@tiptap/core": "3.35.2",
+    "@tiptap/extension-code-block-lowlight": "3.35.2",
+    "@tiptap/extension-color": "3.35.2",
+    "@tiptap/extension-image": "3.35.2",
+    "@tiptap/extension-list": "3.35.2",
+    "@tiptap/extension-placeholder": "3.35.2",
+    "@tiptap/extension-table": "3.35.2",
+    "@tiptap/extension-text-align": "3.35.2",
+    "@tiptap/extension-text-style": "3.35.2",
+    "@tiptap/pm": "3.35.2",
+    "@tiptap/starter-kit": "3.35.2",
     "astro": "^7.5.1",
-    "marked": "^18.4.1",
+    "highlight.js": "11.11.1",
+    "lowlight": "3.3.0",
     "yaml": "^2.9.1"
   },
   "packageManager": "pnpm@11.28.5"

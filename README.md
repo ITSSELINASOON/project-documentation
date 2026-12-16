@@ -48,16 +48,37 @@ Prefer structure over ASCII art:
 - **Value strips** - `<div class="vw-meta">` with `.vw-meta-k` / `.vw-meta-v` cells.
 - **Project tiles** - `<a class="vw-tile vw-tile-link">`, used on the hub.
 
+## Editing the documentation
+
+The `/admin` console (https://itsselinasoon.github.io/project-documentation/admin/) is a
+visual editor for these pages. Paste a fine-grained GitHub token with repository-scoped
+**Contents: Read and write**, pick a project and page, edit with the toolbar, and use
+**Save** to review and commit. Pages stay Markdown/MDX; images uploaded from the editor
+are committed under the page's `images/` directory.
+
+The editor is described in [docs/EDITOR.md](docs/EDITOR.md): conversion rules, raw-MDX
+handling, save workflow, security limits and known limitations.
+
+```bash
+pnpm test        # conversion, GitHub client and preview tests
+pnpm test:e2e    # headless browser run against a mocked GitHub API
+pnpm build       # production Astro build
+```
+
 ## Layout
 
 ```text
 src/components/Head.astro     per-project accent + content policy
 src/data/                     project list and accent presets
 src/lib/projects.ts           data merged with the content folders
+src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview
 src/pages/admin.astro         console shell
-src/scripts/admin.ts          console logic
+src/scripts/admin.ts          console data + save workflow
+src/scripts/editor/           Tiptap editor runtime and toolbar
 src/styles/tokens.css         palette and fonts for both themes
 src/styles/theme.css          site styling, imported by Starlight
+src/styles/admin.css          console shell styling
+src/styles/editor.css         editor/toolbar styling
 astro.config.mjs              site config, generated sidebar, fonts
 ```
 
