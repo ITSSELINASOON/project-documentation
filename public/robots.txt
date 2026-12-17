@@ -1,0 +1,4 @@
+# Public documentation site. The console under /admin/ is intentionally excluded.
+User-agent: *
+Allow: /
+Disallow: /project-documentation/admin/

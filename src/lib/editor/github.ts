@@ -93,10 +93,11 @@ export interface CommitResult {
   deleted: string[];
 }
 
-export interface LatestCommit {
+export interface CommitSummary {
   sha: string;
   message: string;
   date: string;
+  author: string;
   htmlUrl: string;
 }
 
@@ -266,53 +267,6 @@ export class GitHubClient {
     return { base64, sha: typeof entry.sha === 'string' ? entry.sha : '', size };
   }
 
-  /** Create or update one file through the Contents API. */
-  async writeFile(
-    path: string,
-    content: string,
-    message: string,
-    sha: string | null
-  ): Promise<{ sha: string; commitSha: string; commitUrl: string }> {
-    const repoPath = assertRepoPath(path);
-    const payload: Record<string, unknown> = {
-      message,
-      content: encodeUtf8Base64(content),
-      branch: this.branch,
-    };
-    if (sha) payload.sha = sha;
-    const data = asRecord(await this.request('PUT', this.contentsUrl(repoPath), payload));
-    const file = asRecord(data?.content);
-    const commit = asRecord(data?.commit);
-    if (!file || !commit || typeof file.sha !== 'string' || typeof commit.sha !== 'string') {
-      throw new GitHubError('server', 200, 'GitHub returned an unexpected response while saving ' + repoPath + '.');
-    }
-    return {
-      sha: file.sha,
-      commitSha: commit.sha,
-      commitUrl: typeof commit.html_url === 'string' ? commit.html_url : this.commitUrl(commit.sha),
-    };
-  }
-
-  /** Delete one file through the Contents API. */
-  async deleteFile(
-    path: string,
-    sha: string,
-    message: string
-  ): Promise<{ commitSha: string; commitUrl: string }> {
-    const repoPath = assertRepoPath(path);
-    const data = asRecord(
-      await this.request('DELETE', this.contentsUrl(repoPath), { message, sha, branch: this.branch })
-    );
-    const commit = asRecord(data?.commit);
-    if (!commit || typeof commit.sha !== 'string') {
-      throw new GitHubError('server', 200, 'GitHub returned an unexpected response while deleting ' + repoPath + '.');
-    }
-    return {
-      commitSha: commit.sha,
-      commitUrl: typeof commit.html_url === 'string' ? commit.html_url : this.commitUrl(commit.sha),
-    };
-  }
-
   /**
    * Commit several files and deletions in one commit.
    *
@@ -422,29 +376,56 @@ export class GitHubClient {
     };
   }
 
-  /** The newest commit on the branch, or null when the branch has none. */
-  async getLatestCommit(): Promise<LatestCommit | null> {
-    const data = await this.request(
-      'GET',
-      this.repoUrl() + '/commits?sha=' + encodeURIComponent(this.branch) + '&per_page=1'
-    );
-    if (!Array.isArray(data) || data.length === 0) return null;
-    const entry = asRecord(data[0]);
-    if (!entry) return null;
-    const commit = asRecord(entry.commit) ?? {};
-    const committer = asRecord(commit.committer) ?? {};
-    const author = asRecord(commit.author) ?? {};
-    return {
-      sha: typeof entry.sha === 'string' ? entry.sha : '',
-      message: typeof commit.message === 'string' ? commit.message : '',
-      date:
+  /** Recent commits on the branch, newest first (optionally for one path). */
+  async listCommits(options: { limit?: number; path?: string } = {}): Promise<CommitSummary[]> {
+    const requested = Number.isFinite(options.limit) ? Math.floor(options.limit as number) : 10;
+    const limit = Math.max(1, Math.min(30, requested));
+    let url =
+      this.repoUrl() +
+      '/commits?sha=' +
+      encodeURIComponent(this.branch) +
+      '&per_page=' +
+      String(limit);
+    const path = typeof options.path === 'string' ? options.path.trim() : '';
+    if (path) {
+      assertRepoPath(path);
+      url += '&path=' + encodeURIComponent(path);
+    }
+    const data = await this.request('GET', url);
+    if (!Array.isArray(data)) return [];
+    const commits: CommitSummary[] = [];
+    for (const item of data) {
+      const entry = asRecord(item);
+      if (!entry) continue;
+      const commit = asRecord(entry.commit) ?? {};
+      const committer = asRecord(commit.committer) ?? {};
+      const author = asRecord(commit.author) ?? {};
+      const sha = typeof entry.sha === 'string' ? entry.sha : '';
+      const date =
         typeof committer.date === 'string'
           ? committer.date
           : typeof author.date === 'string'
             ? author.date
-            : '',
-      htmlUrl: typeof entry.html_url === 'string' ? entry.html_url : '',
-    };
+            : '';
+      commits.push({
+        sha,
+        message: typeof commit.message === 'string' ? commit.message : '',
+        date,
+        author:
+          typeof author.name === 'string'
+            ? author.name
+            : typeof committer.name === 'string'
+              ? committer.name
+              : '',
+        htmlUrl:
+          typeof entry.html_url === 'string'
+            ? entry.html_url
+            : sha
+              ? this.commitUrl(sha)
+              : '',
+      });
+    }
+    return commits;
   }
 
   /* ------------------------------------------------------------ internals */

@@ -2,10 +2,10 @@
 import '../styles/tokens.css';
 import '../styles/admin.css';
 import '../styles/editor.css';
+import { REPO } from '../../site.config.mjs';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '') + '/';
-const REPO = 'ITSSELINASOON/project-documentation';
-const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://raw.githubusercontent.com; connect-src https://api.github.com; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://raw.githubusercontent.com; connect-src https://api.github.com; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..700&family=Inter:wght@400..600&family=JetBrains+Mono:wght@400;500&display=swap";
 ---
 
@@ -39,6 +39,7 @@ const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz
       <span class="ad-top-status" id="ad-status" role="status" aria-live="polite"></span>
       <div class="ad-top-actions">
         <button id="rail-toggle" class="ad-btn ghost small ad-rail-toggle" type="button" aria-controls="app" aria-expanded="false" hidden>Pages</button>
+        <button id="dashboard-open" class="ad-btn ghost small" type="button" data-testid="dashboard-open" hidden>Dashboard</button>
         <button id="theme-toggle" class="ad-btn ghost small" type="button" title="Toggle the colour theme">Theme</button>
         <button id="signout" class="ad-btn ghost small" type="button" hidden>Sign out</button>
       </div>
@@ -46,14 +47,8 @@ const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz
     <main id="app" class="ad-app"></main>
     <script>
       import { start } from '../scripts/admin';
-      start({
-        repo: 'ITSSELINASOON/project-documentation',
-        branch: 'main',
-        contentRoot: 'src/content/docs',
-        projectsFile: 'src/data/projects.json',
-        presetsFile: 'src/data/presets.json',
-        siteBase: '/project-documentation',
-      });
+      import { CONSOLE_CONFIG } from '../../site.config.mjs';
+      start(CONSOLE_CONFIG);
     </script>
   </body>
 </html>

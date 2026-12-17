@@ -53,6 +53,70 @@ test('the fake GitHub API is compatible with the real client', async () => {
   assert.equal(fake.files.has('src/content/docs/voxelworld/old.mdx'), false);
 });
 
+test('the fake GitHub commits endpoint supports limit, branch/sha and path filters', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  const page = await client.readText('src/content/docs/voxelworld/index.mdx');
+  assert.ok(page);
+
+  const initial = await client.listCommits({ limit: 5 });
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].message, 'Initial test state');
+
+  const result = await client.commitFiles({
+    message: 'docs: update overview',
+    files: [{ path: 'src/content/docs/voxelworld/index.mdx', content: '---\ntitle: Voxel World\n---\n\nUpdated.\n' }],
+    expectedShas: { 'src/content/docs/voxelworld/index.mdx': page.sha },
+  });
+
+  const all = await client.listCommits({ limit: 5 });
+  assert.deepEqual(all.map((entry) => entry.sha), [result.commitSha, initial[0].sha]);
+  assert.equal(all[0].message, 'docs: update overview');
+  assert.equal(all[0].htmlUrl, 'https://github.com/ITSSELINASOON/project-documentation/commit/' + result.commitSha);
+
+  const limited = await client.listCommits({ limit: 1 });
+  assert.deepEqual(limited.map((entry) => entry.sha), [result.commitSha]);
+
+  const byPath = await client.listCommits({ limit: 5, path: 'src/content/docs/voxelworld/index.mdx' });
+  assert.deepEqual(byPath.map((entry) => entry.sha), [result.commitSha, initial[0].sha]);
+
+  const otherPath = await client.listCommits({ limit: 5, path: 'src/content/docs/voxelworld/old.mdx' });
+  assert.deepEqual(otherPath.map((entry) => entry.sha), [initial[0].sha]);
+
+  const fromSha = await client.listCommits({ limit: 5, path: undefined });
+  assert.equal(fromSha.length, 2);
+});
+
+test('fake GitHub commits rejects an unknown sha', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const result = await fake.handle('GET', 'https://api.github.com/repos/' + REPO + '/commits?sha=does-not-exist', '');
+  assert.equal(result.status, 404);
+});
+
+test('fake GitHub can inject one failure or hold one request for UI state tests', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  fake.failNext((method, url) => method === 'GET' && url.includes('/commits?'), 503, 'Simulated outage');
+  const failed = await fake.handle('GET', 'https://api.github.com/repos/' + REPO + '/commits?sha=main', '');
+  assert.equal(failed.status, 503);
+  assert.match(failed.body, /Simulated outage/);
+  const recovered = await fake.handle('GET', 'https://api.github.com/repos/' + REPO + '/commits?sha=main', '');
+  assert.equal(recovered.status, 200);
+
+  let release;
+  const releaseHold = fake.holdNext((method, url) => method === 'GET' && url.endsWith('/repos/' + REPO));
+  assert.equal(typeof releaseHold, 'function');
+  const pending = fake.handle('GET', 'https://api.github.com/repos/' + REPO, '');
+  let settled = false;
+  void pending.then(() => {
+    settled = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  releaseHold();
+  const held = await pending;
+  assert.equal(held.status, 200);
+});
+
 test('stale expected sha is a conflict before any write', async () => {
   const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
   const client = clientFor(fake);

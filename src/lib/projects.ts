@@ -5,9 +5,7 @@
  */
 
 import data from '../data/projects.json';
-
-const FALLBACK_ACCENT = '#bfe97e';
-const FALLBACK_ACCENT_LIGHT = '#3d6a12';
+import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, safeAccent } from './project-meta';
 
 export interface Project {
   slug: string;
@@ -49,8 +47,8 @@ export const projects: Project[] = [...slugs]
       slug,
       name: entry.name || prettify(slug),
       description: entry.description || '',
-      accent: entry.accent || FALLBACK_ACCENT,
-      accentLight: entry.accentLight || FALLBACK_ACCENT_LIGHT,
+      accent: safeAccent(entry.accent, FALLBACK_ACCENT),
+      accentLight: safeAccent(entry.accentLight, FALLBACK_ACCENT_LIGHT),
       order: typeof entry.order === 'number' ? entry.order : 99,
       pages: counts.get(slug) || 0,
     };

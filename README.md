@@ -14,6 +14,7 @@ src/content/docs/<slug>/index.mdx its landing page
 src/data/projects.json            project list: name, slug, description, accents, order
 src/data/presets.json             accent presets
 src/lib/projects.ts               merges that data with the folders that exist
+site.config.mjs                   site URL, base path, repository, branch and file locations
 ```
 
 A project **is** a directory under `src/content/docs`. The sidebar group, the hub tile
@@ -51,19 +52,33 @@ Prefer structure over ASCII art:
 ## Editing the documentation
 
 The `/admin` console (https://itsselinasoon.github.io/project-documentation/admin/) is a
-visual editor for these pages. Paste a fine-grained GitHub token with repository-scoped
-**Contents: Read and write**, pick a project and page, edit with the toolbar, and use
-**Save** to review and commit. Pages stay Markdown/MDX; images uploaded from the editor
-are committed under the page's `images/` directory.
+visual editor and GitHub-backed overview for these pages. Paste a fine-grained GitHub token
+with repository-scoped **Contents: Read and write** (Metadata: Read is implied), pick a
+project and page, edit with the toolbar, and use **Save** to review and commit. Pages stay
+Markdown/MDX; images uploaded from the editor are committed under the page's `images/`
+directory.
+
+The **Dashboard** shows totals and content-health checks computed from the repository files
+plus recent commits from the GitHub API, with the time of the snapshot and links to the
+live site and workflow runs. It does not read Actions or deployment status (that needs
+`Actions: read`, which the console does not request), so publishing is described as an
+Astro + Starlight rebuild rather than reported as a deploy state. The `/admin/` page is
+`noindex`, excluded from the sitemap and disallowed in `public/robots.txt`.
 
 The editor is described in [docs/EDITOR.md](docs/EDITOR.md): conversion rules, raw-MDX
 handling, save workflow, security limits and known limitations.
 
+Requires **Node 24** or newer and **pnpm 11** or newer (`engines` in `package.json`).
+
 ```bash
-pnpm test        # conversion, GitHub client and preview tests
+pnpm test        # conversion, GitHub client, URL policy, dashboard and preview tests
 pnpm test:e2e    # headless browser run against a mocked GitHub API
 pnpm build       # production Astro build
 ```
+
+`pnpm test:e2e` uses an installed Chrome/Edge (override with `E2E_BROWSER`), can reuse a
+running dev server with `E2E_ORIGIN`, and writes screenshots to `../_ref/e2e` by default
+(override with `E2E_SHOTS`).
 
 ## Layout
 
@@ -71,21 +86,30 @@ pnpm build       # production Astro build
 src/components/Head.astro     per-project accent + content policy
 src/data/                     project list and accent presets
 src/lib/projects.ts           data merged with the content folders
-src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview
-src/pages/admin.astro         console shell
-src/scripts/admin.ts          console data + save workflow
+src/lib/project-meta.ts       accent colour validation and fallbacks
+src/lib/dashboard.ts          pure dashboard totals and content-health model
+src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview, URL policy
+src/pages/admin.astro         console shell (noindex, CSP, runtime config)
+src/scripts/admin.ts          console data, dashboard, save workflow
 src/scripts/editor/           Tiptap editor runtime and toolbar
 src/styles/tokens.css         palette and fonts for both themes
 src/styles/theme.css          site styling, imported by Starlight
-src/styles/admin.css          console shell styling
+src/styles/admin.css          console shell and dashboard styling
 src/styles/editor.css         editor/toolbar styling
-astro.config.mjs              site config, generated sidebar, fonts
+site.config.mjs               site/repository identity shared by build, console, e2e and tests
+astro.config.mjs              site config, generated sidebar, fonts, sitemap integration
+.github/workflows/ci.yml      pull-request / manual CI: install, test, build
+.github/workflows/deploy.yml  main-branch test gate + Pages build and deploy
 ```
 
 ## Deploy
 
-Push to `main`. `.github/workflows/deploy.yml` builds with pnpm and publishes `dist/`
-to Pages.
+Push to `main`. `.github/workflows/deploy.yml` runs `pnpm test`, builds with pnpm and
+publishes `dist/` to Pages. Pull requests and manual runs use `.github/workflows/ci.yml`.
+No TypeScript typecheck step is wired up yet (it would need `typescript` and
+`@astrojs/check` as dev dependencies); the Astro build and Node test runner are the
+current gates.
 
-The site uses `site` + `base` in `astro.config.mjs`; if the repository is renamed both
-must change, together with `siteBase` in `src/pages/admin.astro`.
+The site URL, base path, repository, branch and file locations live in `site.config.mjs`.
+`astro.config.mjs`, the console and the e2e suite import it; a custom Astro integration
+keeps `/admin/` out of the generated sitemap while `public/robots.txt` disallows it.

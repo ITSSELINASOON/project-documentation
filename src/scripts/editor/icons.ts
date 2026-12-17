@@ -47,8 +47,3 @@ export type IconName = keyof typeof ICONS;
 export function iconSvg(name: IconName): string {
   return ICONS[name] ?? '';
 }
-
-/** A labelled text chip used for table controls. */
-export function chipIcon(name: IconName, label: string): string {
-  return '';
-}

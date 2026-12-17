@@ -106,6 +106,14 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
     editor.view.dispatch(tr);
   };
 
+  const notifyImageError = (message: string): void => {
+    try {
+      window.dispatchEvent(new CustomEvent('vw:notice', { detail: { kind: 'err', message } }));
+    } catch {
+      /* notices are best-effort; the console still shows the error inline */
+    }
+  };
+
   const initialDocument = clone(options.document);
   normaliseContent(initialDocument.content ?? [], markRank);
 
@@ -127,7 +135,7 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
         const file = imageFileFrom(event.clipboardData);
         if (!file) return false;
         event.preventDefault();
-        void uploadAndInsertImage(editor, file, options.uploadImage);
+        void uploadAndInsertImage(editor, file, options.uploadImage, notifyImageError);
         return true;
       },
       handleDrop: (_view, event, _slice, moved) => {
@@ -135,7 +143,7 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
         const file = imageFileFrom(event.dataTransfer);
         if (!file) return false;
         event.preventDefault();
-        void uploadAndInsertImage(editor, file, options.uploadImage);
+        void uploadAndInsertImage(editor, file, options.uploadImage, notifyImageError);
         return true;
       },
     },
@@ -190,10 +198,10 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
       if (typeof window === 'undefined') return;
       window.dispatchEvent(new CustomEvent('vw:images-changed'));
     },
-    updateRawBlock(position: number, source: string): void {
-      if (destroyed) return;
+    updateRawBlock(position: number, source: string): boolean {
+      if (destroyed) return false;
       const node = editor.state.doc.nodeAt(position);
-      if (!node || node.type.name !== 'mdxBlock') return;
+      if (!node || node.type.name !== 'mdxBlock') return false;
       const firstLine = source.split('\n')[0] ?? '';
       const tr = editor.state.tr.setNodeMarkup(position, undefined, {
         ...node.attrs,
@@ -201,6 +209,7 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
         label: firstLine.slice(0, 90),
       });
       editor.view.dispatch(tr);
+      return true;
     },
     focus(): void {
       if (!destroyed) editor.commands.focus();

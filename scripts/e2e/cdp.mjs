@@ -1,19 +1,29 @@
 /*
  * Minimal Chrome DevTools Protocol client for the console end-to-end test.
  *
- * No Playwright dependency: launch Edge headless, talk to it over the CDP
- * websocket, and optionally fulfil api.github.com requests from an in-memory
- * fake repository. Node 24 provides fetch and WebSocket.
+ * No Playwright dependency: launch a Chromium-family browser (Edge or Chrome)
+ * headless, talk to it over the CDP websocket, and optionally fulfil
+ * api.github.com requests from an in-memory fake repository. Node 24 provides
+ * fetch and WebSocket. Set E2E_BROWSER to override the executable path.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const EDGE_PATHS = [
+const BROWSER_PATHS = [
+  process.env.E2E_BROWSER || '',
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-];
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+].filter(Boolean);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -22,8 +32,12 @@ function sleep(ms) {
 export async function launchBrowser(options = {}) {
   const port = options.port || 9333 + Math.floor(Math.random() * 300);
   const userDataDir = mkdtempSync(join(tmpdir(), 'vw-e2e-'));
-  const edge = options.executable || EDGE_PATHS.find((candidate) => existsSync(candidate));
-  if (!edge) throw new Error('Microsoft Edge was not found');
+  const executable = options.executable || BROWSER_PATHS.find((candidate) => existsSync(candidate));
+  if (!executable) {
+    throw new Error(
+      'No Chromium-family browser was found. Install Edge or Chrome, or set E2E_BROWSER to the executable path.'
+    );
+  }
   const args = [
     '--headless=new',
     '--disable-gpu',
@@ -37,7 +51,7 @@ export async function launchBrowser(options = {}) {
     '--window-size=' + (options.width || 1440) + ',' + (options.height || 1000),
     'about:blank',
   ];
-  const child = spawn(edge, args, { stdio: 'ignore' });
+  const child = spawn(executable, args, { stdio: 'ignore' });
   let target = null;
   for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
@@ -47,7 +61,7 @@ export async function launchBrowser(options = {}) {
     } catch {}
     await sleep(150);
   }
-  if (!target) throw new Error('Edge did not expose a page target');
+  if (!target) throw new Error('The browser did not expose a page target');
   const cdp = await connectCdp(target.webSocketDebuggerUrl);
   cdp.port = port;
   cdp.close = async () => {

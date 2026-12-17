@@ -62,8 +62,8 @@ export interface EditorRuntime {
   setInternalLinks(links: EditorPageLink[]): void;
   /** Repaint image nodes after pending uploads or a branch/config change. */
   refreshImages(): void;
-  /** Replace an mdxBlock's preserved source and refresh its label. */
-  updateRawBlock(position: number, source: string): void;
+  /** Replace an mdxBlock's preserved source and refresh its label. False if the block is gone. */
+  updateRawBlock(position: number, source: string): boolean;
   focus(): void;
   destroy(): void;
 }

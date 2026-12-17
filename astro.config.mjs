@@ -1,13 +1,12 @@
 // @ts-check
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import { unified } from '@astrojs/markdown-remark';
+import { BASE, BRANCH, CONTENT_ROOT, PROJECTS_FILE, REPO, SITE } from './site.config.mjs';
 import { docImagePlugin } from './src/lib/markdown-images.mjs';
-
-const SITE = 'https://itsselinasoon.github.io';
-const BASE = '/project-documentation';
-const REPO = 'ITSSELINASOON/project-documentation';
 
 const FONTS =
   'https://fonts.googleapis.com/css2' +
@@ -23,8 +22,8 @@ const FONTS =
  * sidebar after the next build without anyone editing this file.
  */
 function projectSidebar() {
-  const docsDir = new URL('./src/content/docs/', import.meta.url);
-  const metaFile = new URL('./src/data/projects.json', import.meta.url);
+  const docsDir = new URL('./' + CONTENT_ROOT + '/', import.meta.url);
+  const metaFile = new URL('./' + PROJECTS_FILE, import.meta.url);
 
   /** @type {Map<string, any>} */
   const meta = new Map();
@@ -53,6 +52,34 @@ function projectSidebar() {
     .map((item) => item.group);
 
   return [{ label: 'All projects', link: '/' }, ...groups];
+}
+
+/**
+ * The admin console is intentionally noindex and must not appear in the public
+ * sitemap. Starlight always mounts @astrojs/sitemap itself, so this hook runs
+ * after the build and strips the console route from the generated sitemap file.
+ */
+function excludeConsoleFromSitemap() {
+  return {
+    name: 'exclude-console-from-sitemap',
+    hooks: {
+      'astro:build:done': ({ dir, logger }) => {
+        const outDir = fileURLToPath(dir);
+        const publicPath = (BASE.replace(/\/$/, '') + '/admin/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const pattern = new RegExp('<url><loc>[^<]*' + publicPath + '</loc></url>', 'g');
+        for (const name of readdirSync(outDir)) {
+          if (!/^sitemap-\d+\.xml$/.test(name)) continue;
+          const file = join(outDir, name);
+          const before = readFileSync(file, 'utf8');
+          const after = before.replace(pattern, '');
+          if (after !== before) writeFileSync(file, after, 'utf8');
+          if (after === before && before.includes('/admin/')) {
+            logger.warn('Could not remove the console route from ' + name);
+          }
+        }
+      },
+    },
+  };
 }
 
 export default defineConfig({
@@ -86,7 +113,7 @@ export default defineConfig({
       lastUpdated: true,
       credits: false,
       editLink: {
-        baseUrl: 'https://github.com/' + REPO + '/edit/main/',
+        baseUrl: 'https://github.com/' + REPO + '/edit/' + BRANCH + '/',
       },
       social: [
         {
@@ -109,5 +136,7 @@ export default defineConfig({
         { tag: 'meta', attrs: { name: 'theme-color', content: '#0b0e0c' } },
       ],
     }),
+    // Registered after Starlight so its build hook runs after Starlight's sitemap.
+    excludeConsoleFromSitemap(),
   ],
 });

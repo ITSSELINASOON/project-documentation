@@ -16,6 +16,7 @@ import {
 } from './types.ts';
 import { serializeBody } from './serialize.ts';
 import { parseBody } from './parse.ts';
+import { checkImageSrc, checkLinkHref } from './url-policy.ts';
 
 export interface Issue {
   level: 'error' | 'warning';
@@ -23,12 +24,7 @@ export interface Issue {
 }
 
 export function isSafeHref(href: string): boolean {
-  const value = href.trim();
-  if (!value) return false;
-  if (value.startsWith('#')) return true;
-  if (/^(https?:|mailto:|tel:)/i.test(value)) return true;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
-  return true;
+  return checkLinkHref(href).href !== null;
 }
 
 export function isRelativeAsset(src: string): boolean {
@@ -67,10 +63,12 @@ export function validateDocument(document: EditorDocument): Issue[] {
     if (node.type === NODE.mdxBlock && !node.attrs?.source) error('An embedded MDX block has no source and cannot be preserved.');
     if (node.type === NODE.image) {
       const src = String(node.attrs?.src ?? '').trim();
-      if (!src) error('An image has no source.');
-      else if (/^(javascript|data|vbscript):/i.test(src)) error('Image source uses a blocked scheme: ' + src);
-      else if (/^https?:\/\//i.test(src)) warn('Image is loaded from another site; uploading it into the repository is safer: ' + src);
-      else if (src.startsWith('/')) warn('Image uses a public absolute path; repo-relative content images are recommended: ' + src);
+      const check = checkImageSrc(src);
+      if (check.kind === 'empty') error('An image has no source.');
+      else if (check.kind === 'blocked') error('Image source uses a blocked scheme: ' + src);
+      else if (check.kind === 'protocol-relative') error('Image source uses a protocol-relative URL, which is not allowed: ' + src);
+      else if (check.kind === 'remote') warn('Image is loaded from another site; uploading it into the repository is safer: ' + src);
+      else if (check.kind === 'absolute') warn('Image uses a public absolute path; repo-relative content images are recommended: ' + src);
     }
     if (node.type === NODE.table) {
       const rows = node.content ?? [];

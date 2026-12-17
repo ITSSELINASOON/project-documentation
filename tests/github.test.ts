@@ -204,57 +204,50 @@ test('readBinary returns the base64 exactly and reports the size', async () => {
   });
 });
 
-test('writeFile and deleteFile send the Contents API payloads', async () => {
-  const handler: ReplyHandler = (call) => {
-    const suffix = pathOf(call);
-    if (call.method === 'PUT') {
-      return jsonResponse({
-        content: { sha: 'file-sha' },
-        commit: { sha: 'commit-sha', html_url: 'https://github.com/o/r/commit/commit-sha' },
-      });
-    }
-    if (call.method === 'DELETE') {
-      return jsonResponse({
-        commit: { sha: 'delete-commit-sha', html_url: 'https://github.com/o/r/commit/delete-commit-sha' },
-      });
-    }
-    throw new Error('Unexpected request at ' + suffix);
-  };
-  const { client, calls } = makeClient(handler);
-
-  const created = await client.writeFile('src/content/docs/quiz.mdx', 'h\u00e9llo\n', 'docs: add quiz', null);
-  await client.writeFile('src/content/docs/quiz.mdx', 'h\u00e9llo\n', 'docs: update quiz', 'old-sha');
-  const removed = await client.deleteFile('src/content/docs/quiz.mdx', 'old-sha', 'docs: remove quiz');
-
-  assert.equal(
-    calls[0].url,
-    'https://api.github.com/repos/ITSSELINASOON/project-documentation/contents/src/content/docs/quiz.mdx?ref=main'
+test('listCommits requests recent commits with the branch and path filters', async () => {
+  const { client, calls } = makeClient(() =>
+    jsonResponse([
+      {
+        sha: 'abc123',
+        html_url: 'https://github.com/o/r/commit/abc123',
+        commit: {
+          message: 'docs: update overview\n\nLonger body',
+          author: { name: 'Ada', date: '2026-12-15T10:00:00Z' },
+          committer: { name: 'Committer', date: '2026-12-15T11:00:00Z' },
+        },
+      },
+      { sha: 'def456', commit: { message: 'docs: init', author: { name: 'Ada', date: '2026-12-14T09:00:00Z' } } },
+      null,
+    ])
   );
-  assert.deepEqual(calls[0].body, {
-    message: 'docs: add quiz',
-    content: Buffer.from('h\u00e9llo\n', 'utf8').toString('base64'),
-    branch: 'main',
-  });
-  assert.equal(calls[0].headers['Content-Type'], 'application/json');
-  assert.deepEqual(created, {
-    sha: 'file-sha',
-    commitSha: 'commit-sha',
-    commitUrl: 'https://github.com/o/r/commit/commit-sha',
-  });
 
-  assert.deepEqual(calls[1].body, {
-    message: 'docs: update quiz',
-    content: Buffer.from('h\u00e9llo\n', 'utf8').toString('base64'),
-    branch: 'main',
-    sha: 'old-sha',
-  });
+  const commits = await client.listCommits({ limit: 100, path: 'src/content/docs/voxelworld' });
+  const url = new URL(calls[0].url);
+  assert.equal(url.pathname, '/repos/ITSSELINASOON/project-documentation/commits');
+  assert.equal(url.searchParams.get('sha'), 'main');
+  assert.equal(url.searchParams.get('per_page'), '30');
+  assert.equal(url.searchParams.get('path'), 'src/content/docs/voxelworld');
+  assert.deepEqual(commits, [
+    {
+      sha: 'abc123',
+      message: 'docs: update overview\n\nLonger body',
+      date: '2026-12-15T11:00:00Z',
+      author: 'Ada',
+      htmlUrl: 'https://github.com/o/r/commit/abc123',
+    },
+    {
+      sha: 'def456',
+      message: 'docs: init',
+      date: '2026-12-14T09:00:00Z',
+      author: 'Ada',
+      htmlUrl: 'https://github.com/ITSSELINASOON/project-documentation/commit/def456',
+    },
+  ]);
+});
 
-  assert.equal(calls[2].method, 'DELETE');
-  assert.deepEqual(calls[2].body, { message: 'docs: remove quiz', sha: 'old-sha', branch: 'main' });
-  assert.deepEqual(removed, {
-    commitSha: 'delete-commit-sha',
-    commitUrl: 'https://github.com/o/r/commit/delete-commit-sha',
-  });
+test('listCommits returns an empty list for a non-array response', async () => {
+  const { client } = makeClient(() => jsonResponse({ message: 'unexpected' }));
+  assert.deepEqual(await client.listCommits(), []);
 });
 
 test('commitFiles writes a page, an image and a deletion in one commit', async () => {

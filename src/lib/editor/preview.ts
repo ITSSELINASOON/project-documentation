@@ -17,6 +17,7 @@
 
 import { common, createLowlight } from 'lowlight';
 import type { DocNode, EditorDocument, Mark, PreviewMeta } from './types';
+import { compactUrl, safeImageSrc, safeLinkHref, schemeOf } from './url-policy.ts';
 
 export interface PreviewContext {
   meta: PreviewMeta;
@@ -203,67 +204,19 @@ function uniqueSlug(base: string, state: RenderState): string {
   return used === 0 ? base : base + '-' + (used + 1);
 }
 
-/** Strip whitespace and control characters before scheme detection. */
-function compactUrl(value: string): string {
-  let out = '';
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code <= 32 || code === 127) continue;
-    out += char;
-  }
-  return out;
-}
-
-function schemeOf(compact: string): string {
-  const marker = compact.indexOf(':');
-  if (marker <= 0) return '';
-  const head = compact.slice(0, marker);
-  const first = head.charCodeAt(0);
-  const startsWithLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
-  if (!startsWithLetter) return '';
-  for (let index = 1; index < head.length; index += 1) {
-    const code = head.charCodeAt(index);
-    const ok =
-      (code >= 65 && code <= 90) ||
-      (code >= 97 && code <= 122) ||
-      (code >= 48 && code <= 57) ||
-      code === 43 ||
-      code === 45 ||
-      code === 46;
-    if (!ok) return '';
-  }
-  return head.toLowerCase();
-}
-
-/** Relative URLs, anchors and http(s) are allowed; anything else is dropped. */
-function safeLinkHref(value: unknown): string | null {
+/**
+ * The image resolver is trusted code owned by the console: in addition to the
+ * shared content policy it may return an inline data:image preview for a file
+ * that is staged for upload.
+ */
+function safeResolvedImageSrc(value: unknown): string | null {
+  const safe = safeImageSrc(value);
+  if (safe) return safe;
   if (typeof value !== 'string') return null;
   const raw = value.trim();
   if (!raw) return null;
   const compact = compactUrl(raw);
-  if (!compact) return null;
   const scheme = schemeOf(compact);
-  if (scheme) {
-    if (scheme !== 'http' && scheme !== 'https') return null;
-    return raw;
-  }
-  if (compact.startsWith('//')) return null;
-  return raw;
-}
-
-/** Image sources: relative, http(s) and data:image are allowed; the rest not. */
-function safeImageSrc(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const raw = value.trim();
-  if (!raw) return null;
-  const compact = compactUrl(raw);
-  if (!compact) return null;
-  const scheme = schemeOf(compact);
-  if (!scheme) {
-    if (compact.startsWith('//')) return null;
-    return raw;
-  }
-  if (scheme === 'http' || scheme === 'https') return raw;
   if (scheme === 'data' && compact.toLowerCase().startsWith('data:image/')) return raw;
   return null;
 }
@@ -652,7 +605,7 @@ function renderImage(node: DocNode, context: PreviewContext): string {
     media = blockedImage();
   } else {
     const resolved = resolveImage(rawSafe, context);
-    const safe = safeImageSrc(resolved) ?? rawSafe;
+    const safe = safeResolvedImageSrc(resolved) ?? rawSafe;
     media =
       '<img class="vw-image" src="' +
       escapeHtml(safe) +
@@ -727,7 +680,7 @@ function renderHero(meta: PreviewMeta, context: PreviewContext, title: string): 
       media = '<div class="vw-hero-media">' + blockedImage() + '</div>';
     } else {
       const resolved = resolveImage(rawSafe, context);
-      const safe = safeImageSrc(resolved) ?? rawSafe;
+      const safe = safeResolvedImageSrc(resolved) ?? rawSafe;
       media =
         '<div class="vw-hero-media"><img class="vw-hero-image" src="' +
         escapeHtml(safe) +

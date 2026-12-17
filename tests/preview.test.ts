@@ -376,6 +376,43 @@ test('allows data:image sources returned by a resolver', () => {
   assert.match(html, /src="data:image\/png;base64,AAAA"/);
 });
 
+test('blocks raw data:, protocol-relative and backslash image sources before resolving', () => {
+  for (const src of ['data:image/png;base64,AAAA', '//cdn.example/a.png', '/\\cdn.example/a.png']) {
+    let called = false;
+    const ctx = context({
+      resolveImage: () => {
+        called = true;
+        return src;
+      },
+    });
+    const html = renderPageBody(makeDoc([{ type: 'image', attrs: { src, alt: 'x' } }]), ctx);
+    assert.equal(called, false, src);
+    assert.match(html, /class="vw-image-blocked"/, src);
+    assert.ok(!html.includes('<img class="vw-image"'), src);
+  }
+});
+
+test('blocks a resolver returning a non-image data: URL', () => {
+  const ctx = context({ resolveImage: () => 'data:text/html,<script>alert(1)</script>' });
+  const html = renderPageBody(makeDoc([{ type: 'image', attrs: { src: './a.png', alt: '' } }]), ctx);
+  assert.ok(!html.includes('data:text/html'));
+  assert.ok(!/<script/i.test(html));
+  assert.match(html, /src="\.\/a\.png"/);
+});
+
+test('drops protocol-relative link hrefs in previews', () => {
+  const doc = makeDoc([
+    {
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'Link', marks: [{ type: 'link', attrs: { href: '//evil.example' } }] }],
+    },
+  ]);
+  const html = renderPageBody(doc, context());
+  assert.ok(!html.includes('//evil.example'));
+  assert.ok(!html.includes('<a '));
+  assert.ok(html.includes('Link'));
+});
+
 test('renders MDX blocks as escaped placeholders', () => {
   const source =
     'import { FileTree } from "@astrojs/starlight/components";\n\n<FileTree>\n- ReplicatedStorage/\n  - **VoxelWorld** ModuleScript\n</FileTree>';

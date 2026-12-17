@@ -46,16 +46,16 @@ import {
 import { countWords, validatePage, type Issue } from '../lib/editor/validation.ts';
 import type { EditorDocument, PageMeta, PreviewMeta } from '../lib/editor/types.ts';
 import { renderPreviewDocument } from '../lib/editor/preview.ts';
+import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, hexColor, safeAccent } from '../lib/project-meta.ts';
+import { buildDashboardModel, type DashboardModel } from '../lib/dashboard.ts';
+import { ACTIONS_URL, BASE as SITE_BASE, REPO_URL, SITE } from '../../site.config.mjs';
 
 const SS_TOKEN = 'vw.docs.session-token';
 const LS_TOKEN = 'vw.docs.token';
 const LS_REMEMBER = 'vw.docs.token.remember';
 const LS_THEME = 'vw.docs.theme';
 
-const DEFAULT_ACCENT = '#bfe97e';
-const DEFAULT_ACCENT_LIGHT = '#3d6a12';
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
-const HEX_RE = /^#[0-9a-f]{6}$/i;
 const PATH_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const RESERVED_SLUGS = new Set(['admin', '_astro', 'pagefind', 'assets', 'mark', '404']);
@@ -109,6 +109,8 @@ interface OpenPage {
   meta: PageMeta;
   dirty: boolean;
   isNew: boolean;
+  /** Monotonic edit counter used to detect edits made while work is in flight. */
+  revision: number;
 }
 
 interface PendingImage {
@@ -162,6 +164,8 @@ interface DialogOptions {
   testId?: string;
   dialogClass?: string;
   onClose?: () => void;
+  /** Return false to keep the dialog open when the user tries to dismiss it. */
+  beforeClose?: () => boolean | Promise<boolean>;
 }
 
 interface DialogHandle {
@@ -169,7 +173,10 @@ interface DialogHandle {
   dialog: HTMLElement;
   body: HTMLElement;
   footer: HTMLElement;
+  /** Programmatic close: always closes, even while busy. */
   close: () => void;
+  /** Disables every control and blocks backdrop, Escape and close-button dismissal. */
+  setBusy: (busy: boolean) => void;
 }
 
 interface ConsoleState {
@@ -198,6 +205,7 @@ interface ConsoleState {
   dialogs: DialogEntry[];
   drawer: HTMLElement | null;
   drawerReturnFocus: HTMLElement | null;
+  drawerInerted: HTMLElement[];
 }
 
 const state: ConsoleState = {
@@ -233,6 +241,7 @@ const state: ConsoleState = {
   dialogs: [],
   drawer: null,
   drawerReturnFocus: null,
+  drawerInerted: [],
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -421,15 +430,26 @@ function paintStatus(): void {
   }
 }
 
-function toast(kind: 'ok' | 'warn' | 'err' | 'idle', title: string, message?: string, href?: string): void {
+function ensureToastHost(): HTMLElement {
   let host = document.querySelector<HTMLElement>('.ad-toasts');
   if (!host) {
-    host = h('div', { class: 'ad-toasts' });
+    host = h('div', { class: 'ad-toasts', 'aria-live': 'polite', 'aria-atomic': 'false' });
     document.body.append(host);
   }
+  return host;
+}
+
+function toast(kind: 'ok' | 'warn' | 'err' | 'idle', title: string, message?: string, href?: string): void {
+  const host = ensureToastHost();
+  const urgent = kind === 'err' || kind === 'warn';
   const node = h(
     'div',
-    { class: 'ad-toast' + (kind === 'idle' ? '' : ' is-' + kind) },
+    {
+      class: 'ad-toast' + (kind === 'idle' ? '' : ' is-' + kind),
+      role: urgent ? 'alert' : 'status',
+      'aria-live': urgent ? 'assertive' : 'polite',
+      'aria-atomic': 'true',
+    },
     h('strong', { text: title }),
     message ? h('span', { text: message }) : null,
     href && isHttpUrl(href) ? h('a', { href, target: '_blank', rel: 'noreferrer', text: 'View commit on GitHub' }) : null
@@ -587,6 +607,21 @@ async function readTextStable(path: string, expected?: string, attempts = 6): Pr
 
 let dialogSeq = 0;
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function focusableWithin(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (node) => !node.hasAttribute('disabled') && !node.hidden && node.getClientRects().length > 0
+  );
+}
+
 function openDialog(options: DialogOptions): DialogHandle {
   const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   dialogSeq += 1;
@@ -598,6 +633,7 @@ function openDialog(options: DialogOptions): DialogHandle {
     role: 'dialog',
     'aria-modal': 'true',
     'aria-labelledby': titleId,
+    tabindex: '-1',
     ...(options.testId ? { 'data-testid': options.testId } : {}),
   });
   const head = h('div', { class: 'ad-dialog-head' });
@@ -613,7 +649,9 @@ function openDialog(options: DialogOptions): DialogHandle {
     'aria-label': 'Close dialog',
     'data-testid': 'close-modal',
     text: '×',
-    onclick: () => close(),
+    onclick: () => {
+      void requestClose();
+    },
   });
   head.append(headText, closeButton);
   const body = h('div', { class: 'ad-dialog-body' });
@@ -624,33 +662,109 @@ function openDialog(options: DialogOptions): DialogHandle {
   layer.append(backdrop, dialog);
   document.body.append(layer);
 
+  const inerted: HTMLElement[] = [];
+  for (const child of Array.from(document.body.children)) {
+    if (child === layer || !(child instanceof HTMLElement)) continue;
+    if (!child.inert) {
+      child.inert = true;
+      inerted.push(child);
+    }
+  }
+
   let closed = false;
+  let busy = false;
+  let dismissing = false;
+  const previouslyDisabled = new Map<HTMLElement, boolean>();
+
+  const onKeydown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Tab') return;
+    const top = state.dialogs[state.dialogs.length - 1];
+    if (!top || top.layer !== layer) return;
+    const focusable = focusableWithin(dialog);
+    if (!focusable.length) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!dialog.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener('keydown', onKeydown, true);
+
   const close = (): void => {
     if (closed) return;
     closed = true;
+    document.removeEventListener('keydown', onKeydown, true);
     layer.remove();
+    for (const child of inerted) child.inert = false;
     const index = state.dialogs.findIndex((entry) => entry.layer === layer);
     if (index >= 0) state.dialogs.splice(index, 1);
     if (returnFocus && returnFocus.isConnected) returnFocus.focus();
     options.onClose?.();
   };
-  const entry: DialogEntry = { layer, close };
+
+  const requestClose = async (): Promise<void> => {
+    if (closed || busy || dismissing) return;
+    if (options.beforeClose) {
+      dismissing = true;
+      let allowed = false;
+      try {
+        allowed = await options.beforeClose();
+      } finally {
+        dismissing = false;
+      }
+      if (!allowed || closed) return;
+    }
+    close();
+  };
+
+  const setBusy = (next: boolean): void => {
+    if (busy === next) return;
+    busy = next;
+    dialog.classList.toggle('is-busy', busy);
+    if (busy) dialog.setAttribute('aria-busy', 'true');
+    else dialog.removeAttribute('aria-busy');
+    const controls = Array.from(dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('button, input, textarea, select'));
+    if (busy) {
+      previouslyDisabled.clear();
+      for (const control of controls) {
+        previouslyDisabled.set(control, control.disabled);
+        control.disabled = true;
+      }
+    } else {
+      for (const control of controls) {
+        if (previouslyDisabled.has(control)) control.disabled = previouslyDisabled.get(control) === true;
+      }
+      previouslyDisabled.clear();
+    }
+  };
+
+  const entry: DialogEntry = { layer, close: () => { void requestClose(); } };
   state.dialogs.push(entry);
-  backdrop.addEventListener('click', () => close());
+  backdrop.addEventListener('click', () => {
+    void requestClose();
+  });
   dialog.addEventListener('mousedown', (event) => {
     if (event.target === dialog) event.stopPropagation();
   });
 
-  const focusTarget = dialog.querySelector<HTMLElement>(
-    'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])'
-  );
+  // Search the dialog body before chrome so the header close button never steals
+  // initial focus from the first field.
+  const focusTarget =
+    focusableWithin(body)[0] ?? focusableWithin(footer)[0] ?? null;
   (focusTarget ?? dialog).focus();
-  if (!(focusTarget instanceof HTMLInputElement) && !(focusTarget instanceof HTMLTextAreaElement)) {
-    dialog.setAttribute('tabindex', '-1');
-    dialog.focus();
-  }
 
-  return { layer, dialog, body, footer, close };
+  return { layer, dialog, body, footer, close, setBusy };
 }
 
 function closeTopDialog(): boolean {
@@ -746,11 +860,14 @@ function confirmDialog(options: ConfirmOptions): Promise<boolean> {
 
 async function guardDirty(): Promise<boolean> {
   const page = state.page;
-  if (!page || !page.dirty) return true;
+  if (!page || (!page.dirty && state.pending.size === 0)) return true;
+  const pendingNote = state.pending.size
+    ? ' ' + plural(state.pending.size, 'staged image') + ' would also be discarded.'
+    : '';
   return confirmDialog({
     title: 'Discard unsaved changes?',
     message: '“' + pageDisplayPath(page.path, state.config.contentRoot) + '” has changes that have not been committed.',
-    detail: 'Leaving now discards them. Use Save to commit them to GitHub instead.',
+    detail: 'Leaving now discards them.' + pendingNote + ' Use Save to commit them to GitHub instead.',
     confirmLabel: 'Discard changes',
     danger: true,
   });
@@ -760,6 +877,7 @@ async function guardDirty(): Promise<boolean> {
 
 /** Wire the top bar once; the shell itself is rendered later. */
 function wireChrome(): void {
+  ensureToastHost();
   maybe('theme-toggle')?.addEventListener('click', () => toggleTheme());
   maybe('signout')?.addEventListener('click', () => {
     void signOut();
@@ -767,8 +885,36 @@ function wireChrome(): void {
   maybe('rail-toggle')?.addEventListener('click', () => {
     setRailOpen(!document.body.classList.contains('ad-rail-open'));
   });
+  maybe('dashboard-open')?.addEventListener('click', () => {
+    void openDashboard();
+  });
+  window.addEventListener('vw:notice', (event) => {
+    const detail = (event as CustomEvent<{ kind?: string; message?: string }>).detail;
+    if (!detail || !detail.message) return;
+    toast('err', 'Editor notice', detail.message);
+  });
 
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab' && state.drawer && state.dialogs.length === 0) {
+      const focusable = focusableWithin(state.drawer);
+      if (!focusable.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!state.drawer.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       if (closeTopDialog()) {
         event.preventDefault();
@@ -784,12 +930,15 @@ function wireChrome(): void {
     const modifier = event.metaKey || event.ctrlKey;
     if (modifier && !event.altKey && (event.key === 's' || event.key === 'S')) {
       event.preventDefault();
-      if (state.page && !state.busy && state.dialogs.length === 0) void openReview();
+      const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
+      if (state.page && !state.busy && state.dialogs.length === 0 && !state.drawer && !editorDialogOpen) {
+        void openReview();
+      }
     }
   });
 
   window.addEventListener('beforeunload', (event) => {
-    if (!state.page?.dirty) return;
+    if (!state.page?.dirty && state.pending.size === 0) return;
     event.preventDefault();
     event.returnValue = '';
   });
@@ -839,11 +988,13 @@ async function boot(): Promise<void> {
   renderShell();
   setStatus('idle', 'Loading projects…');
   await loadProjects();
+  if (!state.page && state.rail === 'projects') await openDashboard();
 }
 
 async function signOut(): Promise<void> {
   if (state.busy) return;
   if (!(await guardDirty())) return;
+  openSequence += 1;
   destroyRuntime();
   closeMetadataPanel();
   closeAllDialogs();
@@ -864,6 +1015,8 @@ async function signOut(): Promise<void> {
   clearTokens();
   const signout = maybe('signout');
   if (signout) signout.hidden = true;
+  const dashboardButton = maybe('dashboard-open');
+  if (dashboardButton) dashboardButton.hidden = true;
   const railToggle = maybe('rail-toggle');
   if (railToggle) railToggle.hidden = true;
   setRailOpen(false);
@@ -878,6 +1031,8 @@ function renderConnect(error = ''): void {
   if (!app) return;
   const signout = maybe('signout');
   if (signout) signout.hidden = true;
+  const dashboardButton = maybe('dashboard-open');
+  if (dashboardButton) dashboardButton.hidden = true;
   const railToggle = maybe('rail-toggle');
   if (railToggle) railToggle.hidden = true;
   setRailOpen(false);
@@ -1069,6 +1224,8 @@ function renderShell(): void {
   if (railToggle) railToggle.hidden = false;
   const signout = maybe('signout');
   if (signout) signout.hidden = false;
+  const dashboardButton = maybe('dashboard-open');
+  if (dashboardButton) dashboardButton.hidden = false;
 
   const rail = h(
     'aside',
@@ -1250,7 +1407,7 @@ function renderProjectList(): void {
         h(
           'span',
           { class: 'ad-item-name' },
-          h('span', { class: 'ad-item-dot', style: 'background:' + project.accent }),
+          h('span', { class: 'ad-item-dot', style: 'background:' + safeAccent(project.accent) }),
           project.name
         ),
         h('span', { class: 'ad-item-meta', text: project.slug + ' · ' + plural(project.pages ?? 0, 'page') })
@@ -1341,11 +1498,6 @@ function renderPageList(): void {
 
 function validSlug(value: string): boolean {
   return SLUG_RE.test(value) && !RESERVED_SLUGS.has(value);
-}
-
-function hexColor(value: unknown): string {
-  const text = typeof value === 'string' ? value.trim() : '';
-  return HEX_RE.test(text) ? text.toLowerCase() : '';
 }
 
 function byProjectOrder(a: ProjectMeta, b: ProjectMeta): number {
@@ -1453,8 +1605,8 @@ async function loadProjects(): Promise<void> {
           slug,
           name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : prettify(slug),
           description: typeof entry.description === 'string' ? entry.description : '',
-          accent: hexColor(entry.accent) || DEFAULT_ACCENT,
-          accentLight: hexColor(entry.accentLight) || DEFAULT_ACCENT_LIGHT,
+          accent: hexColor(entry.accent) || FALLBACK_ACCENT,
+          accentLight: hexColor(entry.accentLight) || FALLBACK_ACCENT_LIGHT,
           order: typeof entry.order === 'number' && Number.isFinite(entry.order) ? entry.order : 99,
           pages: counts.get(slug) ?? 0,
         };
@@ -1473,6 +1625,7 @@ async function loadProjects(): Promise<void> {
 
 async function goProjects(): Promise<void> {
   if (!(await guardDirty())) return;
+  openSequence += 1;
   destroyRuntime();
   closeMetadataPanel();
   state.project = null;
@@ -1490,6 +1643,7 @@ async function goProjects(): Promise<void> {
 
 async function openProject(slug: string, seed?: PageEntry[]): Promise<void> {
   if (!(await guardDirty())) return;
+  openSequence += 1;
   const project = state.projects.find((item) => item.slug === slug);
   if (!project) {
     setStatus('err', 'That project is no longer in the list. Reload the projects.');
@@ -1519,6 +1673,7 @@ async function openProject(slug: string, seed?: PageEntry[]): Promise<void> {
 
 async function openSiteHome(): Promise<void> {
   if (!(await guardDirty())) return;
+  openSequence += 1;
   destroyRuntime();
   closeMetadataPanel();
   state.pending.clear();
@@ -1545,20 +1700,23 @@ async function openSiteHome(): Promise<void> {
 async function loadPages(): Promise<void> {
   const client = clientOrNull();
   if (!client) return;
+  const sequence = openSequence;
   setBusy(true);
   setStatus('idle', 'Loading pages…');
   try {
-    if (state.project) {
-      const dir = state.config.contentRoot + '/' + state.project.slug;
-      state.pages = (await walkPages(dir, 3)).sort(byPath);
-      state.project.pages = state.pages.length;
-    } else {
-      const entries = await client.listDir(state.config.contentRoot);
-      state.pages = entries
-        .filter((entry) => entry.type === 'file' && /\.mdx?$/i.test(entry.name))
-        .map((entry) => ({ path: entry.path, name: entry.name, sha: entry.sha }))
-        .sort(byPath);
-    }
+    const requestedProject = state.project;
+    const loaded = requestedProject
+      ? [(await walkPages(state.config.contentRoot + '/' + requestedProject.slug, 3)).sort(byPath)]
+      : [
+          (await client.listDir(state.config.contentRoot))
+            .filter((entry) => entry.type === 'file' && /\.mdx?$/i.test(entry.name))
+            .map((entry) => ({ path: entry.path, name: entry.name, sha: entry.sha }))
+            .sort(byPath),
+        ];
+    if (sequence !== openSequence) return;
+    const pages = loaded[0];
+    state.pages = pages;
+    if (requestedProject) requestedProject.pages = pages.length;
     renderRail();
     if (state.runtime) state.runtime.setInternalLinks(buildInternalLinks());
     setStatus(
@@ -1569,10 +1727,11 @@ async function loadPages(): Promise<void> {
       renderWorkspaceEmpty(state.project?.name ?? 'Site home', 'Choose a page in the rail, or create one.', []);
     }
   } catch (err) {
+    if (sequence !== openSequence) return;
     setStatus('err', 'Could not list pages: ' + formatError(err));
     toast('err', 'Pages did not load', formatError(err));
   } finally {
-    setBusy(false);
+    if (sequence === openSequence) setBusy(false);
   }
 }
 
@@ -1612,14 +1771,14 @@ function openProjectDialog(project: ProjectMeta | null): void {
     class: 'ad-input',
     type: 'text',
     spellcheck: 'false',
-    value: project?.accent ?? DEFAULT_ACCENT,
+    value: project?.accent ?? FALLBACK_ACCENT,
     'aria-label': 'Dark accent hex colour',
   });
   const lightInput = h('input', {
     class: 'ad-input',
     type: 'text',
     spellcheck: 'false',
-    value: project?.accentLight ?? DEFAULT_ACCENT_LIGHT,
+    value: project?.accentLight ?? FALLBACK_ACCENT_LIGHT,
     'aria-label': 'Light accent hex colour',
   });
   const swatches = h('div', { class: 'ad-swatches' });
@@ -1785,10 +1944,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
 }
 
 function setDialogBusy(handle: DialogHandle, busy: boolean): void {
-  handle.dialog.querySelectorAll<HTMLElement>('input, textarea, select, button').forEach((node) => {
-    (node as HTMLButtonElement).disabled = busy;
-  });
-  handle.dialog.classList.toggle('is-busy', busy);
+  handle.setBusy(busy);
 }
 
 async function createProject(entry: ProjectMeta): Promise<void> {
@@ -1859,6 +2015,11 @@ async function deleteProject(project: ProjectMeta): Promise<void> {
   state.page = null;
   state.pages = [];
   state.rail = 'projects';
+  state.filter = '';
+  openSequence += 1;
+  state.pending.clear();
+  state.imageCache.clear();
+  state.imageDirCache.clear();
   destroyRuntime();
   closeMetadataPanel();
   renderRail();
@@ -1897,6 +2058,7 @@ function refreshEditorChrome(): void {
 function markDirty(): void {
   if (!state.page) return;
   state.page.dirty = true;
+  state.page.revision += 1;
   refreshEditorChrome();
   schedulePreview(180);
 }
@@ -1989,10 +2151,11 @@ function resolveImage(src: string): string {
   if (!state.page) return src;
   const repoPath = repoPathForAsset(state.page.path, src);
   if (!repoPath) return src;
-  const cached = state.imageCache.get(src);
+  const cacheKey = state.page.path + '\n' + src;
+  const cached = state.imageCache.get(cacheKey);
   if (cached) return cached;
   const url = rawUrlForRepoPath(repoPath);
-  state.imageCache.set(src, url);
+  state.imageCache.set(cacheKey, url);
   return url;
 }
 
@@ -2028,13 +2191,11 @@ function readFileBase64(file: File): Promise<string> {
 async function imageDirectoryNames(dir: string): Promise<Set<string>> {
   const cached = state.imageDirCache.get(dir);
   if (cached) return cached;
+  // listDir returns an empty list for a missing directory, so an error here is
+  // a real failure: propagate it without caching a misleadingly empty set.
+  const entries = await requireClient().listDir(dir);
   const names = new Set<string>();
-  try {
-    const entries = await requireClient().listDir(dir);
-    for (const entry of entries) if (entry.type === 'file') names.add(entry.name);
-  } catch {
-    /* A missing images/ directory is fine for a new page. */
-  }
+  for (const entry of entries) if (entry.type === 'file') names.add(entry.name);
   state.imageDirCache.set(dir, names);
   return names;
 }
@@ -2049,8 +2210,10 @@ async function uploadImage(file: File, details: ImageUploadDetails): Promise<Doc
     throw new Error('That image is ' + formatBytes(file.size) + '; the limit is ' + formatBytes(MAX_IMAGE_BYTES) + '.');
   }
   const base64 = await readFileBase64(file);
+  if (state.page !== page) throw new Error('The open page changed while the image was uploading. Try again.');
   const dir = pageDirectory(page.path) + '/images';
   const existing = await imageDirectoryNames(dir);
+  if (state.page !== page) throw new Error('The open page changed while the image was uploading. Try again.');
   const used = new Set(existing);
   for (const pending of state.pending.values()) used.add(pending.repoPath.slice(pending.repoPath.lastIndexOf('/') + 1));
   const stem = imageStem(file.name || 'image');
@@ -2073,19 +2236,450 @@ async function uploadImage(file: File, details: ImageUploadDetails): Promise<Doc
     caption: details.caption,
     width: details.width,
   });
-  imageDirectoryNames(dir).then((set) => set.add(name)).catch(() => undefined);
+  existing.add(name);
   refreshEditorChrome();
   schedulePreview(0);
   return { src, alt: details.alt, title: details.title, caption: details.caption, width: details.width };
 }
 
+/* ------------------------------------------------------------ dashboard */
+
+interface DashboardSnapshot {
+  pages: Array<{ path: string; text: string }>;
+  imagePaths: string[];
+}
+
+async function collectDashboardSnapshot(client: GitHubClient): Promise<DashboardSnapshot> {
+  const pagePaths: string[] = [];
+  const imagePaths: string[] = [];
+  const visit = async (dir: string, inImages: boolean, depth: number): Promise<void> => {
+    const entries = await client.listDir(dir);
+    for (const entry of entries) {
+      if (entry.type === 'dir') {
+        if (depth > 0) await visit(entry.path, inImages || entry.name === 'images', depth - 1);
+      } else if (inImages) {
+        imagePaths.push(entry.path);
+      } else if (/\.mdx?$/i.test(entry.name)) {
+        pagePaths.push(entry.path);
+      }
+    }
+  };
+  await visit(state.config.contentRoot, false, 5);
+  pagePaths.sort();
+  imagePaths.sort();
+  const pages: Array<{ path: string; text: string }> = [];
+  for (let start = 0; start < pagePaths.length; start += 6) {
+    const chunk = pagePaths.slice(start, start + 6);
+    const texts = await Promise.all(chunk.map((path) => client.readText(path)));
+    for (let index = 0; index < chunk.length; index += 1) {
+      const file = texts[index];
+      if (file) pages.push({ path: chunk[index], text: file.text });
+    }
+  }
+  return { pages, imagePaths };
+}
+
+function commitMessageTitle(message: string): string {
+  const line = String(message ?? '').split(/\r?\n/)[0].trim();
+  return line || '(no commit message)';
+}
+
+function formatCommitDate(iso: string): string {
+  if (!iso) return 'unknown date';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function commitAnchor(commit: DashboardModel['recentCommits'][number], label = 'View commit'): HTMLElement {
+  if (isHttpUrl(commit.htmlUrl)) {
+    return h('a', { href: commit.htmlUrl, target: '_blank', rel: 'noopener noreferrer', text: label });
+  }
+  return h('span', { class: 'ad-hint', text: commit.sha.slice(0, 7) });
+}
+
+function dashboardStat(value: number, label: string, note: string, testId: string): HTMLElement {
+  const shown = Number.isFinite(value) ? Math.round(value).toLocaleString('en-US') : '0';
+  return h(
+    'div',
+    { class: 'ad-dash-stat' },
+    h('div', { class: 'ad-dash-stat-value', 'data-testid': testId, text: shown }),
+    h('div', { class: 'ad-dash-stat-label', text: label }),
+    h('div', { class: 'ad-dash-stat-note', text: note })
+  );
+}
+
+function renderDashboardLoading(): void {
+  const workspace = maybe('workspace');
+  if (!workspace) return;
+  workspace.replaceChildren(
+    h(
+      'div',
+      { class: 'ad-dash-state', 'data-testid': 'dashboard-loading', role: 'status', 'aria-live': 'polite' },
+      h('p', { class: 'ad-empty-title', text: 'Loading the dashboard…' }),
+      h('p', { class: 'ad-empty-text' }, 'Reading projects, pages and recent commits from GitHub.')
+    )
+  );
+}
+
+function renderDashboardError(message: string): void {
+  const workspace = maybe('workspace');
+  if (!workspace) return;
+  workspace.replaceChildren(
+    h(
+      'div',
+      { class: 'ad-dash-state', 'data-testid': 'dashboard-error', role: 'alert' },
+      h('p', { class: 'ad-empty-title', text: 'The dashboard could not load' }),
+      h('p', { class: 'ad-empty-text', text: message }),
+      h('button', {
+        class: 'ad-btn primary small',
+        type: 'button',
+        text: 'Try again',
+        'data-testid': 'dashboard-retry',
+        onclick: () => refreshDashboard(),
+      })
+    )
+  );
+}
+
+function renderDashboard(model: DashboardModel, loadedAt: Date): void {
+  const workspace = maybe('workspace');
+  if (!workspace) return;
+  const config = state.config;
+  const repoUrl = isHttpUrl(REPO_URL) ? REPO_URL : 'https://github.com/' + config.repo;
+  const actionsUrl = isHttpUrl(ACTIONS_URL) ? ACTIONS_URL : repoUrl + '/actions';
+  const siteUrl = SITE + SITE_BASE + '/';
+  const loadedLabel = loadedAt.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+  const header = h(
+    'header',
+    { class: 'ad-dash-head' },
+    h(
+      'div',
+      {},
+      h('p', { class: 'ad-dash-eyebrow', text: 'Overview' }),
+      h('h1', { class: 'ad-dash-title', text: 'Documentation dashboard' }),
+      h('p', {
+        class: 'ad-dash-sub',
+        'data-testid': 'dashboard-provenance',
+        text:
+          'Snapshot of ' +
+          config.repo +
+          ' on branch ' +
+          config.branch +
+          ', read through the GitHub API at ' +
+          loadedLabel +
+          '. ' +
+          plural(model.recentCommits.length, 'recent commit') +
+          ' loaded.',
+      })
+    ),
+    h(
+      'div',
+      { class: 'ad-dash-actions' },
+      h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'Refresh',
+        'data-testid': 'dashboard-refresh',
+        onclick: () => refreshDashboard(),
+      }),
+      h('a', { class: 'ad-btn ghost small', href: siteUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Live site' }),
+      h('a', { class: 'ad-btn ghost small', href: actionsUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Build runs' })
+    )
+  );
+
+  const stats = h(
+    'section',
+    { class: 'ad-dash-stats', 'aria-label': 'Documentation totals' },
+    dashboardStat(model.totals.projects, 'Projects', 'Folders and entries in the project list', 'dashboard-stat-projects'),
+    dashboardStat(model.totals.pages, 'Pages', 'Markdown and MDX files under the content root', 'dashboard-stat-pages'),
+    dashboardStat(model.totals.words, 'Words', 'Counted from the page bodies in this snapshot', 'dashboard-stat-words'),
+    dashboardStat(model.totals.images, 'Images', 'Files in folder(s) named images/', 'dashboard-stat-images')
+  );
+
+  /* Activity: last commit and recent commits, straight from GET /commits. */
+  const lastCommit = model.lastCommit;
+  const activityBody: HTMLElement[] = [];
+  if (lastCommit) {
+    activityBody.push(
+      h(
+        'div',
+        { class: 'ad-dash-last' },
+        h('div', { class: 'ad-dash-commit-msg', text: commitMessageTitle(lastCommit.message) }),
+        h(
+          'div',
+          { class: 'ad-dash-commit-meta' },
+          h('span', { class: 'ad-dash-sha', text: lastCommit.sha.slice(0, 7) }),
+          h('span', { text: lastCommit.author || 'Unknown author' }),
+          h('span', { text: formatCommitDate(lastCommit.date) }),
+          commitAnchor(lastCommit)
+        )
+      )
+    );
+    const older = model.recentCommits.slice(1, 8);
+    if (older.length) {
+      activityBody.push(
+        h(
+          'ul',
+          { class: 'ad-dash-commits', 'data-testid': 'dashboard-commits' },
+          ...older.map((commit) =>
+            h(
+              'li',
+              { class: 'ad-dash-commit' },
+              h('div', { class: 'ad-dash-commit-msg', text: commitMessageTitle(commit.message) }),
+              h(
+                'div',
+                { class: 'ad-dash-commit-meta' },
+                h('span', { class: 'ad-dash-sha', text: commit.sha.slice(0, 7) }),
+                h('span', { text: commit.author || 'Unknown author' }),
+                h('span', { text: formatCommitDate(commit.date) }),
+                commitAnchor(commit)
+              )
+            )
+          )
+        )
+      );
+    }
+  } else {
+    activityBody.push(h('p', { class: 'ad-dash-card-note', text: 'GitHub returned no commits for branch ' + config.branch + '.' }));
+  }
+  const activityCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-activity' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Recent commits' }),
+      h('span', { class: 'ad-dash-pill', text: 'GitHub' })
+    ),
+    h('p', { class: 'ad-dash-card-note', text: 'Newest commits on ' + config.branch + ', as returned by the GitHub commits API.' }),
+    ...activityBody
+  );
+
+  /* Projects: totals per project, clickable to open its page list. */
+  const projectList = model.projects.length
+    ? h(
+        'ul',
+        { class: 'ad-dash-project-list', 'data-testid': 'dashboard-projects' },
+        ...model.projects.map((project) => {
+          const projectIssues = project.errors + project.warnings;
+          const issueText = projectIssues
+            ? [
+                project.errors ? plural(project.errors, 'error') : '',
+                project.warnings ? plural(project.warnings, 'warning') : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : 'No issues';
+          return h(
+            'li',
+            {},
+            h(
+              'button',
+              {
+                class: 'ad-dash-project',
+                type: 'button',
+                'data-testid': 'dashboard-project',
+                'data-slug': project.slug,
+                onclick: () => {
+                  void openProject(project.slug);
+                },
+              },
+              h(
+                'span',
+                { class: 'ad-dash-project-main' },
+                h(
+                  'span',
+                  { class: 'ad-dash-project-name' },
+                  h('span', { class: 'ad-item-dot', style: 'background:' + safeAccent(project.accent) }),
+                  project.name
+                ),
+                h('span', { class: 'ad-dash-project-slug', text: project.slug })
+              ),
+              h(
+                'span',
+                { class: 'ad-dash-project-meta' },
+                h('span', { text: plural(project.pages, 'page') + ' · ' + project.words.toLocaleString('en-US') + ' words' }),
+                h('br'),
+                h('span', { class: project.errors ? 'is-error' : project.warnings ? 'is-warning' : '', text: issueText })
+              )
+            )
+          );
+        })
+      )
+    : h('p', { class: 'ad-dash-card-note', text: 'No projects were found in the project list or content folders.' });
+  const projectsCard = h(
+    'section',
+    { class: 'ad-dash-card' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Projects' }),
+      h('span', { class: 'ad-dash-pill', text: 'projects.json + folders' })
+    ),
+    h('p', { class: 'ad-dash-card-note', text: 'Select a project to open its pages.' }),
+    projectList
+  );
+
+  /* Content health: every issue is traceable to a page and a rule. */
+  const issues = model.health.issues;
+  const shown = issues.slice(0, 40);
+  const healthSummary =
+    model.health.errors || model.health.warnings
+      ? plural(model.health.errors, 'error') + ' · ' + plural(model.health.warnings, 'warning') + ' across ' + plural(model.totals.pages, 'page')
+      : 'No issues across ' + plural(model.totals.pages, 'page');
+  const healthBody: HTMLElement[] = [
+    h('p', { class: 'ad-dash-card-note', text: 'Checks: title and description present, page validation, and relative links to other pages.' }),
+    h('p', {
+      class: 'ad-dash-health-summary' + (model.health.errors ? ' is-error' : model.health.warnings ? ' is-warning' : ' is-ok'),
+      'data-testid': 'dashboard-health-summary',
+      text: healthSummary,
+    }),
+  ];
+  if (shown.length) {
+    healthBody.push(
+      h(
+        'ul',
+        { class: 'ad-dash-issues', 'data-testid': 'dashboard-issues' },
+        ...shown.map((issue) =>
+          h(
+            'li',
+            { class: 'ad-dash-issue' },
+            h('span', { class: 'ad-pill ' + (issue.level === 'error' ? 'is-error' : 'is-warning'), text: issue.level }),
+            h('span', { class: 'ad-dash-issue-path', text: issue.path }),
+            h('span', { class: 'ad-dash-issue-msg', text: issue.message })
+          )
+        )
+      )
+    );
+    if (issues.length > shown.length) {
+      healthBody.push(h('p', { class: 'ad-dash-card-note', text: 'Showing the first ' + shown.length + ' of ' + issues.length + ' issues.' }));
+    }
+  } else {
+    healthBody.push(h('p', { class: 'ad-dash-ok', 'data-testid': 'dashboard-health-ok', text: 'No content issues detected in this snapshot.' }));
+  }
+  const healthCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-health' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Content health' }),
+      h('span', { class: 'ad-dash-pill', text: 'calculated' })
+    ),
+    ...healthBody
+  );
+
+  /* Publishing: explain the static build without pretending to know its status. */
+  const deployCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-publishing' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Publishing' }),
+      h('span', { class: 'ad-dash-pill', text: 'GitHub Pages' })
+    ),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text:
+        'This site is a static Astro + Starlight build published from ' +
+        config.branch +
+        ' with GitHub Pages. New commits trigger the Pages build workflow; the console does not read workflow or deployment status because the token only has repository content permissions.',
+    }),
+    h(
+      'ul',
+      { class: 'ad-dash-links' },
+      h('li', {}, h('a', { href: siteUrl, target: '_blank', rel: 'noopener noreferrer', text: siteUrl })),
+      h('li', {}, h('a', { href: actionsUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Build workflow runs on GitHub' })),
+      h('li', {}, h('a', { href: repoUrl, target: '_blank', rel: 'noopener noreferrer', text: config.repo + ' on GitHub' }))
+    )
+  );
+
+  workspace.replaceChildren(
+    h(
+      'div',
+      { class: 'ad-dash', 'data-testid': 'dashboard' },
+      header,
+      stats,
+      h(
+        'div',
+        { class: 'ad-dash-grid' },
+        h('div', { class: 'ad-dash-col' }, activityCard, projectsCard),
+        h('div', { class: 'ad-dash-col' }, healthCard, deployCard)
+      )
+    )
+  );
+}
+
+async function loadDashboard(sequence: number): Promise<void> {
+  setBusy(true);
+  setStatus('idle', 'Loading dashboard from GitHub…');
+  renderDashboardLoading();
+  try {
+    const client = requireClient();
+    const [commits, snapshot] = await Promise.all([
+      client.listCommits({ limit: 8 }),
+      collectDashboardSnapshot(client),
+    ]);
+    if (sequence !== openSequence) return;
+    const model = buildDashboardModel({
+      contentRoot: state.config.contentRoot,
+      siteBase: state.config.siteBase,
+      projects: state.projects.map((project) => ({ slug: project.slug, name: project.name, accent: project.accent })),
+      pages: snapshot.pages,
+      imagePaths: snapshot.imagePaths,
+      recentCommits: commits,
+    });
+    renderDashboard(model, new Date());
+    setStatus('ok', 'Dashboard: ' + plural(model.totals.pages, 'page') + ' · ' + plural(model.health.errors, 'error') + ' · ' + plural(model.health.warnings, 'warning'));
+  } catch (err) {
+    if (sequence !== openSequence) return;
+    const message = formatError(err);
+    renderDashboardError(message);
+    setStatus('err', 'Dashboard did not load: ' + message);
+    toast('err', 'Dashboard did not load', message);
+  } finally {
+    if (sequence === openSequence) setBusy(false);
+  }
+}
+
+function refreshDashboard(): void {
+  if (state.page || state.busy) return;
+  const sequence = ++openSequence;
+  void loadDashboard(sequence);
+}
+
+async function openDashboard(): Promise<void> {
+  if (!(await guardDirty())) return;
+  destroyRuntime();
+  closeMetadataPanel();
+  state.project = null;
+  state.site = false;
+  state.page = null;
+  state.pages = [];
+  state.rail = 'projects';
+  state.filter = '';
+  state.pending.clear();
+  state.imageCache.clear();
+  state.imageDirCache.clear();
+  setRailOpen(false);
+  renderRail();
+  const sequence = ++openSequence;
+  await loadDashboard(sequence);
+}
+
 /* ------------------------------------------------------------ page open */
+
+let openSequence = 0;
 
 async function openPage(
   path: string,
   options: { raw?: string; sha?: string | null; isNew?: boolean } = {}
 ): Promise<void> {
   if (!(await guardDirty())) return;
+  const sequence = ++openSequence;
   destroyRuntime();
   closeMetadataPanel();
   setBusy(true);
@@ -2096,10 +2690,12 @@ async function openPage(
     if (raw === undefined) {
       const client = requireClient();
       const file = await client.readText(path);
+      if (sequence !== openSequence) return;
       if (!file) throw new Error('That page no longer exists on GitHub.');
       raw = file.text;
       sha = file.sha;
     }
+    if (sequence !== openSequence) return;
     const snapshot = parsePage(raw);
     state.page = {
       path,
@@ -2108,6 +2704,7 @@ async function openPage(
       meta: snapshot.meta,
       dirty: false,
       isNew: options.isNew === true,
+      revision: 0,
     };
     state.pending.clear();
     state.imageCache.clear();
@@ -2119,6 +2716,7 @@ async function openPage(
     renderEditorWorkspace();
     setStatus('ok', 'Editing ' + pageDisplayPath(path, state.config.contentRoot));
   } catch (err) {
+    if (sequence !== openSequence) return;
     renderWorkspaceEmpty(
       'Could not open the page',
       formatError(err),
@@ -2137,7 +2735,7 @@ async function openPage(
     setStatus('err', 'Could not open the page: ' + formatError(err));
     toast('err', 'Page did not open', formatError(err));
   } finally {
-    setBusy(false);
+    if (sequence === openSequence) setBusy(false);
   }
 }
 
@@ -2406,8 +3004,12 @@ function openNewPageDialog(): void {
         return;
       }
       if (!rel) rel = slugFromTitle(pageTitle);
-      if (!/\.mdx?$/i.test(rel)) rel += '.mdx';
       rel = rel.toLowerCase();
+      if (/\.md$/.test(rel)) {
+        error.textContent = 'Only .mdx pages are supported.';
+        return;
+      }
+      if (!/\.mdx$/.test(rel)) rel += '.mdx';
       const segments = rel.split('/').filter(Boolean);
       if (!segments.length || segments.some((segment) => !PATH_SEGMENT_RE.test(segment) || segment === '.' || segment === '..')) {
         error.textContent = 'Use a path such as guides/saving.mdx (letters, numbers, dots, dashes and underscores).';
@@ -2415,10 +3017,6 @@ function openNewPageDialog(): void {
       }
       if (segments.includes('images')) {
         error.textContent = 'images/ is reserved for uploaded images.';
-        return;
-      }
-      if (!/\.mdx$/i.test(rel)) {
-        error.textContent = 'Only .mdx pages are supported.';
         return;
       }
       const fullPath = projectBase() + rel;
@@ -2433,8 +3031,24 @@ function openNewPageDialog(): void {
         sidebarOrder: null,
       });
       const raw = joinPage(frontmatter, '', { eol: 'lf', bom: false });
-      setDialogBusy(handle, true);
+      handle.setBusy(true);
       create.textContent = 'Creating…';
+      try {
+        // The local list can be stale; check GitHub before opening an editor for
+        // a path that already exists there.
+        const existing = await requireClient().readText(fullPath);
+        if (existing) {
+          handle.setBusy(false);
+          create.textContent = 'Create page';
+          error.textContent = 'A page already exists at that path on GitHub.';
+          return;
+        }
+      } catch (err) {
+        handle.setBusy(false);
+        create.textContent = 'Create page';
+        error.textContent = formatError(err);
+        return;
+      }
       handle.close();
       await openPage(fullPath, { raw, isNew: true });
     })();
@@ -2458,12 +3072,14 @@ function currentPageSource(): string {
 function openSourceDialog(): void {
   const page = state.page;
   if (!page) return;
+  const expectedSha = page.sha;
+  const initialSource = currentPageSource();
   const textarea = h('textarea', {
     class: 'ad-textarea ad-source-textarea',
     spellcheck: 'false',
     'data-testid': 'source-textarea',
     'aria-label': 'Page Markdown source',
-    value: currentPageSource(),
+    value: initialSource,
   });
   const error = h('p', { class: 'ad-error', role: 'alert' });
   const body = h(
@@ -2492,8 +3108,23 @@ function openSourceDialog(): void {
     body,
     footer,
     dialogClass: 'ad-source-dialog',
+    beforeClose: async () => {
+      if (textarea.value === initialSource) return true;
+      return confirmDialog({
+        title: 'Discard source edits?',
+        message: 'The Markdown source in this dialog has not been applied.',
+        detail: 'Closing now discards what you typed here. The page itself is unchanged.',
+        confirmLabel: 'Discard source edits',
+        danger: true,
+      });
+    },
   });
   apply.addEventListener('click', () => {
+    error.textContent = '';
+    if (state.page !== page || page.sha !== expectedSha) {
+      error.textContent = 'The open page changed while this dialog was open. Close it, reopen Source, and try again.';
+      return;
+    }
     try {
       const parsed = parsePage(textarea.value);
       page.snapshot = parsed;
@@ -2510,6 +3141,7 @@ function openSourceDialog(): void {
 }
 
 function openRawBlockDialog(position: number, node: DocNode): void {
+  const page = state.page;
   const source = String(node.attrs?.source ?? '');
   const textarea = h('textarea', {
     class: 'ad-textarea ad-source-textarea',
@@ -2518,6 +3150,7 @@ function openRawBlockDialog(position: number, node: DocNode): void {
     'aria-label': 'Raw MDX block source',
     value: source,
   });
+  const error = h('p', { class: 'ad-error', role: 'alert' });
   const body = h(
     'div',
     {},
@@ -2525,7 +3158,8 @@ function openRawBlockDialog(position: number, node: DocNode): void {
       class: 'ad-hint',
       text: 'This block is preserved as raw MDX so the site build sees exactly what you type. It is not executed here.',
     }),
-    textarea
+    textarea,
+    error
   );
   body.style.display = 'flex';
   body.style.flexDirection = 'column';
@@ -2542,7 +3176,15 @@ function openRawBlockDialog(position: number, node: DocNode): void {
   footer.append(h('span', { class: 'ad-spacer' }), cancel, apply);
   const handle = openDialog({ title: 'Edit preserved MDX', body, footer });
   apply.addEventListener('click', () => {
-    state.runtime?.updateRawBlock(position, textarea.value);
+    error.textContent = '';
+    if (state.page !== page || !state.runtime) {
+      error.textContent = 'The open page changed while this dialog was open. Close it and reopen the block from the page.';
+      return;
+    }
+    if (!state.runtime.updateRawBlock(position, textarea.value)) {
+      error.textContent = 'This preserved MDX block no longer exists at its original position. Close the dialog and try again.';
+      return;
+    }
     markDirty();
     handle.close();
     schedulePreview(0);
@@ -2680,6 +3322,10 @@ function openMetadataPanel(): void {
       'data-testid': 'metadata-apply',
       onclick: () => {
         error.textContent = '';
+        if (state.page !== page) {
+          error.textContent = 'The open page changed while these details were being edited. Close this panel and reopen it from the page.';
+          return;
+        }
         const nextTitle = title.value.trim();
         if (!nextTitle) {
           error.textContent = 'A page needs a title.';
@@ -2736,6 +3382,14 @@ function openMetadataPanel(): void {
   backdrop.addEventListener('click', () => closeMetadataPanel());
   state.drawer = layer;
   state.drawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.drawerInerted = [];
+  for (const child of Array.from(document.body.children)) {
+    if (child === layer || !(child instanceof HTMLElement)) continue;
+    if (!child.inert) {
+      child.inert = true;
+      state.drawerInerted.push(child);
+    }
+  }
   document.body.append(layer);
   title.focus();
 }
@@ -2745,6 +3399,8 @@ function closeMetadataPanel(): void {
   if (!layer) return;
   state.drawer = null;
   layer.remove();
+  for (const child of state.drawerInerted) child.inert = false;
+  state.drawerInerted = [];
   const target = state.drawerReturnFocus;
   state.drawerReturnFocus = null;
   if (target && target.isConnected) target.focus();
@@ -2929,14 +3585,14 @@ function openReview(): void {
 
   commit.addEventListener('click', () => {
     void (async () => {
-      if (errorIssues.length) return;
-      commit.disabled = true;
-      cancel.disabled = true;
-      message.disabled = true;
+      if (errorIssues.length || handle.dialog.classList.contains('is-busy')) return;
+      handle.setBusy(true);
       status.className = 'ad-review-status';
       status.textContent = 'Committing…';
       try {
         await commitPage({
+          page,
+          revision: page.revision,
           message: message.value.trim() || 'docs: update ' + pageDisplayPath(page.path, state.config.contentRoot),
           content,
           pending,
@@ -2947,11 +3603,9 @@ function openReview(): void {
         });
         handle.close();
       } catch (err) {
+        handle.setBusy(false);
         status.className = 'ad-review-status is-error';
         status.textContent = formatError(err);
-        commit.disabled = false;
-        cancel.disabled = false;
-        message.disabled = false;
         setStatus('err', 'Save failed: ' + formatError(err));
       }
     })();
@@ -2959,6 +3613,8 @@ function openReview(): void {
 }
 
 interface CommitPlan {
+  page: OpenPage;
+  revision: number;
   message: string;
   content: string;
   pending: PendingImage[];
@@ -2966,9 +3622,20 @@ interface CommitPlan {
 }
 
 async function commitPage(plan: CommitPlan): Promise<void> {
-  const page = state.page;
-  if (!page) throw new Error('No page is open.');
+  const page = plan.page;
+  if (state.page !== page) {
+    throw new Error('The open page changed after this review opened. Close the dialog and try again.');
+  }
+  if (page.revision !== plan.revision) {
+    throw new Error('The page changed after this review opened. Close the dialog and save again.');
+  }
   const client = requireClient();
+  // Re-validate the exact serialized payload before anything is written.
+  const parsed = parsePage(plan.content);
+  const blocking = validatePage(parsed.document, parsed.meta).filter((issue) => issue.level === 'error');
+  if (blocking.length) {
+    throw new Error('Save blocked: ' + blocking.map((issue) => issue.message).join(' '));
+  }
   setBusy(true);
   try {
     const files: CommitFile[] = [{ path: page.path, content: plan.content }];
@@ -2977,34 +3644,55 @@ async function commitPage(plan: CommitPlan): Promise<void> {
     }
     const result = await client.commitFiles({ message: plan.message, files, expectedShas: plan.expected });
     const fresh = await readTextStable(page.path, plan.content);
-    const parsed = parsePage(plan.content);
-    page.sha = fresh?.sha ?? page.sha ?? null;
-    page.snapshot = parsed;
-    page.meta = parsed.meta;
-    page.dirty = false;
+    if (!fresh || fresh.text !== plan.content) {
+      throw new Error(
+        'The commit was created (' +
+          result.commitSha.slice(0, 7) +
+          '), but the saved file could not be reloaded or now differs upstream. Reopen the page before editing again.'
+      );
+    }
+    if (state.page !== page) return;
+    const editedDuringSave = page.revision !== plan.revision;
+    page.sha = fresh.sha;
     page.isNew = false;
+    const entry = state.pages.find((item) => item.path === page.path);
+    if (entry) entry.sha = page.sha;
+    else state.pages.push({ path: page.path, name: page.path.split('/').pop() ?? page.path, sha: page.sha });
+    state.pages.sort(byPath);
     // Keep the locally uploaded bytes on screen after the commit; the raw GitHub
     // URL can take a moment to become available. The cache stays data-only for
     // this tab and is cleared when another page is opened.
-    for (const image of plan.pending) state.imageCache.set(image.src, image.dataUrl);
-    state.pending.clear();
+    for (const image of plan.pending) {
+      state.imageCache.set(page.path + '\n' + image.src, image.dataUrl);
+      state.pending.delete(image.src);
+    }
     state.imageDirCache.clear();
-    const entry = state.pages.find((item) => item.path === page.path);
-    if (entry) entry.sha = page.sha ?? '';
-    else state.pages.push({ path: page.path, name: page.path.split('/').pop() ?? page.path, sha: page.sha ?? '' });
-    state.pages.sort(byPath);
+    if (editedDuringSave) {
+      page.dirty = true;
+      setStatus(
+        'warn',
+        'Saved the reviewed version of ' + pageDisplayPath(page.path, state.config.contentRoot) + '; newer edits are not committed.',
+        result.commitUrl
+      );
+      toast('warn', 'Saved; newer edits remain', 'Changes made while saving were kept and are not committed yet.', result.commitUrl);
+    } else {
+      page.snapshot = parsed;
+      page.meta = parsed.meta;
+      page.dirty = false;
+      page.revision = 0;
+      if (editorUi) editorUi.title.value = page.meta.title;
+      setStatus('ok', 'Committed ' + pageDisplayPath(page.path, state.config.contentRoot) + '.', result.commitUrl);
+      toast(
+        'ok',
+        'Saved to GitHub',
+        plural(files.length, 'file') + ' in one commit: ' + result.commitSha.slice(0, 7),
+        result.commitUrl
+      );
+    }
     renderRail();
     refreshEditorChrome();
-    if (editorUi) editorUi.title.value = page.meta.title;
     state.runtime?.refreshImages();
     schedulePreview(0);
-    setStatus('ok', 'Committed ' + pageDisplayPath(page.path, state.config.contentRoot) + '.', result.commitUrl);
-    toast(
-      'ok',
-      'Saved to GitHub',
-      plural(files.length, 'file') + ' in one commit: ' + result.commitSha.slice(0, 7),
-      result.commitUrl
-    );
   } finally {
     setBusy(false);
   }

@@ -73,10 +73,24 @@ export function createFakeGitHub(options) {
   const trees = new Map();
   const commits = [];
   const now = new Date('2026-12-15T00:00:00Z').toISOString();
+  let nextFailure = null;
+  let nextHold = null;
+
+  function matches(match, method, url) {
+    if (typeof match === 'function') return Boolean(match(method, url));
+    return typeof match === 'string' ? url.includes(match) : false;
+  }
 
   let headSha = hash('head-initial');
   let headTree = hash('tree-initial');
-  commits.push({ sha: headSha, message: 'Initial test state', tree: headTree, parents: [], date: now });
+  commits.push({
+    sha: headSha,
+    message: 'Initial test state',
+    tree: headTree,
+    parents: [],
+    date: now,
+    paths: [...files.keys()],
+  });
 
   function fileSha(path) {
     const file = files.get(path);
@@ -142,6 +156,17 @@ export function createFakeGitHub(options) {
     const record = { method, url: urlText, body: bodyText ? JSON.parse(bodyText) : null };
     requests.push(record);
 
+    if (nextHold && matches(nextHold.match, method, urlText)) {
+      const hold = nextHold;
+      nextHold = null;
+      await hold.gate;
+    }
+    if (nextFailure && matches(nextFailure.match, method, urlText)) {
+      const failure = nextFailure;
+      nextFailure = null;
+      return response(failure.status, { message: failure.message });
+    }
+
     if (!pathname.startsWith(prefix)) return response(404, { message: 'Not Found' });
     const rest = pathname.slice(prefix.length);
     const body = record.body;
@@ -172,7 +197,14 @@ export function createFakeGitHub(options) {
         }
         files.set(repoPath, { content: body.content, encoding: 'base64' });
         headSha = hash(headSha + repoPath + body.content);
-        commits.push({ sha: headSha, message: body.message, tree: headTree, parents: [commits[0].sha], date: now });
+        commits.push({
+          sha: headSha,
+          message: body.message,
+          tree: headTree,
+          parents: [commits[0].sha],
+          date: now,
+          paths: [repoPath],
+        });
         return response(200, { content: filePayload(repoPath), commit: commitSummary(commits[commits.length - 1]) });
       }
       if (method === 'DELETE') {
@@ -180,7 +212,14 @@ export function createFakeGitHub(options) {
         if (!existing || (body.sha && body.sha !== existing)) return response(409, { message: 'sha does not match' });
         files.delete(repoPath);
         headSha = hash(headSha + 'delete' + repoPath);
-        commits.push({ sha: headSha, message: body.message, tree: headTree, parents: [commits[0].sha], date: now });
+        commits.push({
+          sha: headSha,
+          message: body.message,
+          tree: headTree,
+          parents: [commits[0].sha],
+          date: now,
+          paths: [repoPath],
+        });
         return response(200, { commit: commitSummary(commits[commits.length - 1]) });
       }
       return response(405, { message: 'Method not allowed' });
@@ -234,14 +273,36 @@ export function createFakeGitHub(options) {
 
     if (method === 'POST' && rest === '/git/commits') {
       const sha = hash('commit:' + body.message + body.tree + JSON.stringify(body.parents));
-      const commit = { sha, message: body.message, tree: body.tree, parents: body.parents, date: now };
+      const commit = {
+        sha,
+        message: body.message,
+        tree: body.tree,
+        parents: body.parents,
+        date: now,
+        paths: (trees.get(body.tree)?.tree ?? []).map((entry) => entry.path),
+      };
       commits.unshift(commit);
       return response(201, commitSummary(commit));
     }
 
     if (method === 'GET' && rest === '/commits') {
-      const latest = commits[0];
-      return response(200, [commitSummary(latest)]);
+      // Mirror the subset of GET /repos/{owner}/{repo}/commits the console uses:
+      // sha (branch name or commit SHA), per_page and path filters.
+      instance: {
+        let list = commits;
+        const shaParam = url.searchParams.get('sha');
+        if (shaParam && shaParam !== branch) {
+          const start = commits.findIndex((commit) => commit.sha === shaParam);
+          if (start === -1) break instance;
+          list = commits.slice(start);
+        }
+        const pathFilter = url.searchParams.get('path');
+        if (pathFilter) list = list.filter((commit) => (commit.paths || []).includes(pathFilter));
+        const rawPerPage = Number(url.searchParams.get('per_page') || '30');
+        const perPage = Number.isFinite(rawPerPage) ? Math.max(1, Math.min(100, Math.floor(rawPerPage))) : 30;
+        return response(200, list.slice(0, perPage).map(commitSummary));
+      }
+      return response(404, { message: 'No commit found for SHA: ' + (url.searchParams.get('sha') || '') });
     }
 
     return response(404, { message: 'Not Found' });
@@ -256,6 +317,17 @@ export function createFakeGitHub(options) {
     blobs,
     trees,
     handle,
+    failNext(match, status = 500, message = 'Injected test failure') {
+      nextFailure = { match, status, message };
+    },
+    holdNext(match) {
+      let release;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      nextHold = { match, gate };
+      return () => release();
+    },
     getFile(path) {
       const payload = filePayload(path);
       if (!payload) return null;

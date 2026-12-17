@@ -10,6 +10,7 @@ import type { Editor } from '@tiptap/core';
 import { el, field, selectInput, textInput } from './dom.ts';
 import { CODE_LANGUAGES } from './highlight.ts';
 import { NODE } from '../../lib/editor/types.ts';
+import { isSafeLink } from '../../lib/editor/url-policy.ts';
 import type { DocumentImage, EditorPageLink, ImageUploadDetails } from './controller.ts';
 
 type UploadImage = (file: File, details: ImageUploadDetails) => Promise<DocumentImage | null>;
@@ -79,6 +80,16 @@ export function openDialog(options: DialogOptions): void {
   backdrop.append(panel);
   document.body.append(backdrop);
 
+  // Keep assistive technology and keyboard navigation inside the modal.
+  const inerted: HTMLElement[] = [];
+  for (const child of Array.from(document.body.children)) {
+    if (child === backdrop || !(child instanceof HTMLElement)) continue;
+    if (!child.inert) {
+      child.inert = true;
+      inerted.push(child);
+    }
+  }
+
   let busy = false;
   let closed = false;
 
@@ -87,8 +98,11 @@ export function openDialog(options: DialogOptions): void {
     closed = true;
     document.removeEventListener('keydown', onKeydown, true);
     backdrop.remove();
+    for (const child of inerted) child.inert = false;
     options.onClose?.();
-    if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus();
+    if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') {
+      previousFocus.focus();
+    }
   };
 
   const showError = (message: string): void => {
@@ -106,10 +120,17 @@ export function openDialog(options: DialogOptions): void {
     const focusable = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
       (node) => !node.hasAttribute('disabled') && node.offsetParent !== null
     );
-    if (!focusable.length) return;
+    if (!focusable.length) {
+      event.preventDefault();
+      panel.focus();
+      return;
+    }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
+    if (!panel.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && document.activeElement === first) {
       event.preventDefault();
       last.focus();
     } else if (!event.shiftKey && document.activeElement === last) {
@@ -145,6 +166,9 @@ export function openDialog(options: DialogOptions): void {
     error.hidden = true;
     busy = true;
     apply.disabled = true;
+    cancel.disabled = true;
+    for (const extra of Array.from(extras.querySelectorAll('button'))) extra.disabled = true;
+    panel.setAttribute('aria-busy', 'true');
     const original = apply.textContent ?? 'Apply';
     apply.textContent = 'Working...';
     try {
@@ -156,7 +180,11 @@ export function openDialog(options: DialogOptions): void {
       busy = false;
       if (!closed) {
         apply.disabled = false;
+        cancel.disabled = false;
+        for (const extra of Array.from(extras.querySelectorAll('button'))) extra.disabled = false;
+        panel.removeAttribute('aria-busy');
         apply.textContent = original;
+        apply.focus();
       }
     }
   });
@@ -171,11 +199,7 @@ export function openDialog(options: DialogOptions): void {
 /* ------------------------------------------------------------------ links */
 
 export function isSafeLinkHref(raw: string): boolean {
-  const value = raw.trim();
-  if (!value) return false;
-  const compact = value.replace(/[\u0000-\u0020\u00a0]+/g, '');
-  if (!compact) return false;
-  return !/^(?:javascript|data|vbscript):/i.test(compact);
+  return isSafeLink(raw);
 }
 
 export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[]): void {
@@ -234,7 +258,7 @@ export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[])
     onApply: () => {
       const href = urlInput.value.trim();
       if (!isSafeLinkHref(href)) {
-        throw new Error('Enter a URL (javascript:, data: and vbscript: links are not allowed).');
+        throw new Error('Enter a safe URL (http, https, mailto, tel or a relative path; protocol-relative // links and javascript:, data:, vbscript: are not allowed).');
       }
       const title = titleInput.value.trim();
       if (empty) {
@@ -296,8 +320,16 @@ function insertImageNode(editor: Editor, image: DocumentImage): void {
 }
 
 /** Upload one pasted/dropped file and insert the resulting node. */
-export async function uploadAndInsertImage(editor: Editor, file: File, upload: UploadImage): Promise<boolean> {
-  if (!IMAGE_TYPES.includes(file.type)) return false;
+export async function uploadAndInsertImage(
+  editor: Editor,
+  file: File,
+  upload: UploadImage,
+  onError?: (message: string) => void
+): Promise<boolean> {
+  if (!IMAGE_TYPES.includes(file.type)) {
+    onError?.('Unsupported image type. Use ' + IMAGE_TYPES.join(', ') + '.');
+    return false;
+  }
   try {
     const image = await upload(file, {
       alt: prettifyFileName(file.name),
@@ -305,11 +337,15 @@ export async function uploadAndInsertImage(editor: Editor, file: File, upload: U
       caption: null,
       width: null,
     });
-    if (!image) return false;
+    if (!image) {
+      onError?.('The image could not be uploaded. Try again.');
+      return false;
+    }
     insertImageNode(editor, image);
     return true;
   } catch (err) {
     console.error('[editor] image upload failed', err);
+    onError?.(err instanceof Error && err.message ? err.message : 'The image could not be uploaded.');
     return false;
   }
 }
@@ -434,7 +470,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage): void {
         width: naturalInput.checked ? null : Number(widthSlider.value),
       };
       const image = await upload(file, details);
-      if (image === null) return true;
+      if (!image) throw new Error('The image could not be uploaded. Try again.');
       insertImageNode(editor, image);
       return true;
     },

@@ -15,16 +15,14 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchBrowser, sleep } from './e2e/cdp.mjs';
 import { createFakeGitHub, loadRepository } from './e2e/fake-github.mjs';
+import { BASE as BASE_PATH, BRANCH, REPO } from '../site.config.mjs';
 
 const root = process.cwd();
-const REPO = 'ITSSELINASOON/project-documentation';
-const BRANCH = 'main';
-const BASE_PATH = '/project-documentation';
 const port = 4300 + Math.floor(Math.random() * 300);
 const existingOrigin = 'http://127.0.0.1:4321';
-let origin = 'http://127.0.0.1:' + port;
+let origin = process.env.E2E_ORIGIN ? process.env.E2E_ORIGIN.replace(/\/$/, '') : 'http://127.0.0.1:' + port;
 let adminUrl = origin + BASE_PATH + '/admin/';
-const shots = join(root, '..', '_ref', 'e2e');
+const shots = process.env.E2E_SHOTS || join(root, '..', '_ref', 'e2e');
 mkdirSync(shots, { recursive: true });
 const uploadPath = join(shots, 'upload.png');
 writeFileSync(
@@ -153,8 +151,6 @@ async function main() {
   // when present (the normal local workflow) and start a fresh one otherwise.
   // E2E_ORIGIN points the suite at an already-built preview instead.
   if (process.env.E2E_ORIGIN) {
-    origin = process.env.E2E_ORIGIN.replace(/\/$/, '');
-    adminUrl = origin + BASE_PATH + '/admin/';
     log('Using the server at ' + origin);
   } else if (await reachable(existingOrigin + BASE_PATH + '/admin/')) {
     origin = existingOrigin;
@@ -195,6 +191,62 @@ async function main() {
     await browser.waitFor("document.querySelectorAll('[data-testid=project-item]').length > 0", 'project list');
     assert.equal(await browser.evaluate("document.querySelectorAll('[data-testid=project-item]').length"), 1);
     await browser.screenshot(join(shots, '01-projects.png'));
+  });
+
+  await step('dashboard shows snapshot totals, provenance, loading, error and retry', async () => {
+    await browser.waitFor("document.querySelector('[data-testid=dashboard]')", 'dashboard');
+    await sleep(200);
+    const provenance = await browser.evaluate(
+      "document.querySelector('[data-testid=dashboard-provenance]')?.innerText || ''"
+    );
+    assert.match(provenance, /ITSSELINASOON\/project-documentation/);
+    assert.match(provenance, /branch main/);
+    assert.match(provenance, /1 recent commit loaded/);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-projects]')?.innerText"), '1');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-pages]')?.innerText"), '21');
+    const words = Number(
+      (await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-words]')?.innerText || '0'")).replace(/,/g, '')
+    );
+    assert.ok(words > 1000, 'dashboard counts words from the page snapshot');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-images]')?.innerText"), '0');
+    assert.match(
+      await browser.evaluate("document.querySelector('[data-testid=dashboard-health-summary]')?.innerText || ''"),
+      /No issues across 21 pages/
+    );
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-health-ok]')"));
+    const activity = await browser.evaluate("document.querySelector('[data-testid=dashboard-activity]')?.innerText || ''");
+    assert.match(activity, /Initial test state/);
+    assert.match(activity, /Test/);
+    assert.match(activity, /View commit/);
+    const publishing = await browser.evaluate("document.querySelector('[data-testid=dashboard-publishing]')?.innerText || ''");
+    assert.match(publishing, /static Astro \+ Starlight/);
+    assert.match(publishing, /does not read workflow or deployment status/);
+    assert.ok(
+      await browser.evaluate(
+        "[...document.querySelectorAll('[data-testid=dashboard-publishing] a')].some((a) => a.href === 'https://github.com/ITSSELINASOON/project-documentation/actions/workflows/deploy.yml')"
+      )
+    );
+    assert.ok(
+      await browser.evaluate(
+        "[...document.querySelectorAll('[data-testid=dashboard-publishing] a')].some((a) => a.href === 'https://itsselinasoon.github.io/project-documentation/')"
+      )
+    );
+    await browser.screenshot(join(shots, '01b-dashboard.png'));
+
+    const release = fake.holdNext((method, url) => method === 'GET' && url.includes('/commits?'));
+    await browser.click('[data-testid=dashboard-refresh]');
+    await browser.waitFor("document.querySelector('[data-testid=dashboard-loading]')", 'dashboard loading state');
+    release();
+    await browser.waitFor("document.querySelector('[data-testid=dashboard]')", 'dashboard after refresh');
+
+    fake.failNext((method, url) => method === 'GET' && url.includes('/commits?'), 500, 'Simulated outage');
+    await browser.click('[data-testid=dashboard-refresh]');
+    await browser.waitFor("document.querySelector('[data-testid=dashboard-error]')", 'dashboard error state');
+    const errorText = await browser.evaluate("document.querySelector('[data-testid=dashboard-error]').innerText");
+    assert.match(errorText, /server error/);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-retry]')"));
+    await browser.click('[data-testid=dashboard-retry]');
+    await browser.waitFor("document.querySelector('[data-testid=dashboard]')", 'dashboard after retry');
   });
 
   await step('open the Voxel World project and a page', async () => {
@@ -348,6 +400,24 @@ async function main() {
     await browser.evaluate("document.querySelector('[data-testid=close-modal]').click()");
     await sleep(200);
     await browser.screenshot(join(shots, '06-final.png'));
+  });
+
+  await step('dashboard reflects the new snapshot and commits', async () => {
+    await browser.click('[data-testid=dashboard-open]');
+    await browser.waitFor("document.querySelector('[data-testid=dashboard]')", 'dashboard after edits');
+    const provenance = await browser.evaluate(
+      "document.querySelector('[data-testid=dashboard-provenance]')?.innerText || ''"
+    );
+    assert.match(provenance, /3 recent commits loaded/);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-pages]')?.innerText"), '22');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dashboard-stat-images]')?.innerText"), '1');
+    const project = await browser.evaluate(
+      "document.querySelector('[data-testid=dashboard-project][data-slug=voxelworld]')?.innerText || ''"
+    );
+    assert.match(project, /21 pages/);
+    const commits = await browser.evaluate("document.querySelector('[data-testid=dashboard-commits]')?.innerText || ''");
+    assert.match(commits, /Initial test state/);
+    await browser.screenshot(join(shots, '07-dashboard.png'));
   });
 
   await step('report no browser runtime errors', async () => {
