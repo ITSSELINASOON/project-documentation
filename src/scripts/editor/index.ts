@@ -336,6 +336,11 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
       editor.view.dispatch(tr);
       return true;
     },
+    dismissOverlays(): void {
+      if (destroyed) return;
+      slash?.hide();
+      bubble?.hide();
+    },
     focus(): void {
       if (!destroyed) editor.commands.focus();
     },

@@ -142,8 +142,10 @@ panel on the left, the toolbar/editing canvas/status bar in the centre, and a
 collapsible **Inspector** panel on the right. On viewports up to 64rem wide the two side
 panels float over the canvas instead of squeezing it; their toggles and collapse buttons
 work at every width. The page header keeps the path, badge, live link, title field, mode
-tabs, panel toggles, **Details** (focuses the frontmatter inspector), **Source dialog**
-(the original full-page modal), **Move/Duplicate/Delete**, and **Save**.
+tabs, panel toggles, **Details** (focuses the frontmatter inspector), **Full source**
+(opens the complete page Markdown/MDX, frontmatter and body, in a large modal editor
+for quick whole-page edits; Apply reparses it into the page), **Move/Duplicate/Delete**,
+and **Save**.
 
 ### Visual, Source and Preview modes
 
@@ -155,8 +157,9 @@ The three tabs share one working document:
   a transparent textarea over a syntax-highlighted `<pre>` layer (reusing the bundled
   lowlight/highlight.js Markdown grammar), a line-number gutter, smart Enter for lists
   and indented braces, Tab/Shift+Tab block indentation, bracket auto-pairing, matching
-  and an unclosed-bracket status check, and a Ctrl/Cmd+F find/replace bar. No CodeMirror
-  or Monaco dependency was added.
+  and an unclosed-bracket status check, and a Ctrl/Cmd+F find/replace bar. Fenced code
+  content stays in normal body ink rather than being emphasised as a highlighted block.
+  No CodeMirror or Monaco dependency was added.
 - **Preview** renders the live Tiptap document as a script-free sandboxed iframe using
   `src/lib/editor/preview.ts` (approximate Starlight styling; the production build is
   authoritative).
@@ -749,7 +752,7 @@ recursive/too-deep project deletion and sibling-prefix preservation.
 Chrome/Edge through CDP and intercepts `api.github.com` with an in-memory repository.
 It exercises connecting, the dashboard (counts, commits, provenance, loading, error,
 retry and post-edit refresh), editing, image upload, preview, review/commit, new page
-and source dialog, then the explorer (hierarchy, search, sort, collapsible folders,
+and full source dialog, then the explorer (hierarchy, search, sort, collapsible folders,
 keyboard focus and selection), the asset manager (inventory with references, blocked
 delete of a referenced image, listing error and retry, collision-suffixed upload,
 replace, delete of an unreferenced image), duplicate collision and conflict reload

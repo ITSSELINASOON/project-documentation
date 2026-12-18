@@ -97,6 +97,8 @@ export interface EditorRuntime {
   refreshImages(): void;
   /** Replace an mdxBlock's preserved source and refresh its label. False if the block is gone. */
   updateRawBlock(position: number, source: string): boolean;
+  /** Hide floating selection/slash overlays when the visual canvas is no longer active. */
+  dismissOverlays?(): void;
   focus(): void;
   destroy(): void;
 }

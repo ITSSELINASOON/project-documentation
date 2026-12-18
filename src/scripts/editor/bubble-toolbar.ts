@@ -16,6 +16,7 @@ export interface BubbleToolbarHandlers {
 
 export interface BubbleToolbarController {
   refresh: () => void;
+  hide: () => void;
   destroy: () => void;
 }
 
@@ -238,6 +239,8 @@ export function createBubbleToolbar(
 
   const canShow = (): boolean => {
     if (destroyed || editor.isDestroyed || !editor.isEditable) return false;
+    const dom = editor.view?.dom;
+    if (!dom || !dom.isConnected || dom.getClientRects().length === 0) return false;
     const selection = editor.state.selection;
     if (!selection || selection.empty) return false;
     // Images have their own node-view controls; code blocks do not take marks.
@@ -280,6 +283,10 @@ export function createBubbleToolbar(
 
   const reposition = (): void => {
     if (!shown || destroyed) return;
+    if (!canShow()) {
+      hide();
+      return;
+    }
     const selection = editor.state.selection;
     const start = editor.view.coordsAtPos(selection.from);
     const end = editor.view.coordsAtPos(selection.to);
@@ -352,6 +359,7 @@ export function createBubbleToolbar(
 
   return {
     refresh,
+    hide,
     destroy: () => {
       if (destroyed) return;
       destroyed = true;

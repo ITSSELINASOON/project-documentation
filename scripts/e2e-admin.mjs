@@ -310,6 +310,11 @@ async function main() {
     assert.ok(srcdoc.includes('<table>'));
     assert.ok(srcdoc.includes('A single uploaded pixel'));
     assert.ok(srcdoc.includes('End-to-end image caption'));
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=preview-frame]').hasAttribute('loading')"),
+      false,
+      'preview iframe loads eagerly after switching from visual mode'
+    );
     await browser.screenshot(join(shots, '03-preview.png'));
     await browser.click('[data-testid=mode-edit]');
     await sleep(300);
@@ -398,6 +403,27 @@ async function main() {
     const source = await browser.evaluate("document.querySelector('[data-testid=source-textarea]').value");
     assert.ok(source.startsWith('---\n'));
     assert.ok(source.includes('title: E2E test page'));
+    const sourceDialog = await browser.evaluate(`(() => {
+      const dialog = document.querySelector('.ad-source-dialog');
+      const area = document.querySelector('[data-testid=source-textarea]');
+      const cs = getComputedStyle(area);
+      const dr = dialog.getBoundingClientRect();
+      const ar = area.getBoundingClientRect();
+      return {
+        title: dialog.querySelector('.ad-dialog-title')?.textContent || '',
+        position: cs.position,
+        color: cs.color,
+        fill: cs.webkitTextFillColor,
+        contained: ar.top >= dr.top && ar.bottom <= dr.bottom && ar.left >= dr.left && ar.right <= dr.right,
+        meta: document.querySelector('[data-testid=source-dialog-meta]')?.textContent || '',
+      };
+    })()`);
+    assert.equal(sourceDialog.title, 'Full page source');
+    assert.equal(sourceDialog.position, 'static', 'dialog textarea uses normal flow, not the source overlay styles');
+    assert.notEqual(sourceDialog.color, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(sourceDialog.fill, 'rgba(0, 0, 0, 0)');
+    assert.equal(sourceDialog.contained, true, 'source dialog textarea is laid out inside the dialog');
+    assert.match(sourceDialog.meta, /lines · .* characters/);
     await browser.evaluate("document.querySelector('[data-testid=close-modal]').click()");
     await sleep(200);
     await browser.screenshot(join(shots, '06-final.png'));
@@ -1306,6 +1332,11 @@ async function main() {
 
     await browser.click('[data-testid=mode-source]');
     await sleep(350);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=bubble-toolbar]')?.hidden !== false"),
+      true,
+      'floating selection toolbar is hidden after leaving visual mode'
+    );
     const source = await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').value");
     assert.ok(source.includes('```python'), 'fence language serialized');
     assert.ok(source.includes('title="demo.ts"'), 'fence title serialized');

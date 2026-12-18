@@ -7014,8 +7014,8 @@ function renderEditorWorkspace(): void {
   const source = h('button', {
     class: 'ad-btn ghost small',
     type: 'button',
-    text: 'Source dialog',
-    title: 'Open the full-page source dialog (frontmatter + body)',
+    text: 'Full source',
+    title: 'Edit the complete Markdown/MDX source (frontmatter + body) in a dialog',
     'data-testid': 'source-button',
     onclick: () => openSourceDialog(),
   });
@@ -7154,7 +7154,6 @@ function renderEditorWorkspace(): void {
     class: 'ad-preview-frame',
     title: 'Page preview',
     sandbox: '',
-    loading: 'lazy',
     'data-testid': 'preview-frame',
   });
   const previewPane = h(
@@ -7299,7 +7298,7 @@ function renderEditorWorkspace(): void {
       h('div', {
         class: 'ad-editor-error',
         text:
-          'The visual editor could not start for this page. Use the Source mode or Source dialog to edit the Markdown directly. ' +
+          'The visual editor could not start for this page. Use the Source mode or Full source to edit the Markdown directly. ' +
           formatError(err),
       })
     );
@@ -7356,6 +7355,7 @@ function setMode(next: EditorMode, focus = true, force = false): void {
   state.mode = next;
   syncModeUi();
   if (!ui) return;
+  if (next !== 'edit') state.runtime?.dismissOverlays?.();
   if (next === 'preview') {
     renderPreview();
   } else if (next === 'source') {
@@ -7551,16 +7551,27 @@ function openSourceDialog(): void {
     value: initialSource,
   });
   const error = h('p', { class: 'ad-error', role: 'alert' });
+  const meta = h('span', { class: 'ad-source-dialog-meta', 'data-testid': 'source-dialog-meta' });
+  const syncMeta = (): void => {
+    meta.textContent = textarea.value.split('\n').length + ' lines · ' + textarea.value.length + ' characters';
+  };
+  textarea.addEventListener('input', syncMeta);
+  syncMeta();
   const body = h(
     'div',
-    {},
-    h('p', { class: 'ad-hint', text: 'The complete page: YAML frontmatter and Markdown/MDX body. Applying reparses the page in the visual editor.' }),
+    { class: 'ad-source-dialog-body' },
+    h(
+      'div',
+      { class: 'ad-source-dialog-bar' },
+      h('p', {
+        class: 'ad-hint',
+        text: 'Edit the complete page source — YAML frontmatter and Markdown/MDX body. Apply reparses it into the open page; Cancel discards changes.',
+      }),
+      meta
+    ),
     textarea,
     error
   );
-  body.style.display = 'flex';
-  body.style.flexDirection = 'column';
-  body.style.gap = '0.6rem';
   const cancel = h('button', { class: 'ad-btn ghost', type: 'button', text: 'Cancel', onclick: () => handle.close() });
   const apply = h('button', {
     class: 'ad-btn primary',
@@ -7572,7 +7583,7 @@ function openSourceDialog(): void {
   footer.style.width = '100%';
   footer.append(h('span', { class: 'ad-spacer' }), cancel, apply);
   const handle = openDialog({
-    title: 'Page source',
+    title: 'Full page source',
     subtitle: pageDisplayPath(page.path, state.config.contentRoot),
     body,
     footer,
@@ -7588,10 +7599,12 @@ function openSourceDialog(): void {
       });
     },
   });
+  textarea.setSelectionRange(0, 0);
+  textarea.scrollTop = 0;
   apply.addEventListener('click', () => {
     error.textContent = '';
     if (state.page !== page || page.sha !== expectedSha) {
-      error.textContent = 'The open page changed while this dialog was open. Close it, reopen Source, and try again.';
+      error.textContent = 'The open page changed while this dialog was open. Close it, reopen Full source, and try again.';
       return;
     }
     try {
