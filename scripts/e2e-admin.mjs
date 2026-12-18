@@ -1638,9 +1638,13 @@ async function main() {
     await sleep(350);
 
     await browser.waitFor(
-      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally'",
+      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally' && document.querySelector('[data-testid=inspector-draft-state]')?.textContent === 'Saved locally'",
       'autosave writes local draft',
       10000
+    );
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=draft-indicator]')?.textContent"),
+      'Saved locally'
     );
     assert.equal(
       await browser.evaluate("document.querySelector('[data-testid=inspector-draft-state]')?.textContent"),
