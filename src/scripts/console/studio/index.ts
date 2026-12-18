@@ -1,10 +1,12 @@
 /*
- * Studio shell: module navigation, loading/error boundary and module mounting.
+ * Studio shell: module navigation, loading/error boundary, caching and module mounting.
  *
- * Each module is loaded on demand and receives the host container plus the
- * shared StudioContext. Chrome with a loading state paints immediately while a
- * module fetches its repository data; when rendering finishes the module's
- * container replaces the loading placeholder.
+ * The shell is created once per Studio session. Each module renders into its
+ * own container on first open; switching tabs hides the previous container and
+ * shows the cached one (preserving DOM state, scroll position and in-flight
+ * requests) instead of re-fetching everything. The explicit Refresh button (or
+ * ctx.refresh) invalidates the current module; repository mutations invalidate
+ * the other cached modules through ctx.repositoryChanged().
  */
 import { el } from '../../editor/dom.ts';
 import {
@@ -29,8 +31,19 @@ const MODULE_LOADERS: Record<StudioModuleId, () => Promise<{ render: StudioModul
   preferences: () => import('./preferences.ts'),
 };
 
+interface ModuleCacheEntry {
+  key: string;
+  container: HTMLElement;
+  scrollTop: number;
+}
+
+type ModuleOptions = { path?: string; assetPath?: string };
+
 export interface StudioController {
-  render: (host: HTMLElement, module: StudioModuleId, options?: { path?: string; assetPath?: string }) => Promise<void>;
+  render: (host: HTMLElement, module: StudioModuleId, options?: ModuleOptions) => Promise<void>;
+  refresh: (host: HTMLElement, module: StudioModuleId, options?: ModuleOptions) => Promise<void>;
+  invalidateExcept: (module: StudioModuleId) => void;
+  isMounted: (host: HTMLElement) => boolean;
   currentModule: () => StudioModuleId;
   destroy: () => void;
 }
@@ -38,25 +51,42 @@ export interface StudioController {
 export function createStudioController(ctx: StudioContext): StudioController {
   let current: StudioModuleId = 'overview';
   let destroyed = false;
-  let renderSeq = 0;
+  let hostEl: HTMLElement | null = null;
+  let chrome: HTMLElement | null = null;
+  let contentHost: HTMLElement | null = null;
+  let tabButtons = new Map<StudioModuleId, HTMLButtonElement>();
+  let crumbPath: HTMLElement | null = null;
+  let crumbAsset: HTMLElement | null = null;
+  const cache = new Map<StudioModuleId, ModuleCacheEntry>();
+  const commandsByModule = new Map<StudioModuleId, Parameters<StudioContext['registerCommands']>[0]>();
 
   const allowedModules = (): typeof STUDIO_MODULES =>
     STUDIO_MODULES.filter((def) => !def.permission || ctx.can(def.permission));
 
-  const moduleNav = (
-    active: StudioModuleId,
-    options: { path?: string; assetPath?: string },
-    refresh: () => void
-  ): HTMLElement => {
+  /** Scope context.registerCommands so cached modules can re-register their palette commands. */
+  const moduleContext = (module: StudioModuleId): StudioContext => {
+    const scoped = Object.create(ctx) as StudioContext;
+    Object.defineProperty(scoped, 'registerCommands', {
+      value: (commands: Parameters<StudioContext['registerCommands']>[0]) => {
+        commandsByModule.set(module, commands);
+        if (current === module) ctx.registerCommands(commands);
+      },
+    });
+    return scoped;
+  };
+
+  const buildNav = (): HTMLElement => {
     const nav = el('nav', { class: 'ad-studio-nav', 'aria-label': 'Documentation Studio modules' });
     const scopeLabel = ctx.project ? ctx.project.name : 'Site scope';
+    crumbPath = el('span', { hidden: true });
+    crumbAsset = el('span', { hidden: true });
     const crumbs = el(
       'div',
       { class: 'ad-studio-crumbs' },
       el('strong', { text: 'Documentation Studio' }),
       el('span', { text: '· ' + scopeLabel }),
-      options.path ? el('span', { text: '· ' + options.path }) : null,
-      options.assetPath ? el('span', { text: '· ' + options.assetPath }) : null
+      crumbPath,
+      crumbAsset
     );
     const refreshButton = el('button', {
       type: 'button',
@@ -65,16 +95,19 @@ export function createStudioController(ctx: StudioContext): StudioController {
       title: 'Reload this Studio module from GitHub',
       'data-testid': 'studio-refresh',
     });
-    refreshButton.addEventListener('click', refresh);
+    refreshButton.addEventListener('click', () => {
+      void ctx.refresh();
+    });
     nav.append(el('div', { class: 'ad-studio-nav-top' }, crumbs, el('span', { class: 'ad-studio-spacer' }), refreshButton));
 
     const tabs = el('div', { class: 'ad-studio-tabs', role: 'tablist', 'aria-label': 'Studio workspace areas' });
+    tabButtons = new Map();
     for (const def of allowedModules()) {
       const button = el('button', {
         type: 'button',
-        class: 'ad-studio-tab' + (def.id === active ? ' is-active' : ''),
+        class: 'ad-studio-tab',
         role: 'tab',
-        'aria-selected': def.id === active ? 'true' : 'false',
+        'aria-selected': 'false',
         title: def.description,
         'data-testid': 'studio-tab-' + def.id,
       });
@@ -83,70 +116,149 @@ export function createStudioController(ctx: StudioContext): StudioController {
         el('span', { text: def.label })
       );
       button.addEventListener('click', () => {
-        if (def.id === active) return;
+        if (def.id === current) return;
         void ctx.openModule(def.id);
       });
+      tabButtons.set(def.id, button);
       tabs.append(button);
     }
     nav.append(tabs);
     return nav;
   };
 
-  const render = async (
-    host: HTMLElement,
-    module: StudioModuleId,
-    options: { path?: string; assetPath?: string } = {}
-  ): Promise<void> => {
-    if (destroyed) return;
-    const seq = ++renderSeq;
-    current = module;
-    const def = STUDIO_MODULES.find((entry) => entry.id === module) ?? STUDIO_MODULES[0];
-    const allowed = !def.permission || ctx.can(def.permission);
+  const updateNav = (active: StudioModuleId, options: ModuleOptions): void => {
+    for (const [id, button] of tabButtons) {
+      const selected = id === active;
+      button.classList.toggle('is-active', selected);
+      button.setAttribute('aria-selected', selected ? 'true' : 'false');
+    }
+    if (crumbPath) {
+      crumbPath.hidden = !options.path;
+      crumbPath.textContent = options.path ? '· ' + options.path : '';
+    }
+    if (crumbAsset) {
+      crumbAsset.hidden = !options.assetPath;
+      crumbAsset.textContent = options.assetPath ? '· ' + options.assetPath : '';
+    }
+  };
 
-    const contentHost = el('div', { class: 'ad-studio-content' });
-    const chrome = el(
-      'div',
-      { class: 'ad-studio' },
-      moduleNav(module, options, () => {
-        void render(host, current, options);
-      }),
-      contentHost
-    );
+  const ensureChrome = (host: HTMLElement): void => {
+    if (hostEl === host && chrome && contentHost && chrome.isConnected) return;
+    hostEl = host;
+    cache.clear();
+    commandsByModule.clear();
+    contentHost = el('div', { class: 'ad-studio-content' });
+    chrome = el('div', { class: 'ad-studio' }, buildNav(), contentHost);
+    host.replaceChildren(chrome);
+  };
+
+  const saveScroll = (): void => {
+    if (!contentHost) return;
+    const active = cache.get(current);
+    if (active) active.scrollTop = contentHost.scrollTop;
+  };
+
+  const showEntry = (module: StudioModuleId, entry: ModuleCacheEntry, options: ModuleOptions): void => {
+    if (!contentHost) return;
+    current = module;
+    for (const [id, cached] of cache) cached.container.hidden = id !== module;
+    updateNav(module, options);
+    ctx.registerCommands(commandsByModule.get(module) ?? []);
+    contentHost.scrollTop = entry.scrollTop;
+  };
+
+  const focusKey = (options: ModuleOptions): string => (options.path ?? '') + '\u0000' + (options.assetPath ?? '');
+
+  const render = async (host: HTMLElement, module: StudioModuleId, options: ModuleOptions = {}): Promise<void> => {
+    if (destroyed) return;
+    const def = STUDIO_MODULES.find((entry) => entry.id === module) ?? STUDIO_MODULES[0];
+    ensureChrome(host);
+    if (!contentHost || !chrome) return;
+
+    const allowed = !def.permission || ctx.can(def.permission);
     if (!allowed) {
-      contentHost.append(
+      saveScroll();
+      current = module;
+      for (const cached of cache.values()) cached.container.hidden = true;
+      updateNav(module, options);
+      ctx.registerCommands([]);
+      contentHost.replaceChildren(
         errorState('Your workspace role (' + ctx.role + ') does not include access to ' + def.label + '.', undefined, 'studio-denied')
       );
-      host.replaceChildren(chrome);
       return;
     }
-    const loading = loadingState('Loading ' + def.label + '…', 'studio-loading');
-    contentHost.append(loading);
-    host.replaceChildren(chrome);
+
+    const key = focusKey(options);
+    const existing = cache.get(module);
+    if (existing && existing.key === key) {
+      showEntry(module, existing, options);
+      return;
+    }
+
+    saveScroll();
+    if (existing) {
+      existing.container.remove();
+      cache.delete(module);
+      commandsByModule.delete(module);
+    }
 
     const container = el('div', { class: 'ad-studio-container', 'data-testid': 'studio-module-' + module });
+    container.append(loadingState('Loading ' + def.label + '…', 'studio-loading'));
+    const entry: ModuleCacheEntry = { key, container, scrollTop: 0 };
+    cache.set(module, entry);
+    contentHost.append(container);
+    showEntry(module, entry, options);
+
     try {
       const loaded = await MODULE_LOADERS[module]();
-      if (destroyed || seq !== renderSeq) return;
-      // Mount before render so modules' host.isConnected guards stay true after initial awaits.
-      contentHost.replaceChildren(container);
-      await loaded.render(container, ctx);
+      if (destroyed || cache.get(module) !== entry) return;
+      entry.container.replaceChildren();
+      await loaded.render(entry.container, moduleContext(module));
     } catch (err) {
-      if (destroyed || seq !== renderSeq) return;
+      if (destroyed || cache.get(module) !== entry) return;
       const message = err instanceof Error && err.message ? err.message : String(err);
-      contentHost.replaceChildren(
+      entry.container.replaceChildren(
         errorState(message, () => {
-          void render(host, module, options);
+          void refresh(host, module, options);
         })
       );
     }
   };
 
+  const refresh = async (host: HTMLElement, module: StudioModuleId, options: ModuleOptions = {}): Promise<void> => {
+    if (destroyed) return;
+    const entry = cache.get(module);
+    if (entry) {
+      entry.container.remove();
+      cache.delete(module);
+      commandsByModule.delete(module);
+    }
+    await render(host, module, options);
+  };
+
+  const invalidateExcept = (keep: StudioModuleId): void => {
+    for (const [id, entry] of [...cache]) {
+      if (id === keep) continue;
+      entry.container.remove();
+      cache.delete(id);
+      commandsByModule.delete(id);
+    }
+  };
+
   return {
     render,
+    refresh,
+    invalidateExcept,
+    isMounted: (host: HTMLElement) => hostEl === host && Boolean(chrome && chrome.isConnected),
     currentModule: () => current,
     destroy: () => {
       destroyed = true;
-      renderSeq += 1;
+      for (const entry of cache.values()) entry.container.remove();
+      cache.clear();
+      commandsByModule.clear();
+      chrome = null;
+      contentHost = null;
+      hostEl = null;
     },
   };
 }

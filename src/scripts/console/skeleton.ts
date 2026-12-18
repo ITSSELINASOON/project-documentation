@@ -12,6 +12,7 @@ import { el } from '../editor/dom.ts';
 export type SkeletonVariant =
   | 'module'
   | 'overview'
+  | 'publish'
   | 'dashboard'
   | 'studio'
   | 'editor'
@@ -196,6 +197,191 @@ function cardGrid(count: number): HTMLElement {
   );
 }
 
+function noteStack(widths: string[], height = '0.42rem'): HTMLElement {
+  return el(
+    'span',
+    { class: 'ad-skeleton-note' },
+    ...widths.map((width) => line(width, height))
+  );
+}
+
+function overviewHeader(): HTMLElement {
+  return el(
+    'header',
+    { class: 'ad-studio-head' },
+    el(
+      'div',
+      { class: 'ad-studio-head-text' },
+      block('ad-skeleton-title', 'width: 9rem; height: 1.5rem; border-radius: 0.4rem;'),
+      line('min(43rem, 82%)', '0.68rem')
+    ),
+    el('div', { class: 'ad-studio-head-actions' }, buttonBlock('4.4rem'), buttonBlock('7.2rem'))
+  );
+}
+
+function overviewStats(): HTMLElement {
+  return el(
+    'div',
+    { class: 'ad-studio-stats' },
+    ...Array.from({ length: 8 }, () =>
+      el(
+        'div',
+        { class: 'ad-studio-stat' },
+        block('ad-skeleton-stat-value'),
+        line('42%', '0.5rem'),
+        noteStack(['78%', '52%'])
+      )
+    )
+  );
+}
+
+function studioPanelHead(options: { titleWidth?: string; subWidths?: string[]; actionWidth?: string } = {}): HTMLElement {
+  return el(
+    'header',
+    { class: 'ad-studio-panel-head' },
+    el(
+      'div',
+      { class: 'ad-studio-panel-titles' },
+      line(options.titleWidth ?? '7rem', '0.95rem'),
+      ...(options.subWidths ?? []).map((width) => line(width, '0.72rem'))
+    ),
+    options.actionWidth
+      ? el('div', { class: 'ad-studio-panel-actions' }, buttonBlock(options.actionWidth))
+      : null
+  );
+}
+
+function studioListItem(options: { titleWidth?: string; metaWidths?: string[]; buttonWidth?: string } = {}): HTMLElement {
+  return el(
+    'div',
+    { class: 'ad-studio-list-item' },
+    el(
+      'div',
+      { class: 'ad-studio-list-main' },
+      line(options.titleWidth ?? '44%', '0.78rem'),
+      ...(options.metaWidths ?? ['58%']).map((width) => line(width, '0.52rem'))
+    ),
+    options.buttonWidth ? buttonBlock(options.buttonWidth) : null
+  );
+}
+
+function publishingSummary(): HTMLElement {
+  return el(
+    'div',
+    { class: 'ad-studio-stack' },
+    studioListItem({ titleWidth: '40%', metaWidths: ['55%'], buttonWidth: '4.2rem' }),
+    studioListItem({ titleWidth: '46%', metaWidths: ['50%'] }),
+    buttonBlock('100%')
+  );
+}
+
+function overviewChildren(): HTMLElement[] {
+  return [
+    overviewHeader(),
+    overviewStats(),
+    el(
+      'div',
+      { class: 'ad-studio-grid cols-2' },
+      el(
+        'section',
+        { class: 'ad-studio-panel' },
+        studioPanelHead({
+          titleWidth: '7.6rem',
+          subWidths: ['84%', '58%'],
+          actionWidth: '4.6rem',
+        }),
+        el('div', { class: 'ad-studio-panel-body' }, publishingSummary())
+      ),
+      el(
+        'section',
+        { class: 'ad-studio-panel' },
+        studioPanelHead({ titleWidth: '8.6rem' }),
+        el(
+          'div',
+          { class: 'ad-studio-panel-body' },
+          el(
+            'div',
+            { class: 'ad-studio-row' },
+            block('ad-skeleton-pill', 'width: 8.6rem'),
+            block('ad-skeleton-pill', 'width: 5.8rem')
+          ),
+          noteStack(['96%', '64%'], '0.62rem'),
+          buttonBlock('100%')
+        )
+      )
+    ),
+    el(
+      'div',
+      { class: 'ad-studio-grid cols-2' },
+      el(
+        'section',
+        { class: 'ad-studio-panel' },
+        studioPanelHead({ titleWidth: '7.4rem', actionWidth: '5.4rem' }),
+        el(
+          'div',
+          { class: 'ad-studio-panel-body' },
+          el(
+            'div',
+            { class: 'ad-studio-empty' },
+            line('7.2rem', '0.85rem'),
+            line('86%', '0.62rem'),
+            buttonBlock('5.4rem')
+          )
+        )
+      ),
+      el(
+        'section',
+        { class: 'ad-studio-panel' },
+        studioPanelHead({ titleWidth: '7.2rem', actionWidth: '5.8rem' }),
+        el(
+          'div',
+          { class: 'ad-studio-panel-body' },
+          el(
+            'div',
+            { class: 'ad-studio-empty' },
+            line('8rem', '0.85rem'),
+            line('84%', '0.62rem')
+          )
+        )
+      )
+    ),
+    el(
+      'section',
+      { class: 'ad-studio-panel' },
+      studioPanelHead({ titleWidth: '6.4rem' }),
+      el(
+        'div',
+        { class: 'ad-studio-panel-body' },
+        el(
+          'div',
+          { class: 'ad-studio-grid cols-3' },
+          ...Array.from({ length: 9 }, () =>
+            studioListItem({ titleWidth: '58%', metaWidths: ['94%', '68%'], buttonWidth: '2.9rem' })
+          )
+        )
+      )
+    ),
+    el(
+      'section',
+      { class: 'ad-studio-panel' },
+      studioPanelHead({ titleWidth: '8.2rem' }),
+      el(
+        'div',
+        { class: 'ad-studio-panel-body' },
+        el(
+          'div',
+          { class: 'ad-studio-row' },
+          buttonBlock('9.6rem'),
+          buttonBlock('8.4rem'),
+          buttonBlock('10rem'),
+          buttonBlock('10.6rem'),
+          buttonBlock('9.8rem')
+        )
+      )
+    ),
+  ];
+}
+
 function moduleChildren(): HTMLElement[] {
   return [
     header(true),
@@ -302,16 +488,9 @@ function variantChildren(variant: SkeletonVariant): HTMLElement[] {
         ),
       ];
     case 'overview':
-      return [
-        header(true),
-        stats(4),
-        el(
-          'div',
-          { class: 'ad-skeleton-grid cols-main-side' },
-          panel({ rows: 5 }),
-          el('div', { class: 'ad-skeleton-stack' }, panel({ rows: 4 }), panel({ rows: 3 }))
-        ),
-      ];
+      return overviewChildren();
+    case 'publish':
+      return [publishingSummary()];
     case 'cards':
       return [header(true), tabs(4), cardGrid(4)];
     case 'list':

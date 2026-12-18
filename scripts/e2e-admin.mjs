@@ -2504,6 +2504,34 @@ async function main() {
     assert.match(securityText, /advisory|not a security boundary|GitHub/i);
     assert.match(securityText, /e2e-user/);
 
+    // Switching tabs reuses cached module views instead of reloading them.
+    const collabReads = () =>
+      fake.requests.filter(
+        (request) => request.method === 'GET' && request.url.includes('/contents/.docs-cms/collaboration.json')
+      ).length;
+    const collabReadsBefore = collabReads();
+    await browser.click('[data-testid=studio-tab-preferences]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-preferences]')", 'preferences module opened', 30000);
+    await browser.click('[data-testid=studio-tab-collaboration]');
+    await browser.waitFor(
+      "!!document.querySelector('[data-testid=studio-module-collaboration] [data-testid=collab-security-note]')",
+      'cached collaboration module shown',
+      30000
+    );
+    assert.equal(
+      await browser.evaluate("!!document.querySelector('[data-testid=studio-module-collaboration] [data-testid=studio-loading]')"),
+      false,
+      'cached collaboration module must not show a loading skeleton'
+    );
+    assert.equal(collabReads(), collabReadsBefore, 'switching back to collaboration must not refetch its data');
+    await browser.click('[data-testid=studio-refresh]');
+    await waitUntil(() => collabReads() > collabReadsBefore, 'explicit studio refresh reloads module data');
+    await browser.waitFor(
+      "!!document.querySelector('[data-testid=studio-module-collaboration] [data-testid=collab-security-note]')",
+      'refreshed collaboration module rendered',
+      30000
+    );
+
     // Keep the signed-in token actor as workspace owner before adding explicit members.
     await browser.fill('[data-testid=collab-owner-login]', 'e2e-user');
     await browser.click('[data-testid=collab-settings-save]');

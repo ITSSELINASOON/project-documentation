@@ -73,7 +73,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     }
 
     /* ------------------------------------------------ publishing signals */
-    const publishHost = el('div', { class: 'ad-studio-stack', 'data-testid': 'overview-publishing' }, loadingState('Reading deployment status…', 'studio-loading', 'list'));
+    const publishHost = el('div', { class: 'ad-studio-stack', 'data-testid': 'overview-publishing' }, loadingState('Reading deployment status…', 'overview-publishing-loading', 'publish'));
     void (async () => {
       const [runsResult, deploymentsResult, buildResult] = await Promise.allSettled([
         ctx.client.listWorkflowRuns({ perPage: 5 }),

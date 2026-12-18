@@ -1762,7 +1762,7 @@ function buildStudioContext(): StudioContext {
       await loadPages();
     },
     refresh: async () => {
-      await openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset });
+      await openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset, refresh: true });
     },
     logActivity: async (event) => {
       await logStudioActivity(event);
@@ -1770,6 +1770,7 @@ function buildStudioContext(): StudioContext {
     getSnapshot: (force) => collectStudioSnapshot(requireClient(), force === true),
     repositoryChanged: async () => {
       invalidateRepositoryCaches();
+      studioController?.invalidateExcept(state.studioModule);
       await loadPages();
     },
     get preferences() {
@@ -1779,8 +1780,12 @@ function buildStudioContext(): StudioContext {
     registerCommands: (commands) => {
       state.studioCommands = commands;
     },
-    focusPath: state.studioFocusPath,
-    focusAsset: state.studioFocusAsset,
+    get focusPath() {
+      return state.studioFocusPath;
+    },
+    get focusAsset() {
+      return state.studioFocusAsset;
+    },
     siteUrl: SITE,
     actionsUrl: ACTIONS_URL,
     repoUrl: REPO_URL,
@@ -1825,9 +1830,41 @@ async function logStudioActivity(event: {
 
 async function openStudioModule(
   module: StudioModuleId,
-  options: { path?: string | null; assetPath?: string | null } = {}
+  options: { path?: string | null; assetPath?: string | null; refresh?: boolean } = {}
 ): Promise<void> {
   if (!(await guardDirty())) return;
+  const reuseWorkspace = maybe('workspace');
+  if (reuseWorkspace && studioController && state.projectView === 'studio' && studioController.isMounted(reuseWorkspace)) {
+    const controller = studioController;
+    const refresh = options.refresh === true;
+    const target = { path: options.path ?? undefined, assetPath: options.assetPath ?? undefined };
+    state.studioModule = module;
+    state.studioFocusPath = options.path ?? null;
+    state.studioFocusAsset = options.assetPath ?? null;
+    setBusy(true);
+    setStatus('idle', (refresh ? 'Refreshing Studio ' : 'Opening Studio ') + module + '…');
+    try {
+      if (refresh) {
+        invalidateRepositoryCaches();
+        try {
+          await refreshStudioIdentity();
+        } catch {
+          /* identity falls back to the advisory single-owner default */
+        }
+        await controller.refresh(reuseWorkspace, module, target);
+      } else {
+        await controller.render(reuseWorkspace, module, target);
+      }
+      setStatus('ok', 'Studio: ' + module);
+    } catch (err) {
+      const message = formatError(err);
+      setStatus('err', 'Studio did not refresh: ' + message);
+      toast('err', 'Studio did not refresh', message);
+    } finally {
+      setBusy(false);
+    }
+    return;
+  }
   destroyRuntime();
   closeMetadataPanel();
   destroyStudio();
@@ -2243,7 +2280,7 @@ function renderRail(): void {
       title: 'History, publishing, content tools, health, SEO, insights, collaboration, automation and portability',
       'data-testid': 'open-studio',
       onclick: () => {
-        void openStudioModule(state.studioModule);
+        void openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset });
       },
     }),
     h('button', {
@@ -2253,7 +2290,7 @@ function renderRail(): void {
       'data-testid': 'reload-pages',
       onclick: () => {
         if (state.projectView === 'assets') void loadAssets();
-        else if (state.projectView === 'studio') void openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset });
+        else if (state.projectView === 'studio') void openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset, refresh: true });
         else void loadPages();
       },
     })

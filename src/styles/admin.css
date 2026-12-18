@@ -1144,6 +1144,9 @@ html[data-theme='light'] .ad-brand .ad-mark-light { display: block; }
 .ad-skeleton-state.ad-skeleton-v-dashboard { max-width: 82rem; padding: 1.25rem clamp(1rem, 3vw, 2rem) 2.5rem; }
 .ad-skeleton-state.ad-skeleton-v-dashboard > .ad-skeleton-body { gap: 1.1rem; }
 .ad-skeleton-state.ad-skeleton-v-home { max-width: 72rem; padding: 1.25rem clamp(1rem, 3vw, 2rem) 2.5rem; }
+.ad-skeleton-state.ad-skeleton-v-overview > .ad-skeleton-body { gap: 0.7rem; }
+.ad-skeleton-v-overview .ad-studio-head-text { display: flex; flex-direction: column; gap: 0.3rem; }
+.ad-skeleton-v-overview .ad-studio-panel-titles { display: flex; flex-direction: column; gap: 0.15rem; }
 .ad-skeleton-state.ad-skeleton-v-studio { flex: 1; max-width: none; margin: 0; min-height: 100%; }
 .ad-skeleton-state.ad-skeleton-v-studio > .ad-skeleton-body { flex: 1; gap: 0; min-height: 100%; }
 .ad-skeleton-state.ad-skeleton-v-editor { flex: 1; max-width: none; margin: 0; height: 100%; min-height: 0; }
@@ -1158,7 +1161,9 @@ html[data-theme='light'] .ad-brand .ad-mark-light { display: block; }
 .ad-skeleton-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
 .ad-skeleton-head-text { flex: 1 1 22rem; min-width: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .ad-skeleton-actions { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
-.ad-skeleton-btn { height: 1.6rem; border-radius: 0.35rem; }
+.ad-skeleton-btn { height: 1.8rem; border-radius: var(--ad-radius-sm, 0.4rem); }
+.ad-skeleton-note { display: flex; flex-direction: column; gap: 0.22rem; min-width: 0; }
+.ad-skeleton-pill { height: 1.15rem; border-radius: 999px; }
 .ad-skeleton-tabs { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
 .ad-skeleton-tab { height: 1.55rem; border-radius: 0.32rem; }
 
