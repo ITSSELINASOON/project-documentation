@@ -7,12 +7,14 @@
  * not in the inputs it is not on the dashboard.
  */
 import type { CommitSummary } from './editor/github.ts';
-import { liveUrlForPage, parsePage } from './editor/page.ts';
-import type { EditorDocument } from './editor/types.ts';
 import { MARK } from './editor/types.ts';
-import { compactUrl, isProtocolRelative, schemeOf } from './editor/url-policy.ts';
+import { pageRoute, resolveInternalRoute } from './editor/routes.ts';
+import { parsePage } from './editor/page.ts';
+import type { EditorDocument } from './editor/types.ts';
 import { countWords, validatePage, walkNodes } from './editor/validation.ts';
 import { safeAccent } from './project-meta.ts';
+
+export { resolveInternalRoute } from './editor/routes.ts';
 
 export interface DashboardProjectInput {
   slug: string;
@@ -84,8 +86,7 @@ function projectSlugFor(pagePath: string, contentRoot: string): string | null {
 }
 
 function documentRoute(pagePath: string, contentRoot: string): string {
-  const route = liveUrlForPage(pagePath, contentRoot, '');
-  return route.startsWith('/') ? route : '/' + route;
+  return pageRoute(pagePath, contentRoot);
 }
 
 function routeSetFor(pages: DashboardPageInput[], contentRoot: string): Set<string> {
@@ -104,41 +105,6 @@ function collectLinkHrefs(document: EditorDocument): string[] {
     }
   });
   return hrefs;
-}
-
-/**
- * Resolve a relative or root-relative link to the content-relative route an
- * internal page would have, or null when the link is external, an asset, or a
- * fragment-only link.
- */
-export function resolveInternalRoute(
-  href: string,
-  fromRoute: string,
-  siteBase: string
-): string | null {
-  const compact = compactUrl(href);
-  if (!compact) return null;
-  if (schemeOf(compact)) return null;
-  if (isProtocolRelative(compact) || compact.startsWith('\\')) return null;
-  if (compact.startsWith('#') || compact.startsWith('?')) return null;
-
-  let url: URL;
-  try {
-    url = new URL(href.trim(), 'https://docs.invalid' + (fromRoute.startsWith('/') ? fromRoute : '/' + fromRoute));
-  } catch {
-    return null;
-  }
-  if (url.origin !== 'https://docs.invalid') return null;
-  let path = url.pathname;
-  if (!path.startsWith('/')) path = '/' + path;
-  const base = siteBase.replace(/\/$/, '');
-  if (base && (path === base || path.startsWith(base + '/'))) {
-    path = path.slice(base.length) || '/';
-  }
-  const lastSegment = path.slice(path.lastIndexOf('/') + 1);
-  if (lastSegment.includes('.')) return null; // a file/asset link, not a page route
-  if (!path.endsWith('/')) path += '/';
-  return path;
 }
 
 interface PageAnalysis {

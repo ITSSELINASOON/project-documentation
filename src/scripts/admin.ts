@@ -48,25 +48,50 @@ import type { EditorDocument, PageMeta, PreviewMeta } from '../lib/editor/types.
 import { renderPreviewDocument } from '../lib/editor/preview.ts';
 import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, hexColor, safeAccent } from '../lib/project-meta.ts';
 import { buildDashboardModel, type DashboardModel } from '../lib/dashboard.ts';
+import {
+  findPageCollision,
+  normalizePageRelPath,
+  pagePathInProject,
+  projectDirectory,
+  projectRelativePath,
+  relativePageHref,
+  validateProjectSlug,
+} from '../lib/console/page-paths.ts';
+import {
+  assetDirectoryForPage,
+  assetExtension,
+  assetSrcForPage,
+  imageExtensionForMime,
+  mimeForAssetExtension,
+  resolveAssetFileName,
+  validateImageFile,
+} from '../lib/console/assets.ts';
+import {
+  deletePages,
+  duplicatePages,
+  executeMove,
+  listContentPages,
+  listPagesUnder,
+  prepareMove,
+  prepareProjectDeletion,
+  deleteProjectTree,
+  type MovePreparation,
+} from '../lib/console/page-ops.ts';
+import {
+  collectAssetInventory,
+  deleteAsset,
+  replaceAsset,
+  sharedAssetDirectory,
+  uploadAssets,
+  type AssetEntry,
+  type AssetInventory,
+} from '../lib/console/asset-ops.ts';
 import { ACTIONS_URL, BASE as SITE_BASE, REPO_URL, SITE } from '../../site.config.mjs';
 
 const SS_TOKEN = 'vw.docs.session-token';
 const LS_TOKEN = 'vw.docs.token';
 const LS_REMEMBER = 'vw.docs.token.remember';
 const LS_THEME = 'vw.docs.theme';
-
-const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
-const PATH_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const RESERVED_SLUGS = new Set(['admin', '_astro', 'pagefind', 'assets', 'mark', '404']);
-
-const IMAGE_EXTENSIONS: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/avif': 'avif',
-};
 
 const FM_KNOWN_KEYS = new Set(['title', 'description', 'sidebar', 'template', 'hero']);
 
@@ -126,6 +151,9 @@ interface PendingImage {
 }
 
 type EditorMode = 'edit' | 'split' | 'preview';
+type ExplorerSort = 'folder' | 'path' | 'title';
+type ProjectView = 'pages' | 'assets';
+type AssetScope = 'project' | 'site';
 
 interface EditorUi {
   title: HTMLInputElement;
@@ -206,6 +234,20 @@ interface ConsoleState {
   drawer: HTMLElement | null;
   drawerReturnFocus: HTMLElement | null;
   drawerInerted: HTMLElement[];
+  /* Explorer: sort, collapsed folders and multi-selection (repository paths). */
+  sort: ExplorerSort;
+  collapsed: Set<string>;
+  selected: Set<string>;
+  selectAnchor: string | null;
+  focusKey: string | null;
+  /* Project workspace view: page home or the asset manager. */
+  projectView: ProjectView;
+  assetScope: AssetScope;
+  assetUploadDir: string;
+  assets: AssetInventory | null;
+  assetsError: string;
+  assetsLoading: boolean;
+  assetsSeq: number;
 }
 
 const state: ConsoleState = {
@@ -242,6 +284,18 @@ const state: ConsoleState = {
   drawer: null,
   drawerReturnFocus: null,
   drawerInerted: [],
+  sort: 'folder',
+  collapsed: new Set(),
+  selected: new Set(),
+  selectAnchor: null,
+  focusKey: null,
+  projectView: 'pages',
+  assetScope: 'project',
+  assetUploadDir: '',
+  assets: null,
+  assetsError: '',
+  assetsLoading: false,
+  assetsSeq: 0,
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -873,6 +927,125 @@ async function guardDirty(): Promise<boolean> {
   });
 }
 
+/* ----------------------------------------------------------- op helpers */
+
+function opsConfig(): { contentRoot: string; siteBase: string } {
+  return { contentRoot: state.config.contentRoot, siteBase: state.config.siteBase };
+}
+
+function projectOpsConfig(): { contentRoot: string; siteBase: string; projectsFile: string } {
+  return {
+    contentRoot: state.config.contentRoot,
+    siteBase: state.config.siteBase,
+    projectsFile: state.config.projectsFile,
+  };
+}
+
+function isConflictError(err: unknown): boolean {
+  return err instanceof GitHubError && err.kind === 'conflict';
+}
+
+/** Render an operation error into a container, with a reload action for conflicts. */
+function paintOpError(node: HTMLElement, err: unknown, onReload?: () => void): void {
+  node.replaceChildren();
+  if (err === null || err === undefined) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  const message = formatError(err);
+  const line = h(
+    'p',
+    { class: 'ad-op-error-msg' },
+    h('span', { class: 'ad-op-error-text', text: message })
+  );
+  if (isConflictError(err) && onReload) {
+    line.append(
+      h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'Reload from GitHub',
+        'data-testid': 'op-reload',
+        onclick: () => {
+          paintOpError(node, null);
+          onReload();
+        },
+      })
+    );
+  }
+  node.append(line);
+  if (isConflictError(err)) {
+    node.append(
+      h('span', {
+        class: 'ad-hint',
+        text: 'Nothing from this attempt was saved to GitHub. Reload the latest state, then try again.',
+      })
+    );
+  }
+}
+
+interface OpErrorBox {
+  node: HTMLElement;
+  show: (err: unknown, onReload?: () => void) => void;
+  clear: () => void;
+}
+
+function createOpErrorBox(testId: string): OpErrorBox {
+  const node = h('div', { class: 'ad-op-error', 'data-testid': testId, role: 'alert', hidden: true });
+  return {
+    node,
+    show: (err, onReload) => paintOpError(node, err, onReload),
+    clear: () => paintOpError(node, null),
+  };
+}
+
+/** Modal error for operations that run after their confirmation dialog closed. */
+function showOperationError(title: string, err: unknown, onReload?: () => void): void {
+  const message = formatError(err);
+  const conflict = isConflictError(err);
+  const body = h(
+    'div',
+    {},
+    h('p', { class: 'ad-error', 'data-testid': 'operation-error', role: 'alert', text: message }),
+    h('p', {
+      class: 'ad-hint',
+      text: conflict
+        ? 'Nothing from this attempt was saved to GitHub. Reload the latest state, then try again.'
+        : 'Nothing from this attempt was saved to GitHub.',
+    })
+  );
+  const footer = h('div', { class: 'ad-row end' });
+  footer.style.width = '100%';
+  const close = h('button', {
+    class: 'ad-btn ghost',
+    type: 'button',
+    text: 'Close',
+    'data-testid': 'dialog-cancel',
+    onclick: () => handle.close(),
+  });
+  const reload =
+    conflict && onReload
+      ? h('button', {
+          class: 'ad-btn primary',
+          type: 'button',
+          text: 'Reload from GitHub',
+          'data-testid': 'operation-reload',
+          onclick: () => {
+            handle.close();
+            onReload();
+          },
+        })
+      : null;
+  footer.append(close, h('span', { class: 'ad-spacer' }), ...(reload ? [reload] : []));
+  const handle = openDialog({
+    title,
+    body,
+    footer,
+    narrow: true,
+    testId: 'operation-error-dialog',
+  });
+}
+
 /* ------------------------------------------------------------------ boot */
 
 /** Wire the top bar once; the shell itself is rendered later. */
@@ -1012,6 +1185,9 @@ async function signOut(): Promise<void> {
   state.pending.clear();
   state.imageCache.clear();
   state.imageDirCache.clear();
+  resetProjectViewState();
+  state.assetScope = 'project';
+  state.assetUploadDir = '';
   clearTokens();
   const signout = maybe('signout');
   if (signout) signout.hidden = true;
@@ -1219,6 +1395,7 @@ function renderShell(): void {
   state.pending.clear();
   state.imageCache.clear();
   state.imageDirCache.clear();
+  resetProjectViewState();
   setRailOpen(false);
   const railToggle = maybe('rail-toggle');
   if (railToggle) railToggle.hidden = false;
@@ -1289,6 +1466,7 @@ function renderRail(): void {
           class: 'ad-btn small',
           type: 'button',
           text: 'New',
+          'data-testid': 'new-project',
           onclick: () => openProjectDialog(null),
         })
       )
@@ -1323,6 +1501,7 @@ function renderRail(): void {
         class: 'ad-btn ghost small',
         type: 'button',
         text: 'All projects',
+        'data-testid': 'all-projects',
         onclick: () => {
           void goProjects();
         },
@@ -1332,6 +1511,7 @@ function renderRail(): void {
             class: 'ad-btn ghost small',
             type: 'button',
             text: 'Project',
+            'data-testid': 'edit-project',
             onclick: () => openProjectDialog(state.project),
           })
         : null
@@ -1349,9 +1529,10 @@ function renderRail(): void {
       h('input', {
         class: 'ad-input',
         type: 'search',
-        placeholder: 'Filter pages',
+        placeholder: 'Search pages',
         spellcheck: 'false',
-        'aria-label': 'Filter pages',
+        'aria-label': 'Search pages',
+        'data-testid': 'page-search',
         value: state.filter,
         oninput: (event: Event) => {
           state.filter = (event.target as HTMLInputElement).value.toLowerCase();
@@ -1368,6 +1549,36 @@ function renderRail(): void {
           })
         : null
     )
+  );
+  foot.append(
+    h('button', {
+      class: 'ad-btn ghost small',
+      type: 'button',
+      text: 'Project home',
+      'data-testid': 'project-home',
+      onclick: () => {
+        void openProjectWorkspace();
+      },
+    }),
+    h('button', {
+      class: 'ad-btn ghost small',
+      type: 'button',
+      text: 'Assets',
+      'data-testid': 'open-assets',
+      onclick: () => {
+        void openAssetsManager();
+      },
+    }),
+    h('button', {
+      class: 'ad-btn ghost small',
+      type: 'button',
+      text: 'Reload',
+      'data-testid': 'reload-pages',
+      onclick: () => {
+        if (state.projectView === 'assets') void loadAssets();
+        else void loadPages();
+      },
+    })
   );
   renderPageList();
 }
@@ -1416,13 +1627,10 @@ function renderProjectList(): void {
   }
 }
 
-function projectBase(): string {
-  return state.project ? state.config.contentRoot + '/' + state.project.slug + '/' : state.config.contentRoot + '/';
-}
-
 function pageRelative(path: string): string {
-  const base = projectBase();
-  return path.startsWith(base) ? path.slice(base.length) : pageDisplayPath(path, state.config.contentRoot);
+  if (state.project) return projectRelativePath(path, state.config.contentRoot, state.project.slug);
+  const prefix = state.config.contentRoot.replace(/\/$/, '') + '/';
+  return path.startsWith(prefix) ? path.slice(prefix.length) : pageDisplayPath(path, state.config.contentRoot);
 }
 
 function pageLabel(path: string): string {
@@ -1434,71 +1642,1686 @@ function pageLabel(path: string): string {
   return prettify(name);
 }
 
+function resetExplorerSelection(): void {
+  state.selected.clear();
+  state.selectAnchor = null;
+  state.focusKey = null;
+}
+
+function resetProjectViewState(): void {
+  state.projectView = 'pages';
+  state.assets = null;
+  state.assetsError = '';
+  state.assetsLoading = false;
+  state.assetsSeq += 1;
+  resetExplorerSelection();
+}
+
+function pruneSelection(): void {
+  const known = new Set(state.pages.map((entry) => entry.path));
+  for (const path of [...state.selected]) if (!known.has(path)) state.selected.delete(path);
+  if (state.selectAnchor && !known.has(state.selectAnchor)) state.selectAnchor = null;
+}
+
+function selectedPathsInProject(): string[] {
+  if (!state.project) return [];
+  const dir = projectDirectory(state.config.contentRoot, state.project.slug) + '/';
+  return [...state.selected].filter((path) => path.startsWith(dir)).sort((a, b) => a.localeCompare(b));
+}
+
+function visibleExplorerPages(): PageEntry[] {
+  const filter = state.filter.trim().toLowerCase();
+  const visible = state.pages.filter((entry) => {
+    if (!filter) return true;
+    const rel = pageRelative(entry.path).toLowerCase();
+    return rel.includes(filter) || pageLabel(entry.path).toLowerCase().includes(filter);
+  });
+  if (state.sort === 'title') {
+    visible.sort((a, b) => pageLabel(a.path).localeCompare(pageLabel(b.path)) || a.path.localeCompare(b.path));
+  } else {
+    visible.sort((a, b) => a.path.localeCompare(b.path));
+  }
+  return visible;
+}
+
+interface FolderNode {
+  name: string;
+  path: string;
+  folders: Map<string, FolderNode>;
+  pages: PageEntry[];
+}
+
+function countFolderPages(folder: FolderNode): number {
+  let total = folder.pages.length;
+  for (const child of folder.folders.values()) total += countFolderPages(child);
+  return total;
+}
+
+function renderPageRow(entry: PageEntry, depth: number): HTMLElement {
+  const active = state.page?.path === entry.path;
+  const dirty = active && state.page?.dirty === true;
+  const selectable = state.project !== null;
+  const selected = selectable && state.selected.has(entry.path);
+  const rel = pageRelative(entry.path);
+  const row = h('div', {
+    class: 'ad-tree-item' + (active ? ' is-active' : '') + (selected ? ' is-selected' : ''),
+    style: '--ad-depth:' + depth,
+  });
+  if (selectable) {
+    row.append(
+      h('input', {
+        class: 'ad-tree-check',
+        type: 'checkbox',
+        checked: selected,
+        'data-testid': 'page-select',
+        'data-path': entry.path,
+        'data-focus-key': 'sel:' + entry.path,
+        'aria-label': 'Select ' + rel,
+        onclick: (event: MouseEvent) => event.stopPropagation(),
+        onchange: (event: Event) => {
+          const box = event.target as HTMLInputElement;
+          if (box.checked) state.selected.add(entry.path);
+          else state.selected.delete(entry.path);
+          state.selectAnchor = entry.path;
+          state.focusKey = 'sel:' + entry.path;
+          renderPageList();
+        },
+      })
+    );
+  }
+  row.append(
+    h(
+      'button',
+      {
+        class: 'ad-item ad-tree-page' + (active ? ' is-active' : '') + (dirty ? ' is-dirty' : ''),
+        type: 'button',
+        'data-testid': 'page-item',
+        'data-path': entry.path,
+        'data-focus-key': 'page:' + entry.path,
+        'aria-current': active ? 'page' : null,
+        title: rel,
+        onclick: () => {
+          setRailOpen(false);
+          void openPage(entry.path);
+        },
+      },
+      h('span', { class: 'ad-item-name', text: pageLabel(entry.path) })
+    )
+  );
+  return row;
+}
+
+function appendFolderChildren(
+  folder: FolderNode,
+  depth: number,
+  out: HTMLElement[],
+  filterActive: boolean
+): void {
+  const pages = folder.pages.slice().sort((a, b) => {
+    const aRel = pageRelative(a.path);
+    const bRel = pageRelative(b.path);
+    const aIndex = /(^|\/)index\.mdx$/i.test(aRel) ? 0 : 1;
+    const bIndex = /(^|\/)index\.mdx$/i.test(bRel) ? 0 : 1;
+    return aIndex - bIndex || aRel.localeCompare(bRel);
+  });
+  for (const entry of pages) out.push(renderPageRow(entry, depth));
+  const folders = [...folder.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const child of folders) {
+    const key = (state.project?.slug ?? '') + '|' + child.path;
+    const collapsed = !filterActive && state.collapsed.has(key);
+    const toggle = h(
+      'button',
+      {
+        class: 'ad-tree-toggle',
+        type: 'button',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        'data-testid': 'folder-toggle',
+        'data-folder': child.path,
+        title: (collapsed ? 'Expand ' : 'Collapse ') + child.path,
+        onclick: () => {
+          if (state.collapsed.has(key)) state.collapsed.delete(key);
+          else state.collapsed.add(key);
+          state.focusKey = 'folder:' + key;
+          renderPageList();
+        },
+      },
+      h('span', { class: 'ad-tree-caret', 'aria-hidden': 'true', text: collapsed ? '▸' : '▾' }),
+      h('span', { class: 'ad-tree-folder-name', text: child.name }),
+      h('span', { class: 'ad-tree-folder-count', text: String(countFolderPages(child)) })
+    );
+    toggle.dataset.focusKey = 'folder:' + key;
+    const wrapper = h(
+      'div',
+      { class: 'ad-tree-folder' + (collapsed ? ' is-collapsed' : ''), style: '--ad-depth:' + depth },
+      toggle
+    );
+    if (!collapsed) {
+      const kids: HTMLElement[] = [];
+      appendFolderChildren(child, depth + 1, kids, filterActive);
+      wrapper.append(h('div', { class: 'ad-tree-children' }, ...kids));
+    }
+    out.push(wrapper);
+  }
+}
+
+/** Arrow/Home/End/Enter/Space keyboard navigation for the page explorer. */
+function onExplorerKeydown(event: KeyboardEvent): void {
+  const target = event.target instanceof HTMLElement ? event.target : null;
+  if (!target) return;
+  const button = target.closest<HTMLButtonElement>('[data-testid="page-item"]');
+  const checkbox = button ? null : target.closest<HTMLInputElement>('[data-testid="page-select"]');
+  if (!button && !checkbox) return;
+  const focusButton =
+    button ?? checkbox?.parentElement?.querySelector<HTMLButtonElement>('[data-testid="page-item"]') ?? null;
+  if (!focusButton) return;
+  const buttons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[data-testid="page-tree"] [data-testid="page-item"]')
+  );
+  const index = buttons.indexOf(focusButton);
+  if (index < 0) return;
+  const path = focusButton.dataset.path ?? '';
+  const selectable = state.project !== null;
+  const moveFocus = (nextIndex: number): void => {
+    const next = buttons[nextIndex];
+    if (!next) return;
+    const nextPath = next.dataset.path ?? '';
+    if (event.shiftKey && selectable && nextPath) {
+      if (!state.selectAnchor) state.selectAnchor = path;
+      const anchorIndex = buttons.findIndex((item) => item.dataset.path === state.selectAnchor);
+      const from = anchorIndex >= 0 ? anchorIndex : index;
+      const [start, end] = from <= nextIndex ? [from, nextIndex] : [nextIndex, from];
+      for (let i = start; i <= end; i += 1) {
+        const rangePath = buttons[i].dataset.path;
+        if (rangePath) state.selected.add(rangePath);
+      }
+      state.focusKey = 'page:' + nextPath;
+      renderPageList();
+      return;
+    }
+    next.focus();
+  };
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    moveFocus(Math.min(buttons.length - 1, index + 1));
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    moveFocus(Math.max(0, index - 1));
+  } else if (event.key === 'Home') {
+    event.preventDefault();
+    moveFocus(0);
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    moveFocus(buttons.length - 1);
+  } else if (event.key === 'Enter' && button) {
+    event.preventDefault();
+    button.click();
+  } else if ((event.key === ' ' || event.key === 'Spacebar') && button && selectable) {
+    event.preventDefault();
+    if (state.selected.has(path)) state.selected.delete(path);
+    else state.selected.add(path);
+    state.selectAnchor = path;
+    state.focusKey = 'page:' + path;
+    renderPageList();
+  }
+}
+
 function renderPageList(): void {
   const box = maybe('rail-list');
   if (!box) return;
+  const previousScroll = box.scrollTop;
   box.replaceChildren();
+  const focusKey = state.focusKey;
+  state.focusKey = null;
+
+  const toolbar = h(
+    'div',
+    { class: 'ad-explorer-bar' },
+    h(
+      'label',
+      { class: 'ad-sort' },
+      h('span', { class: 'ad-sr-only', text: 'Sort pages' }),
+      h(
+        'select',
+        {
+          class: 'ad-select ad-select-small',
+          'data-testid': 'explorer-sort',
+          'data-focus-key': 'explorer-sort',
+          onchange: (event: Event) => {
+            const value = (event.target as HTMLSelectElement).value;
+            state.sort = value === 'path' || value === 'title' ? value : 'folder';
+            state.focusKey = 'explorer-sort';
+            renderPageList();
+          },
+        },
+        h('option', { value: 'folder', text: 'Folders first', selected: state.sort === 'folder' }),
+        h('option', { value: 'path', text: 'File path A–Z', selected: state.sort === 'path' }),
+        h('option', { value: 'title', text: 'Title A–Z', selected: state.sort === 'title' })
+      )
+    ),
+    state.project
+      ? h('span', {
+          class: 'ad-explorer-count',
+          'data-testid': 'explorer-count',
+          text: plural(state.pages.length, 'page'),
+        })
+      : null
+  );
+
+  const tree = h('div', {
+    class: 'ad-tree',
+    role: 'group',
+    'aria-label': 'Page explorer',
+    'data-testid': 'page-tree',
+    onkeydown: onExplorerKeydown,
+  });
+
+  const selectedCount = state.project ? state.selected.size : 0;
+  const bulk =
+    selectedCount > 0
+      ? h(
+          'div',
+          {
+            class: 'ad-bulk',
+            'data-testid': 'bulk-bar',
+            role: 'region',
+            'aria-label': 'Bulk page actions',
+          },
+          h('span', {
+            class: 'ad-bulk-count',
+            'data-testid': 'bulk-count',
+            text: selectedCount + ' selected',
+          }),
+          h(
+            'div',
+            { class: 'ad-bulk-actions' },
+            h('button', {
+              class: 'ad-btn small',
+              type: 'button',
+              text: 'Move…',
+              'data-testid': 'bulk-move',
+              onclick: () => openMoveDialog(selectedPathsInProject()),
+            }),
+            h('button', {
+              class: 'ad-btn small',
+              type: 'button',
+              text: 'Duplicate…',
+              'data-testid': 'bulk-duplicate',
+              onclick: () => openDuplicateDialog(selectedPathsInProject()),
+            }),
+            h('button', {
+              class: 'ad-btn small danger',
+              type: 'button',
+              text: 'Delete',
+              'data-testid': 'bulk-delete',
+              onclick: () => openDeleteDialog(selectedPathsInProject()),
+            }),
+            h('button', {
+              class: 'ad-btn ghost small',
+              type: 'button',
+              text: 'Clear',
+              'data-testid': 'bulk-clear',
+              onclick: () => {
+                resetExplorerSelection();
+                renderPageList();
+              },
+            })
+          )
+        )
+      : null;
+
+  const visible = visibleExplorerPages();
+  const filterActive = state.filter.trim() !== '';
+  const nodes: HTMLElement[] = [];
   if (!state.pages.length) {
-    box.append(
+    nodes.push(
       h('p', {
         class: 'ad-rail-empty',
         text: state.project ? 'No pages yet. Use New to create one.' : 'No pages found on the site home.',
       })
     );
+  } else if (!visible.length) {
+    nodes.push(h('p', { class: 'ad-rail-empty', text: 'No page matches that search.' }));
+  } else if (state.sort !== 'folder') {
+    for (const entry of visible) nodes.push(renderPageRow(entry, 1));
+  } else {
+    const root: FolderNode = { name: '', path: '', folders: new Map(), pages: [] };
+    for (const entry of visible) {
+      const segments = pageRelative(entry.path).split('/').filter(Boolean);
+      segments.pop();
+      let node = root;
+      let acc = '';
+      for (const segment of segments) {
+        acc = acc ? acc + '/' + segment : segment;
+        let child = node.folders.get(segment);
+        if (!child) {
+          child = { name: segment, path: acc, folders: new Map(), pages: [] };
+          node.folders.set(segment, child);
+        }
+        node = child;
+      }
+      node.pages.push(entry);
+    }
+    appendFolderChildren(root, 1, nodes, filterActive);
+  }
+  tree.append(...nodes);
+  box.append(toolbar, ...(bulk ? [bulk] : []), tree);
+  box.scrollTop = previousScroll;
+
+  if (focusKey) {
+    const controls = Array.from(box.querySelectorAll<HTMLElement>('[data-focus-key]'));
+    const target = controls.find((control) => control.dataset.focusKey === focusKey);
+    target?.focus();
+  }
+}
+
+/* ---------------------------------------------------------- page explorer */
+
+function pageReadyForOperation(): boolean {
+  const page = state.page;
+  if (!page) return false;
+  if (page.dirty || page.isNew || state.pending.size > 0) {
+    toast(
+      'warn',
+      'Save the page first',
+      'Save or discard unsaved changes before moving, duplicating or deleting this page.'
+    );
+    return false;
+  }
+  return true;
+}
+
+function projectRelToRepoPath(slug: string, rel: string): string {
+  return projectDirectory(state.config.contentRoot, slug) + '/' + rel;
+}
+
+function normalizeFolderRel(value: string): { ok: true; rel: string } | { ok: false; error: string } {
+  const raw = value.trim().replace(/^\/+|\/+$/g, '');
+  if (!raw) return { ok: true, rel: '' };
+  const placeholder = '/placeholder-page.mdx';
+  const normalized = normalizePageRelPath(raw + placeholder);
+  if (!normalized.ok) return normalized;
+  if (!normalized.rel.endsWith(placeholder)) {
+    return { ok: false, error: 'Enter a folder path such as guides, or leave it empty for the project root.' };
+  }
+  const rel = normalized.rel.slice(0, -placeholder.length);
+  if (rel.split('/').some((segment) => /\.mdx$/i.test(segment))) {
+    return { ok: false, error: 'Enter a folder path, not a page file name.' };
+  }
+  return { ok: true, rel };
+}
+
+function copyPathCandidate(rel: string, taken: Set<string>): string {
+  const slash = rel.lastIndexOf('/');
+  const folder = slash >= 0 ? rel.slice(0, slash + 1) : '';
+  const name = rel.slice(slash + 1);
+  const stem = name.replace(/\.mdx$/i, '');
+  let candidate = folder + stem + '-copy.mdx';
+  let counter = 2;
+  while (taken.has(candidate.toLowerCase())) {
+    candidate = folder + stem + '-copy-' + counter + '.mdx';
+    counter += 1;
+  }
+  taken.add(candidate.toLowerCase());
+  return candidate;
+}
+
+async function reloadProjectPages(): Promise<void> {
+  state.imageDirCache.clear();
+  resetExplorerSelection();
+  if (state.project) await loadPages();
+  else await loadProjects();
+}
+
+function openMoveDialog(paths: string[]): void {
+  const project = state.project;
+  if (!project) {
+    toast('warn', 'Pick a project first', 'Pages can only be moved inside a project folder.');
     return;
   }
-  const filter = state.filter;
-  const visible = state.pages.filter((entry) => pageRelative(entry.path).toLowerCase().includes(filter));
-  if (!visible.length) {
-    box.append(h('p', { class: 'ad-rail-empty', text: 'No page matches that filter.' }));
+  const projectDir = projectDirectory(state.config.contentRoot, project.slug) + '/';
+  const unique = [...new Set(paths)].filter((path) => path.startsWith(projectDir));
+  if (!unique.length) {
+    toast('warn', 'Nothing to move', 'Select pages inside the open project folder.');
     return;
   }
-  const groups = new Map<string, PageEntry[]>();
-  for (const entry of visible) {
-    const rel = pageRelative(entry.path);
-    const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
-    const bucket = groups.get(dir);
-    if (bucket) bucket.push(entry);
-    else groups.set(dir, [entry]);
+  if (state.page && (state.page.dirty || state.page.isNew || state.pending.size > 0)) {
+    // A move can rewrite links in any page, including the open one.
+    toast(
+      'warn',
+      'Save the page first',
+      'Save or discard unsaved changes to the open page before moving pages; the move may rewrite links inside it.'
+    );
+    return;
   }
-  const folders = [...groups.keys()].sort((a, b) => {
-    if (a === b) return 0;
-    if (a === '') return -1;
-    if (b === '') return 1;
-    return a.localeCompare(b);
+  const single = unique.length === 1;
+
+  const errorBox = createOpErrorBox('move-error');
+  const targetInput = single
+    ? h('input', {
+        class: 'ad-input',
+        type: 'text',
+        autocomplete: 'off',
+        spellcheck: 'false',
+        value: pageRelative(unique[0]),
+        'data-testid': 'move-path',
+        'aria-label': 'New page path',
+      })
+    : null;
+  const folderInput = single
+    ? null
+    : h('input', {
+        class: 'ad-input',
+        type: 'text',
+        autocomplete: 'off',
+        spellcheck: 'false',
+        placeholder: 'guides (leave empty for the project root)',
+        'data-testid': 'move-folder',
+        'aria-label': 'Destination folder',
+      });
+
+  const content = h(
+    'div',
+    { class: 'ad-op' },
+    h('p', {
+      class: 'ad-hint',
+      text: single
+        ? 'Enter the new path inside “' + project.slug + '/”. .mdx is added automatically if you leave it off.'
+        : 'The selected pages keep their file names and move into this folder inside “' + project.slug + '/”. Leave it empty to move them to the project root.',
+    }),
+    single
+      ? h('label', { class: 'ad-field' }, h('span', { text: 'New path' }), targetInput as HTMLElement)
+      : h('label', { class: 'ad-field' }, h('span', { text: 'Destination folder' }), folderInput as HTMLElement),
+    single
+      ? null
+      : h(
+          'ul',
+          { class: 'ad-move-list' },
+          ...unique.map((path) => h('li', { text: pageRelative(path) }))
+        ),
+    h('p', {
+      class: 'ad-hint',
+      text:
+        'Destination paths and routes are checked against a fresh GitHub listing before anything is written. Existing pages, images/ folders and reserved site routes are rejected.',
+    }),
+    errorBox.node
+  );
+
+  let prepared: MovePreparation | null = null;
+
+  const cancel = h('button', {
+    class: 'ad-btn ghost',
+    type: 'button',
+    text: 'Cancel',
+    'data-testid': 'dialog-cancel',
+    onclick: () => handle.close(),
   });
-  for (const folder of folders) {
-    const items = groups.get(folder) ?? [];
-    items.sort((a, b) => pageRelative(a.path).localeCompare(pageRelative(b.path)));
-    box.append(h('div', { class: 'ad-group-label', text: folder || (state.project ? 'Pages' : 'Site') }));
-    for (const entry of items) {
-      const active = state.page?.path === entry.path;
-      const dirty = active && state.page?.dirty === true;
-      box.append(
+  const submitButton = h('button', {
+    class: 'ad-btn primary',
+    type: 'button',
+    text: single ? 'Move page' : 'Move ' + unique.length + ' pages',
+    'data-testid': 'move-submit',
+  });
+  const footer = h('div', { class: 'ad-row' });
+  footer.style.width = '100%';
+  footer.append(h('span', { class: 'ad-spacer' }), cancel, submitButton);
+
+  const runMove = async (next: MovePreparation, rewriteLinks: boolean): Promise<void> => {
+    handle.setBusy(true);
+    const errorNode =
+      content.querySelector<HTMLElement>('[data-testid="move-error"]') ?? errorBox.node;
+    try {
+      const result = await executeMove(requireClient(), next, rewriteLinks);
+      handle.close();
+      resetExplorerSelection();
+      const oldOpen = state.page?.path ?? null;
+      const moveMap = new Map(next.moves.map((move) => [move.from, move.to]));
+      const inboundPaths = new Set(
+        next.linkPlan.updates.filter((update) => !moveMap.has(update.fromPath)).map((update) => update.path)
+      );
+      await loadPages();
+      const movedLabel =
+        next.moves.length === 1
+          ? pageDisplayPath(next.moves[0].from, state.config.contentRoot) +
+            ' → ' +
+            pageDisplayPath(next.moves[0].to, state.config.contentRoot)
+          : plural(next.moves.length, 'page');
+      if (rewriteLinks) {
+        const rewriteNote =
+          result.rewrittenPages > 0
+            ? ' Rewrote links in ' +
+              plural(result.rewrittenPages, 'page') +
+              ' (' +
+              plural(result.inboundLinks, 'inbound link') +
+              ', ' +
+              plural(result.selfLinks, 'self link') +
+              ').'
+            : '';
+        setStatus(
+          'ok',
+          'Moved ' + movedLabel + '.' + rewriteNote + ' The move appears on the live site only after the next GitHub Pages rebuild.',
+          result.commitUrl
+        );
+        toast(
+          'ok',
+          'Moved on GitHub',
+          movedLabel + '.' + rewriteNote + ' Visible on the live site after the next Pages rebuild.',
+          result.commitUrl
+        );
+      } else {
+        setStatus(
+          'warn',
+          'Moved ' +
+            movedLabel +
+            ' without rewriting links. Links to the old path were left untouched and may now be broken. The moved page appears on the live site only after the next GitHub Pages rebuild finishes.',
+          result.commitUrl
+        );
+        toast(
+          'warn',
+          'Moved without rewriting links',
+          movedLabel + '. Internal links were left untouched and may now point to the old path.',
+          result.commitUrl
+        );
+      }
+      for (const warning of result.warnings ?? []) toast('warn', 'Move notice', warning);
+      if (oldOpen) {
+        if (moveMap.has(oldOpen)) await openPage(moveMap.get(oldOpen) as string);
+        else if (inboundPaths.has(oldOpen)) await openPage(oldOpen);
+      }
+    } catch (err) {
+      handle.setBusy(false);
+      submitButton.textContent = single ? 'Move page' : 'Move ' + unique.length + ' pages';
+      paintOpError(errorNode, err, () => {
+        handle.close();
+        void reloadProjectPages();
+      });
+    }
+  };
+
+  const renderRewriteConfirmation = (next: MovePreparation): void => {
+    const plan = next.linkPlan;
+    const moveMap = new Map(next.moves.map((move) => [move.from, move.to]));
+    const rows: HTMLElement[] = [];
+    for (const move of next.moves) {
+      rows.push(
         h(
-          'button',
-          {
-            class: 'ad-item' + (active ? ' is-active' : '') + (dirty ? ' is-dirty' : ''),
-            type: 'button',
-            'data-testid': 'page-item',
-            'data-path': entry.path,
-            onclick: () => {
-              setRailOpen(false);
-              void openPage(entry.path);
-            },
-          },
-          h('span', { class: 'ad-item-name', text: pageLabel(entry.path) })
+          'div',
+          { class: 'ad-change' },
+          h('span', { class: 'ad-pill is-update', text: 'Move' }),
+          h('span', {
+            class: 'ad-change-path',
+            text:
+              pageDisplayPath(move.from, state.config.contentRoot) +
+              ' → ' +
+              pageDisplayPath(move.to, state.config.contentRoot),
+          }),
+          h('span', { class: 'ad-change-meta', text: 'new path' })
         )
       );
     }
+    for (const update of plan.updates) {
+      const moved = moveMap.has(update.fromPath);
+      const links = update.changes.filter((change) => change.kind === 'link').length;
+      const images = update.changes.filter((change) => change.kind === 'image').length;
+      const counts = [
+        links ? plural(links, 'link') : '',
+        images ? plural(images, 'image path') : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
+      rows.push(
+        h(
+          'div',
+          { class: 'ad-change' },
+          h('span', { class: 'ad-pill ' + (moved ? 'is-image' : 'is-update'), text: moved ? 'Moved page' : 'Inbound' }),
+          h('span', {
+            class: 'ad-change-path',
+            text: moved
+              ? pageDisplayPath(update.fromPath, state.config.contentRoot) +
+                ' → ' +
+                pageDisplayPath(update.path, state.config.contentRoot)
+              : pageDisplayPath(update.path, state.config.contentRoot),
+          }),
+          h('span', { class: 'ad-change-meta', text: counts + ' rewritten' })
+        )
+      );
+    }
+    const summaryParts: string[] = [];
+    if (plan.inboundLinks > 0) {
+      summaryParts.push(
+        plural(plan.inboundLinks, 'link') + ' in ' + plural(plan.inboundPages, 'other page') + ' point to the moved ' + (next.moves.length === 1 ? 'page' : 'pages')
+      );
+    }
+    if (plan.selfLinks > 0) {
+      summaryParts.push(plural(plan.selfLinks, 'link') + ' inside the moved ' + (next.moves.length === 1 ? 'page' : 'pages') + ' keep working with updated relative paths');
+    }
+    const imageUpdates = plan.updates.reduce(
+      (sum, update) => sum + update.changes.filter((change) => change.kind === 'image').length,
+      0
+    );
+    if (imageUpdates > 0) {
+      summaryParts.push(plural(imageUpdates, 'image path') + ' on moved pages will point at the same image files');
+    }
+    const warningList = plan.warnings.length
+      ? h(
+          'div',
+          {},
+          h('h3', { class: 'ad-op-heading', text: 'Needs attention' }),
+          h('ul', { class: 'ad-issue-list is-warning' }, ...plan.warnings.map((warning) => h('li', { text: warning })))
+        )
+      : null;
+    content.replaceChildren(
+      h('p', {
+        class: 'ad-rewrite-summary',
+        text:
+          'This move changes relative link paths. ' +
+          (summaryParts.length ? summaryParts.join('; ') + '.' : '') +
+          ' Rewrite them in the same commit?',
+      }),
+      h('div', { class: 'ad-review-list', 'data-testid': 'move-rewrite-list' }, ...rows),
+      h('p', {
+        class: 'ad-hint',
+        text: 'Only Markdown links and standalone image blocks are rewritten, using the same route resolver as the dashboard. Links inside preserved raw MDX/HTML blocks are left untouched and listed below when they look like they target a moved page.',
+      }),
+      warningList,
+      h('p', {
+        class: 'ad-hint',
+        text: 'If you decline, every link is left exactly as it is and may break until you fix it by hand. Moved pages and rewritten links appear on the live site only after the next GitHub Pages rebuild finishes.',
+      }),
+      h('div', { class: 'ad-op-error', 'data-testid': 'move-error', role: 'alert', hidden: true })
+    );
+    const confirmButton = h('button', {
+      class: 'ad-btn primary',
+      type: 'button',
+      text: 'Move and rewrite links',
+      'data-testid': 'move-confirm-rewrite',
+    });
+    const declineButton = h('button', {
+      class: 'ad-btn ghost',
+      type: 'button',
+      text: 'Move without rewriting',
+      'data-testid': 'move-decline-rewrite',
+    });
+    confirmButton.addEventListener('click', () => {
+      if (prepared) void runMove(prepared, true);
+    });
+    declineButton.addEventListener('click', () => {
+      if (prepared) void runMove(prepared, false);
+    });
+    footer.replaceChildren(cancel, h('span', { class: 'ad-spacer' }), declineButton, confirmButton);
+    handle.setBusy(false);
+    confirmButton.focus();
+  };
+
+  const handle = openDialog({
+    title: single ? 'Rename or move page' : 'Move ' + unique.length + ' pages',
+    subtitle: project.name,
+    body: content,
+    footer,
+    testId: 'move-dialog',
+    dialogClass: 'ad-op-dialog',
+  });
+
+  submitButton.addEventListener('click', () => {
+    void (async () => {
+      errorBox.clear();
+      const requests: Array<{ from: string; to: string }> = [];
+      if (single && targetInput) {
+        const normalized = normalizePageRelPath(targetInput.value);
+        if (!normalized.ok) {
+          errorBox.show(new GitHubError('validation', 0, normalized.error));
+          return;
+        }
+        requests.push({ from: unique[0], to: projectRelToRepoPath(project.slug, normalized.rel) });
+      } else {
+        const folder = normalizeFolderRel(folderInput?.value ?? '');
+        if (!folder.ok) {
+          errorBox.show(new GitHubError('validation', 0, folder.error));
+          return;
+        }
+        for (const path of unique) {
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          requests.push({
+            from: path,
+            to: projectRelToRepoPath(project.slug, (folder.rel ? folder.rel + '/' : '') + name),
+          });
+        }
+      }
+      handle.setBusy(true);
+      submitButton.textContent = 'Checking GitHub…';
+      try {
+        const next = await prepareMove(requireClient(), opsConfig(), requests);
+        prepared = next;
+        if (next.linkPlan.updates.length > 0) {
+          renderRewriteConfirmation(next);
+        } else {
+          await runMove(next, true);
+        }
+      } catch (err) {
+        handle.setBusy(false);
+        submitButton.textContent = single ? 'Move page' : 'Move ' + unique.length + ' pages';
+        errorBox.show(err, () => {
+          handle.close();
+          void reloadProjectPages();
+        });
+      }
+    })();
+  });
+}
+
+function openDuplicateDialog(paths: string[]): void {
+  const project = state.project;
+  if (!project) {
+    toast('warn', 'Pick a project first', 'Pages can only be duplicated inside a project folder.');
+    return;
+  }
+  const projectDir = projectDirectory(state.config.contentRoot, project.slug) + '/';
+  const unique = [...new Set(paths)].filter((path) => path.startsWith(projectDir));
+  if (!unique.length) {
+    toast('warn', 'Nothing to duplicate', 'Select pages inside the open project folder.');
+    return;
+  }
+  if (state.page && unique.includes(state.page.path) && !pageReadyForOperation()) return;
+
+  const taken = new Set(
+    state.pages.filter((entry) => entry.path.startsWith(projectDir)).map((entry) => entry.path.slice(projectDir.length).toLowerCase())
+  );
+  const rows = unique.map((source) => {
+    const rel = source.slice(projectDir.length);
+    const input = h('input', {
+      class: 'ad-input',
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      value: copyPathCandidate(rel, taken),
+      'data-testid': 'duplicate-target',
+      'data-source': source,
+      'aria-label': 'Copy path for ' + rel,
+    });
+    return { source, rel, input };
+  });
+  const errorBox = createOpErrorBox('duplicate-error');
+  const content = h(
+    'div',
+    { class: 'ad-op' },
+    h('p', {
+      class: 'ad-hint',
+      text:
+        'Each copy is written to a new path inside “' +
+        project.slug +
+        '/” in one commit. Existing pages and matching routes are rejected against a fresh GitHub listing, not just the page list in this browser.',
+    }),
+    ...rows.map((row) =>
+      h(
+        'label',
+        { class: 'ad-copy-row' },
+        h('span', { class: 'ad-copy-source', text: 'Copy of ' + row.rel }),
+        row.input
+      )
+    ),
+    h('p', {
+      class: 'ad-hint',
+      text: 'A copy keeps the original frontmatter. Relative links and images inside a copy in a different folder are adjusted to point back at the original targets; same-folder copies stay byte-for-byte identical. Copies appear on the live site only after the next GitHub Pages rebuild finishes.',
+    }),
+    errorBox.node
+  );
+
+  const cancel = h('button', {
+    class: 'ad-btn ghost',
+    type: 'button',
+    text: 'Cancel',
+    'data-testid': 'dialog-cancel',
+    onclick: () => handle.close(),
+  });
+  const submit = h('button', {
+    class: 'ad-btn primary',
+    type: 'button',
+    text: rows.length === 1 ? 'Duplicate page' : 'Duplicate ' + rows.length + ' pages',
+    'data-testid': 'duplicate-submit',
+  });
+  const footer = h('div', { class: 'ad-row' });
+  footer.style.width = '100%';
+  footer.append(h('span', { class: 'ad-spacer' }), cancel, submit);
+  const handle = openDialog({
+    title: rows.length === 1 ? 'Duplicate page' : 'Duplicate ' + rows.length + ' pages',
+    subtitle: project.name,
+    body: content,
+    footer,
+    testId: 'duplicate-dialog',
+    dialogClass: 'ad-op-dialog',
+  });
+
+  const defaultLabel = rows.length === 1 ? 'Duplicate page' : 'Duplicate ' + rows.length + ' pages';
+  submit.addEventListener('click', () => {
+    void (async () => {
+      errorBox.clear();
+      const requests: Array<{ source: string; target: string }> = [];
+      for (const row of rows) {
+        const normalized = normalizePageRelPath(row.input.value);
+        if (!normalized.ok) {
+          errorBox.show(new GitHubError('validation', 0, row.rel + ': ' + normalized.error));
+          return;
+        }
+        requests.push({ source: row.source, target: projectRelToRepoPath(project.slug, normalized.rel) });
+      }
+      handle.setBusy(true);
+      submit.textContent = 'Duplicating…';
+      try {
+        const result = await duplicatePages(requireClient(), opsConfig(), requests);
+        handle.close();
+        resetExplorerSelection();
+        await loadPages();
+        const targets = result.duplicates.map((item) => item.target);
+        const label =
+          targets.length === 1
+            ? pageDisplayPath(targets[0], state.config.contentRoot)
+            : plural(targets.length, 'page');
+        setStatus(
+          'ok',
+          'Duplicated to ' + label + '. Copies appear on the live site only after the next GitHub Pages rebuild.',
+          result.commitUrl
+        );
+        toast(
+          'ok',
+          'Duplicated on GitHub',
+          label + ' created in one commit: ' + result.commitSha.slice(0, 7) + '. Visible after the next Pages rebuild.',
+          result.commitUrl
+        );
+        for (const warning of result.warnings) toast('warn', 'Duplicate notice', warning);
+      } catch (err) {
+        handle.setBusy(false);
+        submit.textContent = defaultLabel;
+        errorBox.show(err, () => {
+          handle.close();
+          void reloadProjectPages();
+        });
+      }
+    })();
+  });
+}
+
+function openDeleteDialog(paths: string[]): void {
+  const unique = [...new Set(paths)];
+  if (!unique.length) return;
+  if (state.page && unique.includes(state.page.path) && !pageReadyForOperation()) return;
+  const names = unique.map((path) => pageDisplayPath(path, state.config.contentRoot));
+  const listText =
+    names.slice(0, 6).join(', ') + (names.length > 6 ? ' and ' + (names.length - 6) + ' more' : '');
+  void (async () => {
+    const ok = await confirmDialog({
+      title: unique.length === 1 ? 'Delete page' : 'Delete ' + unique.length + ' pages',
+      message:
+        'Delete ' +
+        (unique.length === 1 ? '“' + names[0] + '”' : plural(unique.length, 'page') + ' (' + listText + ')') +
+        ' from GitHub?',
+      detail:
+        'This removes ' +
+        (unique.length === 1 ? 'the file' : 'these files') +
+        ' in one commit and cannot be undone from the console. The ' +
+        (unique.length === 1 ? 'page disappears' : 'pages disappear') +
+        ' from the live site only after the next GitHub Pages rebuild finishes.',
+      confirmLabel: unique.length === 1 ? 'Delete page' : 'Delete pages',
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    setStatus('idle', 'Deleting from GitHub…');
+    try {
+      const wasOpen = state.page !== null && unique.includes(state.page.path);
+      const result = await deletePages(requireClient(), opsConfig(), unique);
+      resetExplorerSelection();
+      if (wasOpen) {
+        destroyRuntime();
+        closeMetadataPanel();
+        state.page = null;
+        state.pending.clear();
+        state.projectView = 'pages';
+      }
+      await loadPages();
+      setStatus(
+        'ok',
+        'Deleted ' + listText + '. The site updates only after the next GitHub Pages rebuild finishes.',
+        result.commitUrl
+      );
+      toast(
+        'ok',
+        unique.length === 1 ? 'Page deleted' : 'Pages deleted',
+        plural(result.deleted.length, 'file') +
+          ' removed in one commit: ' +
+          result.commitSha.slice(0, 7) +
+          '. Visible on the live site only after the next Pages rebuild.',
+        result.commitUrl
+      );
+    } catch (err) {
+      const message = formatError(err);
+      setStatus('err', 'Delete failed: ' + message);
+      showOperationError('Delete failed', err, () => {
+        void reloadProjectPages();
+      });
+    } finally {
+      setBusy(false);
+    }
+  })();
+}
+
+/* --------------------------------------------------------- project home */
+
+function renderProjectWorkspace(): void {
+  const project = state.project;
+  const workspace = maybe('workspace');
+  if (!project || !workspace) return;
+  const folders = new Set<string>();
+  for (const entry of state.pages) {
+    const rel = pageRelative(entry.path);
+    if (rel.includes('/')) folders.add(rel.slice(0, rel.lastIndexOf('/')));
+  }
+  const header = h(
+    'header',
+    { class: 'ad-home-head' },
+    h(
+      'div',
+      {},
+      h('p', { class: 'ad-dash-eyebrow', text: 'Project' }),
+      h('h1', { class: 'ad-dash-title', text: project.name }),
+      project.description ? h('p', { class: 'ad-dash-sub', text: project.description }) : null,
+      h('p', {
+        class: 'ad-dash-sub',
+        'data-testid': 'project-summary',
+        text:
+          project.slug +
+          ' · ' +
+          plural(state.pages.length, 'page') +
+          (folders.size ? ' in ' + plural(folders.size, 'folder') : ''),
+      })
+    ),
+    h(
+      'div',
+      { class: 'ad-dash-actions' },
+      h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'New page',
+        'data-testid': 'project-new-page',
+        onclick: () => openNewPageDialog(),
+      }),
+      h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'Assets',
+        'data-testid': 'project-assets',
+        onclick: () => {
+          void openAssetsManager();
+        },
+      }),
+      h('button', {
+        class: 'ad-btn ghost small',
+        type: 'button',
+        text: 'Refresh',
+        'data-testid': 'project-refresh',
+        onclick: () => {
+          void loadPages();
+        },
+      }),
+      h('button', {
+        class: 'ad-btn ghost small',
+        type: 'button',
+        text: 'Edit project',
+        'data-testid': 'project-edit',
+        onclick: () => openProjectDialog(project),
+      })
+    )
+  );
+  const staticNote = h(
+    'section',
+    { class: 'ad-home-card', 'data-testid': 'project-publishing' },
+    h('h2', { class: 'ad-dash-card-title', text: 'Static site publishing' }),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text:
+        'Creating, moving, duplicating or deleting pages commits straight to GitHub. This documentation site is a static Astro + Starlight build published with GitHub Pages: created, moved or deleted pages appear on the live site only after the next Pages rebuild finishes.',
+    }),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: 'The console does not read build or deployment status because the token only has repository content permissions.',
+    })
+  );
+  const explorerHelp = h(
+    'section',
+    { class: 'ad-home-card', 'data-testid': 'project-explorer-help' },
+    h('h2', { class: 'ad-dash-card-title', text: 'Page explorer' }),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: 'Search and sort pages in the left rail. Tick checkboxes to select several pages, then move, duplicate or delete them together in one commit.',
+    }),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: 'Keyboard: ↑/↓ move between pages, Home/End jump to the ends, Enter opens the focused page, Space toggles its selection and Shift+↑/↓ extends the selection.',
+    }),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: 'Renaming or moving a page can rewrite internal links to it; the console asks before changing any link and leaves links untouched if you decline. Destination paths are validated against a fresh GitHub listing.',
+    })
+  );
+  workspace.replaceChildren(
+    h('div', { class: 'ad-home' }, header, h('div', { class: 'ad-home-grid' }, staticNote, explorerHelp))
+  );
+}
+
+/* ------------------------------------------------------------- assets */
+
+function assetScopeSlug(): string | null {
+  return state.assetScope === 'project' && state.project ? state.project.slug : null;
+}
+
+function assetThumbUrl(asset: AssetEntry): string {
+  return rawUrlForRepoPath(asset.path) + '?v=' + encodeURIComponent(asset.sha.slice(0, 12));
+}
+
+async function loadAssets(): Promise<void> {
+  const client = clientOrNull();
+  if (!client) return;
+  const sequence = ++state.assetsSeq;
+  state.projectView = 'assets';
+  state.assetsLoading = true;
+  state.assetsError = '';
+  state.assets = null;
+  renderRail();
+  renderAssetsWorkspace();
+  setStatus('idle', 'Loading images from GitHub…');
+  try {
+    const inventory = await collectAssetInventory(client, opsConfig(), assetScopeSlug());
+    if (sequence !== state.assetsSeq) return;
+    state.assets = inventory;
+    state.assetsLoading = false;
+    renderAssetsWorkspace();
+    setStatus(
+      'ok',
+      plural(inventory.assets.length, 'image') + ' in ' + plural(inventory.directories.length, 'folder')
+    );
+  } catch (err) {
+    if (sequence !== state.assetsSeq) return;
+    // A failed listing is an error state, never an empty library.
+    state.assets = null;
+    state.assetsLoading = false;
+    state.assetsError = formatError(err);
+    renderAssetsWorkspace();
+    setStatus('err', 'Images did not load: ' + state.assetsError);
+    toast('err', 'Asset library did not load', state.assetsError);
   }
 }
 
-/* --------------------------------------------------------------- projects */
-
-function validSlug(value: string): boolean {
-  return SLUG_RE.test(value) && !RESERVED_SLUGS.has(value);
+async function openAssetsManager(): Promise<void> {
+  if (!(await guardDirty())) return;
+  destroyRuntime();
+  closeMetadataPanel();
+  state.page = null;
+  state.pending.clear();
+  state.imageDirCache.clear();
+  state.projectView = 'assets';
+  state.assetScope = state.project ? 'project' : 'site';
+  state.assetUploadDir = '';
+  state.assets = null;
+  state.assetsError = '';
+  state.rail = 'pages';
+  setRailOpen(false);
+  renderRail();
+  await loadAssets();
 }
+
+async function openProjectWorkspace(): Promise<void> {
+  if (!(await guardDirty())) return;
+  destroyRuntime();
+  closeMetadataPanel();
+  state.page = null;
+  state.pending.clear();
+  state.projectView = 'pages';
+  state.assets = null;
+  state.assetsError = '';
+  state.assetsLoading = false;
+  state.assetsSeq += 1;
+  state.rail = 'pages';
+  setRailOpen(false);
+  renderRail();
+  if (state.project) {
+    if (!state.pages.length) {
+      await loadPages();
+    } else {
+      pruneSelection();
+      renderProjectWorkspace();
+      setStatus('ok', plural(state.pages.length, 'page') + ' in ' + state.project.slug);
+    }
+  } else {
+    renderWorkspaceEmpty('Site home', 'Choose a page in the rail to start editing.', []);
+  }
+}
+
+function assetDirectoryOptions(inventory: AssetInventory | null, scopeSlug: string | null): string[] {
+  const dirs = new Set<string>();
+  dirs.add(sharedAssetDirectory(state.config.contentRoot, scopeSlug));
+  const scopePrefix = scopeSlug
+    ? projectDirectory(state.config.contentRoot, scopeSlug) + '/'
+    : state.config.contentRoot.replace(/\/$/, '') + '/';
+  if (inventory) {
+    for (const dir of inventory.directories) if (dir.startsWith(scopePrefix)) dirs.add(dir);
+    for (const page of inventory.pages) {
+      if (page.path.startsWith(scopePrefix)) dirs.add(assetDirectoryForPage(page.path));
+    }
+  } else if (scopeSlug) {
+    for (const page of state.pages) if (page.path.startsWith(scopePrefix)) dirs.add(assetDirectoryForPage(page.path));
+  }
+  return [...dirs].sort((a, b) => a.localeCompare(b));
+}
+
+async function uploadAssetsFromManager(
+  scopeSlug: string | null,
+  directory: string,
+  fileInput: HTMLInputElement,
+  uploadButton: HTMLButtonElement,
+  selectionLabel: HTMLElement,
+  errorBox: OpErrorBox
+): Promise<void> {
+  errorBox.clear();
+  const files = Array.from(fileInput.files ?? []);
+  if (!files.length) {
+    errorBox.show(new GitHubError('validation', 0, 'Choose one or more images to upload.'));
+    return;
+  }
+  for (const file of files) {
+    const problem = validateImageFile(file);
+    if (problem) {
+      errorBox.show(new GitHubError('validation', 0, (file.name ? file.name + ': ' : '') + problem));
+      return;
+    }
+  }
+  const originalLabel = uploadButton.textContent ?? 'Upload images';
+  uploadButton.disabled = true;
+  uploadButton.textContent = 'Uploading…';
+  try {
+    const payloads: Array<{ name: string; type: string; size: number; base64: string }> = [];
+    for (const file of files) {
+      payloads.push({
+        name: file.name || 'image',
+        type: (file.type || '').toLowerCase(),
+        size: file.size,
+        base64: await readFileBase64(file),
+      });
+    }
+    const result = await uploadAssets(requireClient(), opsConfig(), {
+      slug: scopeSlug,
+      files: payloads,
+      directory,
+    });
+    state.imageDirCache.clear();
+    const names = result.uploaded.map((path) => pageDisplayPath(path, state.config.contentRoot));
+    toast(
+      'ok',
+      'Images uploaded',
+      names.join(', ') +
+        ' committed in one commit: ' +
+        result.commitSha.slice(0, 7) +
+        '. Visible on the live site only after the next Pages rebuild.',
+      result.commitUrl
+    );
+    setStatus('ok', 'Uploaded ' + names.join(', ') + ' to GitHub.', result.commitUrl);
+    fileInput.value = '';
+    selectionLabel.textContent = 'No files chosen yet.';
+    await loadAssets();
+  } catch (err) {
+    uploadButton.disabled = false;
+    uploadButton.textContent = originalLabel;
+    errorBox.show(err, () => {
+      void loadAssets();
+    });
+  }
+}
+
+function openReplaceAssetDialog(asset: AssetEntry): void {
+  const ext = assetExtension(asset.path);
+  const expectedMime = mimeForAssetExtension(ext);
+  const display = pageDisplayPath(asset.path, state.config.contentRoot);
+  const input = h('input', {
+    class: 'ad-input',
+    type: 'file',
+    accept: expectedMime || 'image/*',
+    'data-testid': 'asset-replace-input',
+    'aria-label': 'Replacement image',
+  });
+  const errorBox = createOpErrorBox('asset-replace-error');
+  const preview = h('img', {
+    class: 'ad-replace-preview',
+    src: assetThumbUrl(asset),
+    alt: '',
+  });
+  const body = h(
+    'div',
+    { class: 'ad-op' },
+    h('p', {
+      class: 'ad-hint',
+      text:
+        'Replacing keeps the same repository path (' +
+        display +
+        '), so existing page references keep working. Choose a ' +
+        (ext ? '.' + ext + ' (' + (expectedMime || 'image') + ')' : 'supported') +
+        ' image; the format must match the existing file extension.',
+    }),
+    preview,
+    h('label', { class: 'ad-field' }, h('span', { text: 'Replacement file' }), input),
+    errorBox.node
+  );
+  const cancel = h('button', {
+    class: 'ad-btn ghost',
+    type: 'button',
+    text: 'Cancel',
+    'data-testid': 'dialog-cancel',
+    onclick: () => handle.close(),
+  });
+  const apply = h('button', {
+    class: 'ad-btn primary',
+    type: 'button',
+    text: 'Replace image',
+    'data-testid': 'asset-replace-submit',
+  });
+  const footer = h('div', { class: 'ad-row' });
+  footer.style.width = '100%';
+  footer.append(h('span', { class: 'ad-spacer' }), cancel, apply);
+  const handle = openDialog({
+    title: 'Replace image',
+    subtitle: asset.name,
+    body,
+    footer,
+    testId: 'asset-replace-dialog',
+    dialogClass: 'ad-op-dialog',
+  });
+  apply.addEventListener('click', () => {
+    void (async () => {
+      errorBox.clear();
+      const file = (input.files ?? [])[0];
+      if (!file) {
+        errorBox.show(new GitHubError('validation', 0, 'Choose an image file to replace it with.'));
+        return;
+      }
+      const problem = validateImageFile(file);
+      if (problem) {
+        errorBox.show(new GitHubError('validation', 0, problem));
+        return;
+      }
+      const mime = (file.type || '').toLowerCase();
+      if (!expectedMime || mime !== expectedMime) {
+        errorBox.show(
+          new GitHubError(
+            'validation',
+            0,
+            'Choose a ' + (ext || 'supported') + ' image to replace ' + asset.name + '.'
+          )
+        );
+        return;
+      }
+      handle.setBusy(true);
+      apply.textContent = 'Replacing…';
+      try {
+        const base64 = await readFileBase64(file);
+        const result = await replaceAsset(requireClient(), opsConfig(), {
+          path: asset.path,
+          name: file.name || asset.name,
+          type: file.type,
+          size: file.size,
+          base64,
+        });
+        handle.close();
+        state.imageDirCache.clear();
+        state.imageCache.clear();
+        toast(
+          'ok',
+          'Image replaced',
+          display + ' updated in one commit: ' + result.commitSha.slice(0, 7) + '. Visible on the live site after the next Pages rebuild.',
+          result.commitUrl
+        );
+        setStatus('ok', 'Replaced ' + display + ' on GitHub.', result.commitUrl);
+        await loadAssets();
+      } catch (err) {
+        handle.setBusy(false);
+        apply.textContent = 'Replace image';
+        errorBox.show(err, () => {
+          handle.close();
+          void loadAssets();
+        });
+      }
+    })();
+  });
+}
+
+function confirmDeleteAsset(asset: AssetEntry, errorNode: HTMLElement): void {
+  const display = pageDisplayPath(asset.path, state.config.contentRoot);
+  void (async () => {
+    const ok = await confirmDialog({
+      title: 'Delete image',
+      message: 'Delete “' + display + '” from GitHub?',
+      detail:
+        'Every page is checked first: if any page still references this image, deletion is blocked and nothing is written. Otherwise the file is removed in one commit and disappears from the live site only after the next GitHub Pages rebuild finishes.',
+      confirmLabel: 'Delete image',
+      danger: true,
+    });
+    if (!ok) return;
+    paintOpError(errorNode, null);
+    setBusy(true);
+    setStatus('idle', 'Deleting ' + display + '…');
+    try {
+      const result = await deleteAsset(requireClient(), opsConfig(), asset.path);
+      state.imageDirCache.clear();
+      setStatus(
+        'ok',
+        'Deleted ' + display + '. The site updates only after the next GitHub Pages rebuild finishes.',
+        result.commitUrl
+      );
+      toast('ok', 'Image deleted', display + ' removed in one commit: ' + result.commitSha.slice(0, 7) + '.', result.commitUrl);
+      await loadAssets();
+    } catch (err) {
+      const message = formatError(err);
+      setStatus('err', 'Image was not deleted: ' + message);
+      toast('err', 'Image was not deleted', message);
+      const reload = (): void => {
+        void loadAssets();
+      };
+      if (errorNode.isConnected) paintOpError(errorNode, err, reload);
+      else showOperationError('Image was not deleted', err, reload);
+    } finally {
+      setBusy(false);
+    }
+  })();
+}
+
+function renderAssetCard(asset: AssetEntry, inventory: AssetInventory, scopeSlug: string | null): HTMLElement {
+  const refs = inventory.references.get(asset.path) ?? [];
+  const defaultPage = scopeSlug
+    ? projectDirectory(state.config.contentRoot, scopeSlug) + '/index.mdx'
+    : state.config.contentRoot.replace(/\/$/, '') + '/index.mdx';
+  const snippetPage = refs[0] ?? state.page?.path ?? defaultPage;
+  const src = assetSrcForPage(snippetPage, asset.path);
+  const snippetLabel = state.page
+    ? 'Markdown from the open page'
+    : 'Markdown from ' + pageDisplayPath(snippetPage, state.config.contentRoot);
+  const alt = asset.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim() || 'image';
+  const errorNode = h('div', {
+    class: 'ad-op-error',
+    'data-testid': 'asset-card-error',
+    role: 'alert',
+    hidden: true,
+  });
+  const replace = h('button', {
+    class: 'ad-btn small',
+    type: 'button',
+    text: 'Replace',
+    'data-testid': 'asset-replace',
+    'data-path': asset.path,
+    onclick: () => openReplaceAssetDialog(asset),
+  });
+  const remove = h('button', {
+    class: 'ad-btn small danger',
+    type: 'button',
+    text: 'Delete',
+    'data-testid': 'asset-delete',
+    'data-path': asset.path,
+  });
+  remove.addEventListener('click', () => confirmDeleteAsset(asset, errorNode));
+  return h(
+    'article',
+    { class: 'ad-asset-card', 'data-testid': 'asset-card', 'data-path': asset.path },
+    h('div', { class: 'ad-asset-preview' }, h('img', { src: assetThumbUrl(asset), alt: '', loading: 'lazy' })),
+    h(
+      'div',
+      { class: 'ad-asset-info' },
+      h('strong', { class: 'ad-asset-name', text: asset.name }),
+      h('span', { class: 'ad-asset-path', text: pageDisplayPath(asset.path, state.config.contentRoot) }),
+      h('span', {
+        class: 'ad-asset-meta',
+        text:
+          (typeof asset.size === 'number' ? formatBytes(asset.size) + ' · ' : '') + 'sha ' + asset.sha.slice(0, 7),
+      })
+    ),
+    h(
+      'div',
+      { class: 'ad-asset-usage' },
+      h('span', {
+        class: 'ad-pill' + (refs.length ? ' is-warning' : ''),
+        'data-testid': 'asset-usage',
+        text: refs.length ? 'Used by ' + plural(refs.length, 'page') : 'Unused',
+      }),
+      refs.length
+        ? h('ul', { class: 'ad-asset-refs' }, ...refs.map((ref) => h('li', { text: pageDisplayPath(ref, state.config.contentRoot) })))
+        : h('span', { class: 'ad-dash-card-note', text: 'No page references this image.' })
+    ),
+    h(
+      'div',
+      { class: 'ad-asset-reuse' },
+      h('span', { class: 'ad-asset-meta', text: snippetLabel }),
+      h('code', {
+        class: 'ad-asset-src',
+        'data-testid': 'asset-src',
+        title: snippetPage,
+        text: '![' + alt + '](' + src + ')',
+      })
+    ),
+    errorNode,
+    h('div', { class: 'ad-asset-actions' }, replace, remove)
+  );
+}
+
+function renderAssetsWorkspace(): void {
+  const workspace = maybe('workspace');
+  if (!workspace || state.projectView !== 'assets') return;
+  const config = state.config;
+  const scopeSlug = assetScopeSlug();
+  const scopeName = scopeSlug ? state.project?.name ?? scopeSlug : 'All site images';
+  const scopeHint = scopeSlug
+    ? 'images in ' + scopeSlug + '/ — the project-shared ' + scopeSlug + '/images/ folder and any section images/ folders'
+    : 'images in every images/ folder under ' + config.contentRoot.replace(/\/$/, '') + '/';
+
+  const scopeToggle = state.project
+    ? h(
+        'div',
+        { class: 'ad-segment', role: 'group', 'aria-label': 'Image scope' },
+        h('button', {
+          class: 'ad-seg' + (state.assetScope === 'project' ? ' is-active' : ''),
+          type: 'button',
+          text: 'This project',
+          'data-testid': 'asset-scope-project',
+          'aria-pressed': state.assetScope === 'project' ? 'true' : 'false',
+          onclick: () => {
+            if (state.assetScope === 'project') return;
+            state.assetScope = 'project';
+            state.assetUploadDir = '';
+            void loadAssets();
+          },
+        }),
+        h('button', {
+          class: 'ad-seg' + (state.assetScope === 'site' ? ' is-active' : ''),
+          type: 'button',
+          text: 'All site images',
+          'data-testid': 'asset-scope-site',
+          'aria-pressed': state.assetScope === 'site' ? 'true' : 'false',
+          onclick: () => {
+            if (state.assetScope === 'site') return;
+            state.assetScope = 'site';
+            state.assetUploadDir = '';
+            void loadAssets();
+          },
+        })
+      )
+    : null;
+  const header = h(
+    'header',
+    { class: 'ad-assets-head' },
+    h(
+      'div',
+      {},
+      h('p', { class: 'ad-dash-eyebrow', text: 'Assets' }),
+      h('h1', { class: 'ad-dash-title', text: 'Image library' }),
+      h('p', {
+        class: 'ad-dash-sub',
+        'data-testid': 'assets-scope',
+        text: scopeName + ' · ' + scopeHint,
+      })
+    ),
+    h(
+      'div',
+      { class: 'ad-dash-actions' },
+      scopeToggle,
+      h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'Refresh',
+        'data-testid': 'assets-refresh',
+        onclick: () => {
+          void loadAssets();
+        },
+      })
+    )
+  );
+
+  const directories = assetDirectoryOptions(state.assets, scopeSlug);
+  const defaultDir = sharedAssetDirectory(config.contentRoot, scopeSlug);
+  const selectedDir = directories.includes(state.assetUploadDir) ? state.assetUploadDir : defaultDir;
+  const dirSelect = h(
+    'select',
+    {
+      class: 'ad-select',
+      'data-testid': 'asset-upload-dir',
+      'aria-label': 'Upload folder',
+      onchange: (event: Event) => {
+        state.assetUploadDir = (event.target as HTMLSelectElement).value;
+      },
+    },
+    ...directories.map((dir) =>
+      h('option', {
+        value: dir,
+        text: pageDisplayPath(dir, config.contentRoot) + '/',
+        selected: dir === selectedDir,
+      })
+    )
+  );
+  const fileInput = h('input', {
+    class: 'ad-file-input',
+    type: 'file',
+    accept: 'image/png,image/jpeg,image/webp,image/gif,image/avif',
+    multiple: true,
+    'data-testid': 'asset-upload-input',
+    'aria-label': 'Choose images to upload',
+  });
+  const selectionLabel = h('span', {
+    class: 'ad-hint',
+    'data-testid': 'asset-upload-selection',
+    text: 'No files chosen yet.',
+  });
+  fileInput.addEventListener('change', () => {
+    const files = Array.from(fileInput.files ?? []);
+    selectionLabel.textContent = files.length
+      ? plural(files.length, 'file') + ' selected: ' + files.map((file) => file.name).join(', ')
+      : 'No files chosen yet.';
+  });
+  const uploadButton = h('button', {
+    class: 'ad-btn primary small',
+    type: 'button',
+    text: 'Upload images',
+    'data-testid': 'asset-upload-submit',
+  });
+  const errorBox = createOpErrorBox('asset-op-error');
+  uploadButton.addEventListener('click', () => {
+    void uploadAssetsFromManager(scopeSlug, dirSelect.value, fileInput, uploadButton, selectionLabel, errorBox);
+  });
+  const controls = h(
+    'section',
+    { class: 'ad-asset-controls', 'aria-label': 'Upload images' },
+    h('h2', { class: 'ad-dash-card-title', text: 'Upload images' }),
+    h('div', { class: 'ad-asset-upload-row' }, dirSelect, fileInput, uploadButton),
+    selectionLabel,
+    h('p', {
+      class: 'ad-hint',
+      text:
+        'Images live in the repository next to the pages that use them. Project-wide assets go in ' +
+        (scopeSlug ? scopeSlug + '/images/' : 'each project’s images/ folder') +
+        ' (the asset manager’s default); section assets can use a section’s images/ folder beside its pages. Markdown references them with relative paths such as ../images/shot.png, so one repository file works in the editor, the preview and the built site. Existing names are never overwritten: a clash becomes name-2.ext, name-3.ext, and so on.',
+    }),
+    errorBox.node
+  );
+
+  let main: HTMLElement;
+  if (state.assetsLoading) {
+    main = h(
+      'div',
+      { class: 'ad-assets-state', 'data-testid': 'assets-loading', role: 'status', 'aria-live': 'polite' },
+      h('p', { class: 'ad-empty-title', text: 'Loading images…' }),
+      h('p', { class: 'ad-empty-text', text: 'Listing images/ folders and reading every page to find references.' })
+    );
+  } else if (state.assetsError) {
+    main = h(
+      'div',
+      { class: 'ad-assets-state is-error', 'data-testid': 'assets-error', role: 'alert' },
+      h('p', { class: 'ad-empty-title', text: 'The image library could not load' }),
+      h('p', { class: 'ad-empty-text', 'data-testid': 'assets-error-text', text: state.assetsError }),
+      h('p', { class: 'ad-empty-text', text: 'A failed folder listing is reported as an error, never shown as an empty library.' }),
+      h('button', {
+        class: 'ad-btn primary small',
+        type: 'button',
+        text: 'Try again',
+        'data-testid': 'assets-retry',
+        onclick: () => {
+          void loadAssets();
+        },
+      })
+    );
+  } else if (state.assets) {
+    const inventory = state.assets;
+    if (!inventory.assets.length) {
+      main = h(
+        'div',
+        { class: 'ad-assets-state', 'data-testid': 'assets-empty' },
+        h('p', { class: 'ad-empty-title', text: 'No images in this scope yet' }),
+        h('p', { class: 'ad-empty-text', text: 'The folder listing succeeded and returned no image files. Upload an image above or pick another folder.' })
+      );
+    } else {
+      main = h(
+        'div',
+        { class: 'ad-asset-inventory' },
+        h('p', {
+          class: 'ad-dash-card-note',
+          'data-testid': 'assets-count',
+          text:
+            plural(inventory.assets.length, 'image') +
+            ' in ' +
+            plural(inventory.directories.length, 'folder') +
+            ' · ' +
+            inventory.directories.map((dir) => pageDisplayPath(dir, config.contentRoot)).join(', '),
+        }),
+        h(
+          'div',
+          { class: 'ad-asset-grid', 'data-testid': 'asset-grid' },
+          ...inventory.assets.map((asset) => renderAssetCard(asset, inventory, scopeSlug))
+        )
+      );
+    }
+  } else {
+    main = h(
+      'div',
+      { class: 'ad-assets-state', 'data-testid': 'assets-idle' },
+      h('p', { class: 'ad-empty-text', text: 'Refresh to load the image library.' })
+    );
+  }
+
+  workspace.replaceChildren(
+    h(
+      'div',
+      { class: 'ad-assets', 'data-testid': 'assets-view' },
+      header,
+      controls,
+      main,
+      h('p', {
+        class: 'ad-hint',
+        text: 'Uploads, replacements and deletions are committed straight away. New or changed images appear on the live site only after the next GitHub Pages rebuild finishes.',
+      })
+    )
+  );
+}
+
+/* --------------------------------------------------------------- projects */
 
 function byProjectOrder(a: ProjectMeta, b: ProjectMeta): number {
   return a.order - b.order || a.name.localeCompare(b.name);
@@ -1521,25 +3344,6 @@ function projectEntries(): ProjectMeta[] {
 
 function projectFileContent(entries: ProjectMeta[]): string {
   return JSON.stringify(entries, null, 2) + '\n';
-}
-
-async function walkPages(dir: string, maxDepth: number): Promise<PageEntry[]> {
-  const client = requireClient();
-  const found: PageEntry[] = [];
-  const visit = async (path: string, depth: number): Promise<void> => {
-    const entries = await client.listDir(path);
-    const children: string[] = [];
-    for (const entry of entries) {
-      if (entry.type === 'dir') {
-        if (depth > 0) children.push(entry.path);
-      } else if (/\.mdx?$/i.test(entry.name)) {
-        found.push({ path: entry.path, name: entry.name, sha: entry.sha });
-      }
-    }
-    for (const child of children) await visit(child, depth - 1);
-  };
-  await visit(dir, maxDepth);
-  return found;
 }
 
 async function loadProjects(): Promise<void> {
@@ -1582,7 +3386,7 @@ async function loadProjects(): Promise<void> {
         state.presets = [];
       }
     }
-    const tree = await walkPages(state.config.contentRoot, 2);
+    const tree = await listPagesUnder(client, state.config.contentRoot, 2);
     const counts = new Map<string, number>();
     for (const entry of tree) {
       const rel = entry.path.slice(state.config.contentRoot.length + 1);
@@ -1634,6 +3438,7 @@ async function goProjects(): Promise<void> {
   state.page = null;
   state.pages = [];
   state.filter = '';
+  resetProjectViewState();
   setRailOpen(false);
   renderRail();
   renderWorkspaceEmpty('Projects', 'Choose a project in the rail, or create a new one.', [
@@ -1659,6 +3464,8 @@ async function openProject(slug: string, seed?: PageEntry[]): Promise<void> {
   state.rail = 'pages';
   state.page = null;
   state.filter = '';
+  resetProjectViewState();
+  state.assetUploadDir = '';
   setRailOpen(false);
   if (seed) {
     state.pages = seed.slice();
@@ -1685,6 +3492,9 @@ async function openSiteHome(): Promise<void> {
   state.page = null;
   state.pages = [];
   state.filter = '';
+  resetProjectViewState();
+  state.assetScope = 'site';
+  state.assetUploadDir = '';
   setRailOpen(false);
   renderRail();
   renderWorkspaceEmpty('Site home', 'Loading the site pages…', []);
@@ -1706,7 +3516,15 @@ async function loadPages(): Promise<void> {
   try {
     const requestedProject = state.project;
     const loaded = requestedProject
-      ? [(await walkPages(state.config.contentRoot + '/' + requestedProject.slug, 3)).sort(byPath)]
+      ? [
+          (
+            await listPagesUnder(
+              client,
+              projectDirectory(state.config.contentRoot, requestedProject.slug),
+              3
+            )
+          ).sort(byPath),
+        ]
       : [
           (await client.listDir(state.config.contentRoot))
             .filter((entry) => entry.type === 'file' && /\.mdx?$/i.test(entry.name))
@@ -1716,6 +3534,7 @@ async function loadPages(): Promise<void> {
     if (sequence !== openSequence) return;
     const pages = loaded[0];
     state.pages = pages;
+    pruneSelection();
     if (requestedProject) requestedProject.pages = pages.length;
     renderRail();
     if (state.runtime) state.runtime.setInternalLinks(buildInternalLinks());
@@ -1724,7 +3543,9 @@ async function loadPages(): Promise<void> {
       plural(state.pages.length, 'page') + (state.project ? ' in ' + state.project.slug : ' on the site home')
     );
     if (!state.page) {
-      renderWorkspaceEmpty(state.project?.name ?? 'Site home', 'Choose a page in the rail, or create one.', []);
+      if (state.project && state.projectView === 'assets') renderAssetsWorkspace();
+      else if (state.project) renderProjectWorkspace();
+      else renderWorkspaceEmpty('Site home', 'Choose a page in the rail, or create one.', []);
     }
   } catch (err) {
     if (sequence !== openSequence) return;
@@ -1744,6 +3565,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
     spellcheck: 'false',
     placeholder: 'Voxel World',
     value: project?.name ?? '',
+    'data-testid': 'project-name',
   });
   const slugInput = h('input', {
     class: 'ad-input',
@@ -1753,6 +3575,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
     placeholder: 'voxelworld',
     value: project?.slug ?? '',
     disabled: !isNew,
+    'data-testid': 'project-slug',
   });
   const descriptionInput = h('textarea', {
     class: 'ad-textarea',
@@ -1809,6 +3632,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
   }
 
   const error = h('p', { class: 'ad-error', role: 'alert' });
+  const opError = createOpErrorBox('project-error');
   const body = h(
     'div',
     {},
@@ -1833,7 +3657,8 @@ function openProjectDialog(project: ProjectMeta | null): void {
         ? 'Creating a project writes ' + state.config.projectsFile + ' and a seeded {slug}/index.mdx in one commit.'
         : 'Project metadata is committed to ' + state.config.projectsFile + '. Page files stay untouched.',
     }),
-    error
+    error,
+    opError.node
   );
   body.style.display = 'flex';
   body.style.flexDirection = 'column';
@@ -1849,6 +3674,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
     class: 'ad-btn primary',
     type: 'button',
     text: isNew ? 'Create project' : 'Save project',
+    'data-testid': 'project-submit',
   });
   const remove = isNew
     ? null
@@ -1856,6 +3682,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
         class: 'ad-btn danger',
         type: 'button',
         text: 'Delete project',
+        'data-testid': 'project-delete',
       });
   const footer = h('div', { class: 'ad-row' });
   footer.style.width = '100%';
@@ -1870,25 +3697,25 @@ function openProjectDialog(project: ProjectMeta | null): void {
   });
 
   const showError = (message: string): void => {
+    opError.clear();
     error.textContent = message;
   };
 
   submit.addEventListener('click', () => {
     void (async () => {
       error.textContent = '';
+      opError.clear();
       const name = nameInput.value.trim();
-      const slug = (isNew ? slugInput.value.trim().toLowerCase() : project.slug).trim();
+      const rawSlug = (isNew ? slugInput.value.trim().toLowerCase() : project.slug).trim();
       const description = descriptionInput.value.trim();
       const orderRaw = orderInput.value.trim();
       const order = orderRaw === '' ? state.projects.length + 1 : Number(orderRaw);
       const accent = hexColor(darkInput.value);
       const accentLight = hexColor(lightInput.value);
       if (!name) return showError('A project needs a name.');
-      if (!validSlug(slug)) {
-        return showError(
-          'Slug: lowercase letters, numbers and dashes only, starting with a letter or number (max 41 characters). Reserved names cannot be used.'
-        );
-      }
+      const slugCheck = validateProjectSlug(rawSlug);
+      if (!slugCheck.ok) return showError(slugCheck.error);
+      const slug = slugCheck.rel;
       if (isNew && state.projects.some((item) => item.slug === slug)) {
         return showError('A project with that slug already exists.');
       }
@@ -1904,41 +3731,19 @@ function openProjectDialog(project: ProjectMeta | null): void {
         else await updateProject(entry);
         handle.close();
       } catch (err) {
-        showError(formatError(err));
         setDialogBusy(handle, false);
         submit.textContent = isNew ? 'Create project' : 'Save project';
+        opError.show(err, () => {
+          handle.close();
+          void loadProjects();
+        });
       }
     })();
   });
 
   if (remove) {
     remove.addEventListener('click', () => {
-      void (async () => {
-        const confirmed = await confirmDialog({
-          title: 'Delete project',
-          message: 'Delete “' + project.name + '”, all of its pages, and its entry in ' + state.config.projectsFile + '?',
-          detail: 'This cannot be undone from the console and the site rebuilds without the project.',
-          confirmLabel: 'Delete project',
-          danger: true,
-          requireText: {
-            label: 'Type “' + project.slug + '” to confirm',
-            expected: project.slug,
-            placeholder: project.slug,
-          },
-        });
-        if (!confirmed) return;
-        if (!(await guardDirty())) return;
-        setDialogBusy(handle, true);
-        remove.textContent = 'Deleting…';
-        try {
-          await deleteProject(project);
-          handle.close();
-        } catch (err) {
-          showError(formatError(err));
-          setDialogBusy(handle, false);
-          remove.textContent = 'Delete project';
-        }
-      })();
+      void runDeleteProject(project, handle, remove, opError);
     });
   }
 }
@@ -1969,8 +3774,13 @@ async function createProject(entry: ProjectMeta): Promise<void> {
   });
   state.projectsSha = (await readTextStable(state.config.projectsFile, payload))?.sha ?? state.projectsSha;
   state.projects = [...state.projects, { ...entry, pages: 1 }].sort(byProjectOrder);
-  setStatus('ok', 'Created ' + entry.slug + '. The site rebuilds in about a minute.', result.commitUrl);
-  toast('ok', 'Project created', entry.name + ' and its overview page are in one commit.', result.commitUrl);
+  setStatus('ok', 'Created ' + entry.slug + '. The site updates after the next GitHub Pages rebuild.', result.commitUrl);
+  toast(
+    'ok',
+    'Project created',
+    entry.name + ' and its overview page are in one commit. Visible on the live site only after the next Pages rebuild.',
+    result.commitUrl
+  );
   renderRail();
   await openProject(entry.slug, [{ path: indexPath, name: 'index.mdx', sha: '' }]);
   await openPage(indexPath);
@@ -1992,44 +3802,134 @@ async function updateProject(entry: ProjectMeta): Promise<void> {
     state.project = state.projects.find((item) => item.slug === entry.slug) ?? null;
   }
   renderRail();
-  setStatus('ok', 'Saved ' + entry.slug + '. The site rebuilds in about a minute.', result.commitUrl);
+  setStatus('ok', 'Saved ' + entry.slug + '. The site updates after the next GitHub Pages rebuild.', result.commitUrl);
   toast('ok', 'Project saved', entry.slug + ' · ' + state.config.projectsFile, result.commitUrl);
 }
 
-async function deleteProject(project: ProjectMeta): Promise<void> {
+/**
+ * Delete a project only after reading fresh remote counts and asking for an
+ * explicit, typed confirmation that lists everything inside the folder
+ * (pages, images and any other files) that will be removed in one commit.
+ */
+async function runDeleteProject(
+  project: ProjectMeta,
+  handle: DialogHandle,
+  remove: HTMLButtonElement,
+  opError: OpErrorBox
+): Promise<void> {
   const client = requireClient();
-  const dir = state.config.contentRoot + '/' + project.slug;
-  const doomed = await walkPages(dir, 2);
-  const payload = projectFileContent(projectEntries().filter((item) => item.slug !== project.slug));
-  const expectedShas: Record<string, string | null> = { [state.config.projectsFile]: state.projectsSha };
-  for (const entry of doomed) expectedShas[entry.path] = entry.sha || null;
-  const result = await client.commitFiles({
-    message: 'docs: remove project ' + project.slug,
-    files: [{ path: state.config.projectsFile, content: payload }],
-    deletions: doomed.map((entry) => entry.path),
-    expectedShas,
+  const isCurrent = state.project?.slug === project.slug;
+  if (isCurrent && !(await guardDirty())) return;
+  opError.clear();
+  const originalLabel = remove.textContent ?? 'Delete project';
+  remove.disabled = true;
+  remove.textContent = 'Checking GitHub…';
+  let prepared;
+  try {
+    prepared = await prepareProjectDeletion(client, projectOpsConfig(), project.slug);
+  } catch (err) {
+    remove.disabled = false;
+    remove.textContent = originalLabel;
+    opError.show(err, () => {
+      handle.close();
+      void loadProjects();
+    });
+    return;
+  }
+  const fileParts = [plural(prepared.pages, 'page')];
+  if (prepared.images) fileParts.push(plural(prepared.images, 'image'));
+  if (prepared.others) fileParts.push(plural(prepared.others, 'other file'));
+  const confirmed = await confirmDialog({
+    title: 'Delete project and all of its files?',
+    message:
+      'Delete “' +
+      project.name +
+      '” (' +
+      project.slug +
+      ') from GitHub? This removes ' +
+      fileParts.join(', ') +
+      ' in ' +
+      prepared.directory +
+      '/ plus its entry in ' +
+      state.config.projectsFile +
+      ', all in one commit.',
+    detail:
+      'Every file inside the project folder is deleted — pages, images and any other files — not only the pages listed in the console. This cannot be undone from the console. The public site rebuilds without the project only after the next GitHub Pages rebuild finishes.',
+    confirmLabel: 'Delete project and files',
+    danger: true,
+    requireText: {
+      label: 'Type “' + project.slug + '” to confirm',
+      expected: project.slug,
+      placeholder: project.slug,
+    },
   });
-  state.projectsSha = (await readTextStable(state.config.projectsFile, payload))?.sha ?? state.projectsSha;
-  state.projects = state.projects.filter((item) => item.slug !== project.slug);
-  state.project = null;
-  state.page = null;
-  state.pages = [];
-  state.rail = 'projects';
-  state.filter = '';
-  openSequence += 1;
-  state.pending.clear();
-  state.imageCache.clear();
-  state.imageDirCache.clear();
-  destroyRuntime();
-  closeMetadataPanel();
-  renderRail();
-  renderWorkspaceEmpty(
-    'Project deleted',
-    project.name + ' and ' + plural(doomed.length, 'page') + ' were removed in one commit.',
-    []
-  );
-  setStatus('ok', 'Deleted ' + project.slug + '. The site rebuilds in about a minute.', result.commitUrl);
-  toast('ok', 'Project deleted', project.slug + ' · ' + plural(doomed.length, 'page') + ' deleted.', result.commitUrl);
+  if (!confirmed) {
+    remove.disabled = false;
+    remove.textContent = originalLabel;
+    return;
+  }
+  setDialogBusy(handle, true);
+  remove.textContent = 'Deleting…';
+  try {
+    const deleted = await deleteProjectTree(client, projectOpsConfig(), project.slug);
+    handle.close();
+    state.projectsSha =
+      (await readTextStable(state.config.projectsFile, deleted.projectsContent))?.sha ?? state.projectsSha;
+    state.projects = state.projects.filter((item) => item.slug !== project.slug);
+    state.project = null;
+    state.page = null;
+    state.pages = [];
+    state.rail = 'projects';
+    state.filter = '';
+    openSequence += 1;
+    state.pending.clear();
+    state.imageCache.clear();
+    state.imageDirCache.clear();
+    resetProjectViewState();
+    destroyRuntime();
+    closeMetadataPanel();
+    const removedParts = [plural(deleted.pages, 'page')];
+    if (deleted.images) removedParts.push(plural(deleted.images, 'image'));
+    if (deleted.others) removedParts.push(plural(deleted.others, 'other file'));
+    const summary = removedParts.join(', ');
+    renderRail();
+    renderWorkspaceEmpty(
+      'Project deleted',
+      project.name +
+        ' was removed: ' +
+        summary +
+        ' deleted in one commit. The site rebuilds without it only after the next GitHub Pages rebuild finishes.',
+      [
+        h('button', {
+          class: 'ad-btn small',
+          type: 'button',
+          text: 'Open dashboard',
+          onclick: () => {
+            void openDashboard();
+          },
+        }),
+      ]
+    );
+    setStatus(
+      'ok',
+      'Deleted ' + project.slug + ' (' + summary + '). The site updates after the next GitHub Pages rebuild.',
+      deleted.result.commitUrl
+    );
+    toast(
+      'ok',
+      'Project deleted',
+      project.slug + ' · ' + summary + ' removed in one commit.',
+      deleted.result.commitUrl
+    );
+  } catch (err) {
+    setDialogBusy(handle, false);
+    remove.disabled = false;
+    remove.textContent = originalLabel;
+    opError.show(err, () => {
+      handle.close();
+      void loadProjects();
+    });
+  }
 }
 
 let editorUi: EditorUi | null = null;
@@ -2159,22 +4059,6 @@ function resolveImage(src: string): string {
   return url;
 }
 
-function pageDirectory(path: string): string {
-  const index = path.lastIndexOf('/');
-  return index < 0 ? '' : path.slice(0, index);
-}
-
-function imageStem(name: string): string {
-  const base = name.replace(/\.[^.]+$/, '');
-  const clean = base
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/[-_.]{2,}/g, '-')
-    .replace(/^[-_.]+|[-_.]+$/g, '')
-    .slice(0, 48);
-  return clean || 'image';
-}
-
 function readFileBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -2203,28 +4087,23 @@ async function imageDirectoryNames(dir: string): Promise<Set<string>> {
 async function uploadImage(file: File, details: ImageUploadDetails): Promise<DocumentImage | null> {
   const page = state.page;
   if (!page) throw new Error('Open a page before uploading an image.');
+  const problem = validateImageFile(file);
+  if (problem) throw new Error(problem);
   const mime = (file.type || '').toLowerCase();
-  const extension = IMAGE_EXTENSIONS[mime];
-  if (!extension) throw new Error('Use a PNG, JPEG, WebP, GIF or AVIF image.');
-  if (file.size > MAX_IMAGE_BYTES) {
-    throw new Error('That image is ' + formatBytes(file.size) + '; the limit is ' + formatBytes(MAX_IMAGE_BYTES) + '.');
-  }
+  if (!imageExtensionForMime(mime)) throw new Error('Use a PNG, JPEG, WebP, GIF or AVIF image.');
   const base64 = await readFileBase64(file);
   if (state.page !== page) throw new Error('The open page changed while the image was uploading. Try again.');
-  const dir = pageDirectory(page.path) + '/images';
+  // Assets live beside the page: <page folder>/images/. The pending src is the
+  // relative path from the page to that folder, matching what gets serialized.
+  const dir = assetDirectoryForPage(page.path);
   const existing = await imageDirectoryNames(dir);
   if (state.page !== page) throw new Error('The open page changed while the image was uploading. Try again.');
-  const used = new Set(existing);
+  const used = new Set<string>(existing);
   for (const pending of state.pending.values()) used.add(pending.repoPath.slice(pending.repoPath.lastIndexOf('/') + 1));
-  const stem = imageStem(file.name || 'image');
-  let name = stem + '.' + extension;
-  let counter = 2;
-  while (used.has(name)) {
-    name = stem + '-' + counter + '.' + extension;
-    counter += 1;
-  }
+  const resolved = resolveAssetFileName(used, file.name || 'image', mime);
+  const name = resolved.name;
   const repoPath = dir + '/' + name;
-  const src = './images/' + name;
+  const src = assetSrcForPage(page.path, repoPath);
   state.pending.set(src, {
     src,
     repoPath,
@@ -2664,6 +4543,7 @@ async function openDashboard(): Promise<void> {
   state.pending.clear();
   state.imageCache.clear();
   state.imageDirCache.clear();
+  resetProjectViewState();
   setRailOpen(false);
   renderRail();
   const sequence = ++openSequence;
@@ -2708,6 +4588,9 @@ async function openPage(
     };
     state.pending.clear();
     state.imageCache.clear();
+    state.projectView = 'pages';
+    state.assetsSeq += 1;
+    state.assetsLoading = false;
     if (!state.pages.some((entry) => entry.path === path)) {
       state.pages.push({ path, name: path.split('/').pop() ?? path, sha: sha ?? '' });
       state.pages.sort(byPath);
@@ -2815,6 +4698,36 @@ function renderEditorWorkspace(): void {
     'data-testid': 'source-button',
     onclick: () => openSourceDialog(),
   });
+  const move = h('button', {
+    class: 'ad-btn ghost small',
+    type: 'button',
+    text: 'Move',
+    'data-testid': 'page-move',
+    title: 'Rename or move this page',
+    onclick: () => {
+      if (pageReadyForOperation()) openMoveDialog([page.path]);
+    },
+  });
+  const duplicate = h('button', {
+    class: 'ad-btn ghost small',
+    type: 'button',
+    text: 'Duplicate',
+    'data-testid': 'page-duplicate',
+    title: 'Duplicate this page',
+    onclick: () => {
+      if (pageReadyForOperation()) openDuplicateDialog([page.path]);
+    },
+  });
+  const remove = h('button', {
+    class: 'ad-btn ghost small',
+    type: 'button',
+    text: 'Delete',
+    'data-testid': 'page-delete',
+    title: 'Delete this page',
+    onclick: () => {
+      if (pageReadyForOperation()) openDeleteDialog([page.path]);
+    },
+  });
   const save = h('button', {
     class: 'ad-btn primary small',
     type: 'button',
@@ -2830,7 +4743,18 @@ function renderEditorWorkspace(): void {
     { class: 'ad-page-head' },
     h('div', { class: 'ad-page-meta-row' }, pathLabel, badge, liveLink),
     title,
-    h('div', { class: 'ad-page-tools' }, segment, h('span', { class: 'ad-spacer' }), details, source, save)
+    h(
+      'div',
+      { class: 'ad-page-tools' },
+      segment,
+      h('span', { class: 'ad-spacer' }),
+      move,
+      duplicate,
+      remove,
+      details,
+      source,
+      save
+    )
   );
 
   const toolbar = h('div', { class: 'ad-toolbar' });
@@ -2927,7 +4851,8 @@ function slugFromTitle(title: string): string {
 }
 
 function openNewPageDialog(): void {
-  if (!state.project) {
+  const project = state.project;
+  if (!project) {
     toast('warn', 'Pick a project first', 'New pages are created inside a project.');
     return;
   }
@@ -2972,7 +4897,13 @@ function openNewPageDialog(): void {
       { class: 'ad-field full' },
       h('span', { text: 'File path' }),
       pathInput,
-      h('span', { class: 'ad-hint', text: 'Relative to ' + state.project.slug + '/. .mdx is added automatically.' })
+      h('span', {
+        class: 'ad-hint',
+        text:
+          'Relative to ' +
+          project.slug +
+          '/. .mdx is added automatically. The page is committed when you save it, and appears on the live site only after the next GitHub Pages rebuild finishes.',
+      })
     ),
     h('label', { class: 'ad-field full' }, h('span', { text: 'Description' }), description),
     error
@@ -2992,38 +4923,22 @@ function openNewPageDialog(): void {
   footer.style.width = '100%';
   footer.append(h('span', { class: 'ad-spacer' }), cancel, create);
 
-  const handle = openDialog({ title: 'New page', subtitle: state.project.name, body, footer, dialogClass: 'ad-new-page-dialog' });
+  const handle = openDialog({ title: 'New page', subtitle: project.name, body, footer, dialogClass: 'ad-new-page-dialog' });
 
   create.addEventListener('click', () => {
     void (async () => {
       error.textContent = '';
       const pageTitle = titleInput.value.trim();
-      let rel = pathInput.value.trim().replace(/^\/+/, '');
       if (!pageTitle) {
         error.textContent = 'A page needs a title.';
         return;
       }
-      if (!rel) rel = slugFromTitle(pageTitle);
-      rel = rel.toLowerCase();
-      if (/\.md$/.test(rel)) {
-        error.textContent = 'Only .mdx pages are supported.';
+      const normalized = normalizePageRelPath(pathInput.value.trim() || slugFromTitle(pageTitle));
+      if (!normalized.ok) {
+        error.textContent = normalized.error;
         return;
       }
-      if (!/\.mdx$/.test(rel)) rel += '.mdx';
-      const segments = rel.split('/').filter(Boolean);
-      if (!segments.length || segments.some((segment) => !PATH_SEGMENT_RE.test(segment) || segment === '.' || segment === '..')) {
-        error.textContent = 'Use a path such as guides/saving.mdx (letters, numbers, dots, dashes and underscores).';
-        return;
-      }
-      if (segments.includes('images')) {
-        error.textContent = 'images/ is reserved for uploaded images.';
-        return;
-      }
-      const fullPath = projectBase() + rel;
-      if (state.pages.some((entry) => entry.path === fullPath)) {
-        error.textContent = 'A page already exists at that path.';
-        return;
-      }
+      const fullPath = pagePathInProject(state.config.contentRoot, project.slug, normalized.rel);
       const frontmatter = createFrontmatter({
         title: pageTitle,
         description: description.value.trim(),
@@ -3032,20 +4947,31 @@ function openNewPageDialog(): void {
       });
       const raw = joinPage(frontmatter, '', { eol: 'lf', bom: false });
       handle.setBusy(true);
-      create.textContent = 'Creating…';
+      create.textContent = 'Checking GitHub…';
+      const reset = (): void => {
+        handle.setBusy(false);
+        create.textContent = 'Create page';
+      };
       try {
-        // The local list can be stale; check GitHub before opening an editor for
-        // a path that already exists there.
-        const existing = await requireClient().readText(fullPath);
+        const client = requireClient();
+        // The local list can be stale: check the candidate path and route
+        // against a fresh remote page listing before opening the editor.
+        const fresh = await listContentPages(client, state.config.contentRoot);
+        const collision = findPageCollision(fresh, fullPath, state.config.contentRoot);
+        if (collision) {
+          reset();
+          error.textContent = collision;
+          return;
+        }
+        const existing = await client.readText(fullPath);
         if (existing) {
-          handle.setBusy(false);
-          create.textContent = 'Create page';
-          error.textContent = 'A page already exists at that path on GitHub.';
+          reset();
+          error.textContent =
+            'A file already exists at ' + pageDisplayPath(fullPath, state.config.contentRoot) + ' on GitHub.';
           return;
         }
       } catch (err) {
-        handle.setBusy(false);
-        create.textContent = 'Create page';
+        reset();
         error.textContent = formatError(err);
         return;
       }
@@ -3408,28 +5334,15 @@ function closeMetadataPanel(): void {
 
 /* ---------------------------------------------------------------- links */
 
-function relativePageHref(fromPath: string, toPath: string): string {
-  const fromRel = pageDisplayPath(fromPath, state.config.contentRoot);
-  const toRel = pageDisplayPath(toPath, state.config.contentRoot);
-  const fromDir = fromRel.split('/').filter(Boolean).slice(0, -1);
-  const toSegments = toRel.split('/').filter(Boolean);
-  let common = 0;
-  while (common < fromDir.length && common < toSegments.length - 1 && fromDir[common] === toSegments[common]) common += 1;
-  const up = fromDir.length - common;
-  let target = toSegments.slice(common).join('/');
-  target = target.replace(/\.mdx?$/i, '');
-  if (target === 'index') target = '';
-  else if (target.endsWith('/index')) target = target.slice(0, -'/index'.length);
-  if (target && !target.endsWith('/')) target += '/';
-  return (up ? '../'.repeat(up) : './') + target;
-}
-
 function buildInternalLinks(): EditorPageLink[] {
   const page = state.page;
   if (!page) return [];
   return state.pages
     .filter((entry) => entry.path !== page.path)
-    .map((entry) => ({ label: pageLabel(entry.path), href: relativePageHref(page.path, entry.path) }));
+    .map((entry) => ({
+      label: pageLabel(entry.path),
+      href: relativePageHref(page.path, entry.path, state.config.contentRoot),
+    }));
 }
 
 /* --------------------------------------------------------------- review */
@@ -3583,6 +5496,7 @@ function openReview(): void {
     dialogClass: 'ad-review-dialog',
   });
 
+  let reloadButton: HTMLButtonElement | null = null;
   commit.addEventListener('click', () => {
     void (async () => {
       if (errorIssues.length || handle.dialog.classList.contains('is-busy')) return;
@@ -3607,9 +5521,35 @@ function openReview(): void {
         status.className = 'ad-review-status is-error';
         status.textContent = formatError(err);
         setStatus('err', 'Save failed: ' + formatError(err));
+        if (isConflictError(err) && !reloadButton) {
+          reloadButton = h('button', {
+            class: 'ad-btn small',
+            type: 'button',
+            text: 'Reload from GitHub',
+            'data-testid': 'review-reload',
+            onclick: () => {
+              handle.close();
+              void reloadPageFromGitHub(page.path);
+            },
+          });
+          footer.insertBefore(reloadButton, commit);
+        }
       }
     })();
   });
+}
+
+/** Discard local edits for a conflicted review and open the latest remote file. */
+async function reloadPageFromGitHub(path: string): Promise<void> {
+  destroyRuntime();
+  closeMetadataPanel();
+  state.page = null;
+  state.pending.clear();
+  state.imageCache.clear();
+  await openPage(path);
+  if (state.page && state.page.path === path) {
+    toast('ok', 'Reloaded from GitHub', 'The latest committed version is open; the unsaved edits from the conflicted save were discarded.');
+  }
 }
 
 interface CommitPlan {
@@ -3653,6 +5593,7 @@ async function commitPage(plan: CommitPlan): Promise<void> {
     }
     if (state.page !== page) return;
     const editedDuringSave = page.revision !== plan.revision;
+    const wasNew = page.isNew;
     page.sha = fresh.sha;
     page.isNew = false;
     const entry = state.pages.find((item) => item.path === page.path);
@@ -3681,11 +5622,21 @@ async function commitPage(plan: CommitPlan): Promise<void> {
       page.dirty = false;
       page.revision = 0;
       if (editorUi) editorUi.title.value = page.meta.title;
-      setStatus('ok', 'Committed ' + pageDisplayPath(page.path, state.config.contentRoot) + '.', result.commitUrl);
+      setStatus(
+        'ok',
+        'Committed ' +
+          pageDisplayPath(page.path, state.config.contentRoot) +
+          '.' +
+          (wasNew ? ' The new page appears on the live site only after the next GitHub Pages rebuild.' : ''),
+        result.commitUrl
+      );
       toast(
         'ok',
         'Saved to GitHub',
-        plural(files.length, 'file') + ' in one commit: ' + result.commitSha.slice(0, 7),
+        plural(files.length, 'file') +
+          ' in one commit: ' +
+          result.commitSha.slice(0, 7) +
+          (wasNew ? '. New pages appear on the live site only after the next Pages rebuild.' : ''),
         result.commitUrl
       );
     }

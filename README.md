@@ -58,12 +58,26 @@ project and page, edit with the toolbar, and use **Save** to review and commit. 
 Markdown/MDX; images uploaded from the editor are committed under the page's `images/`
 directory.
 
+The **page explorer** is a hierarchical, searchable, sortable project tree. Pages can be
+selected (checkbox, Space or Shift+Arrow) and moved, duplicated or deleted in bulk, each
+operation re-reading a fresh remote page tree and committing as one commit with
+`expectedShas` for every touched file. Rename/move asks before rewriting internal links
+and leaves them untouched when declined. An **asset manager** lists the project's (or the
+whole site's) repository images with their page references, uploads with deterministic
+collision names (`name-2.ext`), replaces in place when the format matches, and blocks
+deleting an image that any page still references. Conflicts offer a reload action and
+never claim success.
+
 The **Dashboard** shows totals and content-health checks computed from the repository files
 plus recent commits from the GitHub API, with the time of the snapshot and links to the
 live site and workflow runs. It does not read Actions or deployment status (that needs
 `Actions: read`, which the console does not request), so publishing is described as an
-Astro + Starlight rebuild rather than reported as a deploy state. The `/admin/` page is
-`noindex`, excluded from the sitemap and disallowed in `public/robots.txt`.
+Astro + Starlight rebuild rather than reported as a deploy state. Because the site is a
+static Astro + Starlight Pages build, created, moved, duplicated or deleted pages and
+changed images are committed to GitHub straight away but appear on the live site only
+after the next Pages rebuild finishes; the console says so in its operation results and
+does not pretend to know when that build has completed. The `/admin/` page is `noindex`,
+excluded from the sitemap and disallowed in `public/robots.txt`.
 
 The editor is described in [docs/EDITOR.md](docs/EDITOR.md): conversion rules, raw-MDX
 handling, save workflow, security limits and known limitations.
@@ -88,9 +102,10 @@ src/data/                     project list and accent presets
 src/lib/projects.ts           data merged with the content folders
 src/lib/project-meta.ts       accent colour validation and fallbacks
 src/lib/dashboard.ts          pure dashboard totals and content-health model
+src/lib/console/              path policy, link rewriting and transactional page/asset operations
 src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview, URL policy
 src/pages/admin.astro         console shell (noindex, CSP, runtime config)
-src/scripts/admin.ts          console data, dashboard, save workflow
+src/scripts/admin.ts          console shell, explorer, asset manager, dashboard and save workflow
 src/scripts/editor/           Tiptap editor runtime and toolbar
 src/styles/tokens.css         palette and fonts for both themes
 src/styles/theme.css          site styling, imported by Starlight

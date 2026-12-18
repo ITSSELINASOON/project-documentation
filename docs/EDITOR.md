@@ -101,7 +101,7 @@ images and any changed project data go into **one** commit through
 verified first, so a file changed elsewhere produces a conflict instead of silently
 overwriting someone else's edit.
 
-Uploaded images are stored next to the page:
+Images uploaded from the editor are stored next to the page:
 
 ```text
 src/content/docs/<project>/<section>/images/<name>.<ext>
@@ -117,7 +117,132 @@ dialog remembers the page and SHA it opened; applying stale source or discarding
 source edits is guarded. The review step revalidates the serialized page, checks the
 revision, and requires the reloaded GitHub contents to match what was just written; if
 someone edited the file in the meantime, the local edit is kept and the conflict is
-reported instead of claiming success.
+reported instead of claiming success. A conflict in the review dialog also offers a
+**Reload from GitHub** action that discards the stale review and reopens the latest file.
+
+## Page explorer and operations
+
+The project rail is a hierarchical project -> folder -> page explorer. It supports
+search (path or label), three sort orders (folders first, flat file path, flat title),
+collapsible folders and multi-selection with a bulk action bar. Keyboard navigation:
+Up/Down move focus between visible pages, Home/End jump to the ends, Enter opens the
+focused page, Space toggles its selection and Shift+Up/Down extends the selection from
+the anchor. On narrow screens the rail is the existing responsive drawer. The pure
+rules live in `src/lib/console/page-paths.ts`; page operations and link rewriting live
+in `src/lib/console/page-ops.ts`, `src/lib/console/link-rewrite.ts` and the shared route
+helpers in `src/lib/editor/routes.ts`.
+
+Path rules: a page path is relative to its project folder, lowercase, uses forward
+slashes, ends in `.mdx` (`.md` and other Markdown extensions are rejected rather than
+renamed), may not contain `.`/`..` segments or an `images` folder, and may not use a
+reserved site route (`admin`, `_astro`, `pagefind`, `assets`, `images`, `mark`, `404`)
+as its first segment or as a project slug. New-page paths are checked against a fresh
+remote page listing before the editor opens, so a file or route collision that only
+exists upstream is reported instead of overwritten.
+
+Every page operation reads fresh GitHub state, validates the whole request, and commits
+all of its changes as **one** commit with an `expectedShas` entry for every touched path
+(and `null` for new files). Operations live in `src/lib/console/page-ops.ts` and are
+unit-tested against the in-memory fake GitHub API:
+
+- **Create** opens the editor with a new `.mdx` file; nothing is written until Save.
+- **Rename/move** (single path, or a bulk destination folder that keeps each file name)
+  validates destinations against a fresh remote tree, then builds a link-rewrite plan.
+  If the plan would change anything, the dialog lists every affected page and asks for
+  explicit confirmation: **Move and rewrite links** writes the move and rewritten pages
+  together; **Move without rewriting** moves only and warns that links were left
+  untouched. Links are resolved with the same route helpers as the dashboard, so only
+  links that really point at a moved page (or live on a moved page) change. Relative
+  links and standalone image blocks on moved pages are updated too; links inside
+  preserved raw MDX/HTML blocks are never edited and are listed as warnings when they
+  appear to target a moved page. Changing a link mark changes the block fingerprint, so
+  only that block is regenerated; untouched blocks and unknown frontmatter keys keep
+  their exact source.
+- **Duplicate** (one or many, each with an editable project-relative target path) copies
+  pages from fresh remote text and one commit. Relative links and images inside a copy
+  in a different folder are rewritten to point back at the original targets; a
+  same-folder copy stays byte-for-byte identical. Frontmatter is preserved.
+- **Delete** (single or bulk) deletes the selected `.mdx` files in one commit after a
+  fresh SHA read; a concurrent edit makes the delete conflict instead of removing a
+  version the user never saw.
+- **Project deletion** first reads fresh remote state and lists what is actually inside
+  the folder. Its confirmation dialog is an explicit, typed warning stating the counts of
+  pages, images and any other files in `<contentRoot>/<slug>/`, that every file in the
+  folder is removed together with the project's entry in `projects.json` in one commit,
+  and that it cannot be undone from the console. Other entries and unknown fields in
+  `projects.json` are preserved; malformed JSON stops the delete instead of being
+  overwritten. Destructive controls require the project slug to be typed.
+
+Every operation result names the commit and states that the public site updates only
+after the next GitHub Pages rebuild finishes. Moving or duplicating pages stays within
+one project folder.
+
+## Assets
+
+Assets are repository files, not a separate store or URL scheme. They live in an
+`images/` folder next to the pages that use them and are referenced with relative
+Markdown paths:
+
+```text
+src/content/docs/<project>/images/<name>.<ext>          project-shared (asset manager default)
+src/content/docs/<project>/<section>/images/<name>.<ext> section assets beside its pages
+```
+
+This convention was chosen per project/page rather than as content-addressed storage
+because Astro's image pipeline resolves relative image imports next to the content that
+references them, relative paths keep working in raw Markdown, the editor preview and the
+built site, and no second asset URL scheme or manifest has to be kept in sync. The
+asset manager's default upload folder is the project-shared `<project>/images/`
+directory; its folder selector also offers each section's `images/` folder (including
+folders that do not exist yet, which are created by the first upload). The editor's
+insert/paste upload keeps staging images in `<page folder>/images/` so they travel with
+the page and enter the same pending-image review flow.
+
+`collectAssetInventory`, `uploadAssets`, `replaceAsset` and `deleteAsset` in
+`src/lib/console/asset-ops.ts` implement the manager:
+
+- **Inventory** walks `images/` folders in the selected scope (the open project, or all
+  projects from the site-home view) and reads every content page to build a reference
+  index. References are found from parsed image nodes and from raw Markdown/HTML `src`
+  candidates, so an image inside a preserved raw block still counts. A failed directory
+  listing is shown as an error state with **Try again**, never as an empty library; the
+  editor's insert-image directory cache likewise only stores successful listings.
+- **Upload** validates raster files (PNG, JPEG, WebP, GIF, AVIF; max 8 MB), lists the
+  target folder fresh, and chooses deterministic names: `name.ext`, then `name-2.ext`,
+  `name-3.ext`, and so on, also avoiding collisions inside the same batch. Existing
+  files are never overwritten; new files are committed with `expectedShas: null` in one
+  commit and the result lists the actual names chosen.
+- **Replace** reuses the same repository path (and therefore every existing page
+  reference) in one commit. The replacement must be a valid raster image whose MIME type
+  matches the existing file extension; the fresh directory SHA guards against losing a
+  concurrent replacement.
+- **Delete** lists the folder fresh for the expected SHA and scans fresh page text first.
+  If any page still references the image, deletion is refused with a validation error
+  naming the referencing pages and nothing is written; otherwise the file is removed in
+  one commit. Each card also shows its page references and a relative Markdown snippet
+  for reusing the image from a page.
+
+## Conflicts and static rebuilds
+
+All console mutations follow the same transactional pattern: re-read the remote state
+the plan depends on, validate the complete payload, then perform one commit through the
+Git Data API with `expectedShas` for every file that is created, updated or deleted.
+Before writing, `commitFiles` verifies each expected SHA against the current remote
+blob; a mismatch, an upstream conflict or a file that vanished raises a conflict before
+any blob, tree or ref is changed. Operation dialogs show the error inline, and conflict
+errors add a **Reload from GitHub** action that clears stale selection and reloads the
+explorer or asset inventory so the user can retry against current data. Delete and
+project-delete failures after their confirmation dialog use an error dialog with the
+same reload action. Nothing from a failed attempt is presented as saved.
+
+The console talks to a static Astro + Starlight site published on GitHub Pages. A
+commit updates GitHub immediately, but created, moved, duplicated or deleted pages and
+uploaded, replaced or deleted images become visible on the public site only after the
+Pages workflow rebuilds and deploys from the branch. The console does not read Actions
+or deployment status (its token intentionally has no workflow permissions), so it
+reports the commit and clearly explains the rebuild delay in operation results, dialog
+copy and the project workspace's **Static site publishing** note; it never claims the
+live site has already changed.
 
 ## Security
 
@@ -199,13 +324,27 @@ conversion round-trips (every page in `src/content/docs` byte-for-byte), edited-
 serialization, frontmatter preservation, raw MDX, CRLF pages, tables, images, callouts,
 malformed input, the GitHub client and fake API (including commit history queries),
 shared URL link/image policy, accent validation, the preview renderer and the dashboard
-model/health checks.
+model/health checks. `tests/console-paths.test.ts`, `tests/console-assets.test.ts`,
+`tests/console-link-rewrite.test.ts`, `tests/console-ops.test.ts` and
+`tests/console-asset-ops.test.ts` cover slug/path validation, reserved routes and
+collisions, image validation and reference scanning, link-rewrite planning, and every
+transactional page/asset mutation against the fake GitHub API: expected-SHA conflicts
+(including held GETs), move with and without link rewriting, duplicate collision and
+target rewriting, delete, project-tree deletion preserving unknown `projects.json`
+fields, deterministic upload names, replace format/SHA guards, referenced-image delete
+blocking, and failed directory listings not being cached as empty.
 
 `pnpm test:e2e` starts (or reuses) the Astro dev server, drives a locally installed
 Chrome/Edge through CDP and intercepts `api.github.com` with an in-memory repository.
 It exercises connecting, the dashboard (counts, commits, provenance, loading, error,
 retry and post-edit refresh), editing, image upload, preview, review/commit, new page
-and source dialog, and fails on browser console/runtime errors. Environment overrides:
+and source dialog, then the explorer (hierarchy, search, sort, collapsible folders,
+keyboard focus and selection), the asset manager (inventory with references, blocked
+delete of a referenced image, listing error and retry, collision-suffixed upload,
+replace, delete of an unreferenced image), duplicate collision and conflict reload,
+rename/move with link-rewrite confirmation, decline and acceptance, bulk delete with
+conflict recovery, and a project creation/deletion showing the explicit warning. It
+fails on browser console/runtime errors. Environment overrides:
 `E2E_BROWSER` (browser executable), `E2E_ORIGIN` (use an existing server instead of
 starting one), `E2E_SHOTS` (screenshot directory; defaults to `../_ref/e2e`).
 
@@ -227,6 +366,16 @@ require adding `typescript` and `@astrojs/check` dev dependencies.
 - Draft status is not a Starlight feature; use **Hide from sidebar** (`sidebar.hidden`).
 - Image upload is limited to raster formats; SVG is rejected because it can carry
   script content.
+- Rename/move link rewriting covers Markdown links and standalone image blocks in page
+  bodies. Links inside preserved raw MDX/HTML blocks are reported as warnings and left
+  alone, and frontmatter references such as `hero.image` are not rewritten.
+- Moves and duplicates stay inside one project folder; site-home root pages are opened
+  and edited normally but are not offered the bulk move/duplicate/delete actions.
+- The asset manager commits uploads, replacements and deletions straight away rather
+  than through the page review dialog; destructive deletes still ask for confirmation,
+  and referenced images are refused.
+- Static Pages builds take time: a committed page or image change is not live until the
+  next rebuild finishes, and the console cannot observe when that happens.
 - A real commit still requires a user-supplied token and network access to GitHub; the
   automated browser test uses a mocked API.
 - The dashboard shows a point-in-time snapshot; it does not poll and does not show
