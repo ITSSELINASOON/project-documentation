@@ -149,7 +149,7 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 }
 
 export async function render(host: HTMLElement, ctx: StudioContext): Promise<void> {
-  host.replaceChildren(loadingState('Loading repository snapshot for health analysis…', 'health-loading'));
+  host.replaceChildren(loadingState('Loading repository snapshot for health analysis…', 'health-loading', 'overview'));
 
   let snapshot;
   try {
@@ -165,7 +165,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
   // Paint the analysing state before the synchronous, possibly heavy pure computations.
   host.replaceChildren(
-    loadingState('Running health checks, consistency checks and building the document graph…', 'health-analyzing')
+    loadingState('Running health checks, consistency checks and building the document graph…', 'health-analyzing', 'overview')
   );
   await new Promise<void>((resolve) => {
     setTimeout(resolve, 0);

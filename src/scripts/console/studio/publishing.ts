@@ -1228,7 +1228,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     function fillRunDetail(hostEl: HTMLElement, run: WorkflowRunInfo): void {
       const cached = jobsCache.get(run.id);
       if (!cached || cached.status === 'loading') {
-        hostEl.replaceChildren(loadingState('Loading jobs for run #' + run.runNumber + '…', 'workflow-jobs-loading'));
+        hostEl.replaceChildren(loadingState('Loading jobs for run #' + run.runNumber + '…', 'workflow-jobs-loading', 'list'));
         if (!cached) {
           void loadJobs(run.id).then(() => {
             if (hostEl.isConnected) fillRunDetail(hostEl, run);

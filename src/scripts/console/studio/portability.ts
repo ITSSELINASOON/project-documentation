@@ -215,7 +215,7 @@ function stripCommonRoot(files: ImportInputFile[]): ImportInputFile[] {
 /* ------------------------------------------------------------------- render */
 
 export async function render(host: HTMLElement, ctx: StudioContext): Promise<void> {
-  host.replaceChildren(loadingState('Loading import/export tools…', 'portability-loading'));
+  host.replaceChildren(loadingState('Loading import/export tools…', 'portability-loading', 'cards'));
 
   let loaded: PortabilityData;
   try {

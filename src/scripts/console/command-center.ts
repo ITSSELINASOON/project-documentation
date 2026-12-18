@@ -5,6 +5,7 @@
  * palette never bypasses the console's permission or navigation guards.
  */
 import { el } from '../editor/dom.ts';
+import { skeletonState } from './skeleton.ts';
 import type { CommandItem, SearchDoc, SearchFilters, SearchResult } from '../../lib/cms/models.ts';
 
 export interface CommandCenterSearchOptions {
@@ -250,7 +251,7 @@ export function openCommandCenter(options: CommandCenterOptions): PaletteControl
   const renderSearch = (loading = false): void => {
     const term = input.value.trim();
     if (loading) {
-      list.replaceChildren(el('div', { class: 'ad-palette-empty', 'data-testid': 'global-search-loading', text: 'Searching the repository index…' }));
+      list.replaceChildren(skeletonState({ text: 'Searching the repository index…', testid: 'global-search-loading', variant: 'list' }));
       status.textContent = 'Searching…';
       return;
     }

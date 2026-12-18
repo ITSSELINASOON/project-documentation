@@ -679,7 +679,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     metaFormApi = null;
     if (host.isConnected && activeTab === 'meta' && metaEditorHost?.isConnected) {
       metaEditorHost.replaceChildren(
-        loadingState('Reading ' + pageDisplayPath(path, ctx.config.contentRoot) + ' from GitHub…', 'seo-meta-loading')
+        loadingState('Reading ' + pageDisplayPath(path, ctx.config.contentRoot) + ' from GitHub…', 'seo-meta-loading', 'form')
       );
       renderMetaStatus();
     }
@@ -1075,7 +1075,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     }
     if (metaLoading) {
       metaFormApi = null;
-      metaEditorHost.replaceChildren(loadingState('Reading ' + pageDisplayPath(path, ctx.config.contentRoot) + ' from GitHub…', 'seo-meta-loading'));
+      metaEditorHost.replaceChildren(loadingState('Reading ' + pageDisplayPath(path, ctx.config.contentRoot) + ' from GitHub…', 'seo-meta-loading', 'form'));
       return;
     }
     if (metaError) {
@@ -1094,7 +1094,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     }
     if (!metaLoaded || metaLoaded.path !== path) {
       metaFormApi = null;
-      metaEditorHost.replaceChildren(loadingState('Preparing metadata editor…', 'seo-meta-loading'));
+      metaEditorHost.replaceChildren(loadingState('Preparing metadata editor…', 'seo-meta-loading', 'form'));
       return;
     }
     metaEditorHost.replaceChildren(buildMetaForm(metaLoaded));
@@ -1554,7 +1554,8 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       wrap.append(
         loadingState(
           'Loading redirects from ' + CMS_PATHS.redirects + '…',
-          'redirect-loading'
+          'redirect-loading',
+          'table'
         )
       );
       wrap.append(statusHost);
@@ -2450,7 +2451,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       );
     } else if (sitemapState.phase === 'loading') {
       statusHost.append(
-        loadingState('Fetching sitemap and robots.txt from ' + root + '…', 'sitemap-loading')
+        loadingState('Fetching sitemap and robots.txt from ' + root + '…', 'sitemap-loading', 'table')
       );
     } else if (sitemapState.phase === 'error') {
       statusHost.append(

@@ -28,6 +28,7 @@ import { createSourceEditor, type SourceEditorController } from './editor/source
 import { iconSvg } from './editor/icons.ts';
 import { createOutline, type OutlineController } from './console/outline.ts';
 import { createInspector, type InspectorController } from './console/inspector.ts';
+import { skeletonAssetCards, skeletonRows, skeletonState } from './console/skeleton.ts';
 import { openCommandCenter, isCommandCenterOpen } from './console/command-center.ts';
 import { createStudioController, type StudioController } from './console/studio/index.ts';
 import { STUDIO_MODULES, type StudioContext, type StudioModuleId, type StudioSnapshot } from './console/studio/types.ts';
@@ -349,6 +350,8 @@ interface ConsoleState {
   assetsError: string;
   assetsLoading: boolean;
   assetsSeq: number;
+  projectsLoading: boolean;
+  pagesLoading: boolean;
   /* Phase 4 editor workspace state */
   outlineOpen: boolean;
   inspectorOpen: boolean;
@@ -417,6 +420,8 @@ const state: ConsoleState = {
   assetsError: '',
   assetsLoading: false,
   assetsSeq: 0,
+  projectsLoading: false,
+  pagesLoading: false,
   outlineOpen: true,
   inspectorOpen: true,
   availableDraft: null,
@@ -1450,6 +1455,8 @@ async function signOut(): Promise<void> {
   state.site = false;
   state.pages = [];
   state.page = null;
+  state.pagesLoading = false;
+  state.projectsLoading = false;
   state.rail = 'projects';
   state.filter = '';
   state.pending.clear();
@@ -1831,13 +1838,14 @@ async function openStudioModule(
   state.studioFocusPath = options.path ?? null;
   state.studioFocusAsset = options.assetPath ?? null;
   state.rail = 'pages';
+  state.pagesLoading = false;
   setRailOpen(false);
   invalidateRepositoryCaches();
   renderRail();
   const workspace = maybe('workspace');
   if (!workspace) return;
   workspace.replaceChildren(
-    h('div', { class: 'ad-dash-state' }, h('p', { class: 'ad-empty-title', text: 'Opening Documentation Studio…' }))
+    skeletonState({ text: 'Opening Documentation Studio…', testid: 'studio-opening', variant: 'studio' })
   );
   setBusy(true);
   setStatus('idle', 'Opening Studio ' + module + '…');
@@ -2065,12 +2073,10 @@ function renderShell(): void {
   );
   const workspace = h('section', { class: 'ad-workspace', id: 'workspace' });
   app.replaceChildren(h('div', { class: 'ad-shell' }, rail, workspace));
+  state.projectsLoading = true;
+  state.pagesLoading = false;
   renderRail();
-  renderWorkspaceEmpty(
-    'Pick a project',
-    'Choose a project in the rail to edit its pages, or create a new one with New.',
-    [h('button', { class: 'ad-btn small', type: 'button', text: 'New project', onclick: () => openProjectDialog(null) })]
-  );
+  renderDashboardLoading();
 }
 
 function renderWorkspaceEmpty(title: string, text: string, actions: HTMLElement[]): void {
@@ -2087,6 +2093,14 @@ function renderWorkspaceEmpty(title: string, text: string, actions: HTMLElement[
       actions.length ? h('div', { class: 'ad-row' }, ...actions) : null
     )
   );
+}
+
+function renderWorkspaceLoading(text: string, variant: 'editor' | 'home' = 'editor'): void {
+  destroyRuntime();
+  destroyStudio();
+  const workspace = maybe('workspace');
+  if (!workspace) return;
+  workspace.replaceChildren(skeletonState({ text, testid: 'workspace-loading', variant }));
 }
 
 function renderRail(): void {
@@ -2247,10 +2261,23 @@ function renderRail(): void {
   renderPageList();
 }
 
+function railLoading(text: string, rows = 5): HTMLElement {
+  return h(
+    'div',
+    { class: 'ad-rail-skeleton', role: 'status', 'aria-live': 'polite', 'aria-label': text },
+    h('span', { class: 'ad-sr-only', text }),
+    skeletonRows(rows)
+  );
+}
+
 function renderProjectList(): void {
   const box = maybe('rail-list');
   if (!box) return;
   box.replaceChildren();
+  if (state.projectsLoading) {
+    box.append(railLoading('Loading projects…', 5));
+    return;
+  }
   if (!state.projects.length) {
     box.append(h('p', { class: 'ad-rail-empty', text: 'No projects yet. Use New to create the first one.' }));
     return;
@@ -2538,6 +2565,10 @@ function renderPageList(): void {
   box.replaceChildren();
   const focusKey = state.focusKey;
   state.focusKey = null;
+  if (state.pagesLoading) {
+    box.append(railLoading('Loading pages…', 6));
+    return;
+  }
 
   const toolbar = h(
     'div',
@@ -3951,9 +3982,15 @@ function renderAssetsWorkspace(): void {
   if (state.assetsLoading) {
     main = h(
       'div',
-      { class: 'ad-assets-state', 'data-testid': 'assets-loading', role: 'status', 'aria-live': 'polite' },
-      h('p', { class: 'ad-empty-title', text: 'Loading images…' }),
-      h('p', { class: 'ad-empty-text', text: 'Listing images/ folders and reading every page to find references.' })
+      {
+        class: 'ad-asset-grid',
+        'data-testid': 'assets-loading',
+        role: 'status',
+        'aria-live': 'polite',
+        'aria-label': 'Loading images…',
+      },
+      h('span', { class: 'ad-sr-only', text: 'Loading images…' }),
+      ...skeletonAssetCards(6)
     );
   } else if (state.assetsError) {
     main = h(
@@ -4053,6 +4090,8 @@ function projectFileContent(entries: ProjectMeta[]): string {
 async function loadProjects(): Promise<void> {
   const client = clientOrNull();
   if (!client) return;
+  state.projectsLoading = true;
+  if (state.rail === 'projects') renderProjectList();
   setBusy(true);
   setStatus('idle', 'Loading projects…');
   try {
@@ -4120,13 +4159,17 @@ async function loadProjects(): Promise<void> {
         };
       })
       .sort(byProjectOrder);
+    state.projectsLoading = false;
     renderRail();
     const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
     setStatus('ok', plural(state.projects.length, 'project') + ' · ' + plural(total, 'page'));
   } catch (err) {
+    state.projectsLoading = false;
+    if (state.rail === 'projects') renderProjectList();
     setStatus('err', 'Could not load projects: ' + formatError(err));
     toast('err', 'Projects did not load', formatError(err));
   } finally {
+    state.projectsLoading = false;
     setBusy(false);
   }
 }
@@ -4141,6 +4184,8 @@ async function goProjects(): Promise<void> {
   state.rail = 'projects';
   state.page = null;
   state.pages = [];
+  state.pagesLoading = false;
+  state.projectsLoading = false;
   state.filter = '';
   resetProjectViewState();
   setRailOpen(false);
@@ -4168,6 +4213,7 @@ async function openProject(slug: string, seed?: PageEntry[]): Promise<void> {
   state.rail = 'pages';
   state.page = null;
   state.filter = '';
+  state.projectsLoading = false;
   resetProjectViewState();
   state.assetUploadDir = '';
   setRailOpen(false);
@@ -4177,8 +4223,10 @@ async function openProject(slug: string, seed?: PageEntry[]): Promise<void> {
   } else {
     state.pages = [];
   }
+  state.pagesLoading = !seed;
   renderRail();
-  renderWorkspaceEmpty(project.name, seed ? 'Opening the new page…' : 'Choose a page in the rail, or create one.', []);
+  if (seed) renderWorkspaceLoading('Opening the new page…', 'editor');
+  else renderWorkspaceLoading('Loading project pages…', 'home');
   if (!seed) await loadPages();
 }
 
@@ -4199,9 +4247,10 @@ async function openSiteHome(): Promise<void> {
   resetProjectViewState();
   state.assetScope = 'site';
   state.assetUploadDir = '';
+  state.pagesLoading = true;
   setRailOpen(false);
   renderRail();
-  renderWorkspaceEmpty('Site home', 'Loading the site pages…', []);
+  renderWorkspaceLoading('Loading the site pages…', 'editor');
   await loadPages();
   const index = state.pages.find((entry) => entry.path === state.config.contentRoot + '/index.mdx') ?? state.pages[0];
   if (index) {
@@ -4213,8 +4262,14 @@ async function openSiteHome(): Promise<void> {
 
 async function loadPages(): Promise<void> {
   const client = clientOrNull();
-  if (!client) return;
+  if (!client) {
+    state.pagesLoading = false;
+    if (state.rail === 'pages') renderPageList();
+    return;
+  }
   const sequence = openSequence;
+  state.pagesLoading = true;
+  if (state.rail === 'pages') renderPageList();
   setBusy(true);
   setStatus('idle', 'Loading pages…');
   try {
@@ -4241,6 +4296,7 @@ async function loadPages(): Promise<void> {
     invalidateRepositoryCaches();
     pruneSelection();
     if (requestedProject) requestedProject.pages = pages.length;
+    state.pagesLoading = false;
     renderRail();
     if (state.runtime) state.runtime.setInternalLinks(buildInternalLinks());
     setStatus(
@@ -4254,10 +4310,15 @@ async function loadPages(): Promise<void> {
     }
   } catch (err) {
     if (sequence !== openSequence) return;
+    state.pagesLoading = false;
+    if (state.rail === 'pages') renderPageList();
     setStatus('err', 'Could not list pages: ' + formatError(err));
     toast('err', 'Pages did not load', formatError(err));
   } finally {
-    if (sequence === openSequence) setBusy(false);
+    if (sequence === openSequence) {
+      state.pagesLoading = false;
+      setBusy(false);
+    }
   }
 }
 
@@ -5571,12 +5632,7 @@ function renderDashboardLoading(): void {
   const workspace = maybe('workspace');
   if (!workspace) return;
   workspace.replaceChildren(
-    h(
-      'div',
-      { class: 'ad-dash-state', 'data-testid': 'dashboard-loading', role: 'status', 'aria-live': 'polite' },
-      h('p', { class: 'ad-empty-title', text: 'Loading the dashboard…' }),
-      h('p', { class: 'ad-empty-text' }, 'Reading projects, pages and recent commits from GitHub.')
-    )
+    skeletonState({ text: 'Loading the dashboard…', testid: 'dashboard-loading', variant: 'dashboard' })
   );
 }
 
@@ -5912,7 +5968,11 @@ function renderDashboard(model: DashboardModel, loadedAt: Date): void {
   );
 
   const makeAsyncCard = (testid: string, title: string, pillText: string): { card: HTMLElement; body: HTMLElement } => {
-    const body = h('div', { class: 'ad-dash-widget-body' }, h('p', { class: 'ad-dash-card-note', text: 'Loading…' }));
+    const body = h(
+      'div',
+      { class: 'ad-dash-widget-body' },
+      skeletonState({ text: 'Loading ' + title.toLowerCase() + '…', testid: testid + '-loading', variant: 'inline' })
+    );
     const card = h(
       'section',
       { class: 'ad-dash-card', 'data-testid': testid },
@@ -6134,6 +6194,8 @@ async function openDashboard(): Promise<void> {
   state.site = false;
   state.page = null;
   state.pages = [];
+  state.pagesLoading = false;
+  state.projectsLoading = false;
   state.rail = 'projects';
   state.filter = '';
   state.pending.clear();
@@ -6160,6 +6222,7 @@ async function openPage(
   closeMetadataPanel();
   setBusy(true);
   setStatus('idle', 'Opening ' + pageDisplayPath(path, state.config.contentRoot) + '…');
+  if (options.raw === undefined) renderWorkspaceLoading('Opening ' + pageDisplayPath(path, state.config.contentRoot) + '…', 'editor');
   try {
     let raw = options.raw;
     let sha = options.sha ?? null;
@@ -6628,14 +6691,7 @@ function openDraftConflictDialog(initialDraft: LocalDraft, page: OpenPage): void
 
   const showLoading = (message: string): void => {
     showCancelFooter();
-    bodyHost.replaceChildren(
-      h(
-        'div',
-        { class: 'ad-conflict-loading', 'data-testid': 'conflict-loading', role: 'status' },
-        h('span', { class: 'ad-conflict-spinner', 'aria-hidden': 'true' }),
-        h('span', { text: message })
-      )
-    );
+    bodyHost.replaceChildren(skeletonState({ text: message, testid: 'conflict-loading', variant: 'compare' }));
   };
 
   const showLoadError = (message: string): void => {

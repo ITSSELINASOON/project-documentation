@@ -32,7 +32,7 @@ function statCard(value: string, label: string, note: string, testid?: string): 
 }
 
 export async function render(host: HTMLElement, ctx: StudioContext): Promise<void> {
-  host.replaceChildren(loadingState('Loading project overview…'));
+  host.replaceChildren(loadingState('Loading project overview…', 'studio-loading', 'overview'));
   try {
     const snapshot = await ctx.getSnapshot(true);
     let words = 0;
@@ -73,7 +73,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     }
 
     /* ------------------------------------------------ publishing signals */
-    const publishHost = el('div', { class: 'ad-studio-stack', 'data-testid': 'overview-publishing' }, loadingState('Reading deployment status…'));
+    const publishHost = el('div', { class: 'ad-studio-stack', 'data-testid': 'overview-publishing' }, loadingState('Reading deployment status…', 'studio-loading', 'list'));
     void (async () => {
       const [runsResult, deploymentsResult, buildResult] = await Promise.allSettled([
         ctx.client.listWorkflowRuns({ perPage: 5 }),

@@ -8,6 +8,7 @@
  */
 import type { Editor } from '@tiptap/core';
 import { el, field, selectInput, textInput } from './dom.ts';
+import { skeletonLibraryItems } from '../console/skeleton.ts';
 import { CODE_LANGUAGES } from './highlight.ts';
 import { NODE } from '../../lib/editor/types.ts';
 import { parseCodeMeta, updateCodeMeta } from '../../lib/editor/code-meta.ts';
@@ -670,7 +671,8 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
       return;
     }
     if (assetsLoading) {
-      libraryStatus.textContent = 'Loading images from GitHub…';
+      libraryStatus.replaceChildren(el('span', { class: 'ad-sr-only', text: 'Loading images from GitHub…' }));
+      libraryGrid.append(...skeletonLibraryItems(4));
       return;
     }
     const query = librarySearch.value.trim().toLowerCase();
@@ -740,7 +742,9 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
     }
   };
   librarySearch.addEventListener('input', () => renderLibrary());
-  if (options.listAssets) libraryStatus.textContent = 'Loading repository images…';
+  if (options.listAssets) {
+    libraryStatus.replaceChildren(el('span', { class: 'ad-sr-only', text: 'Loading repository images…' }));
+  }
 
   /* --------------------------------------------------------------- tab logic */
   function setTab(tab: ImageTab): void {

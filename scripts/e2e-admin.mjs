@@ -353,6 +353,15 @@ async function main() {
     const release = fake.holdNext((method, url) => method === 'GET' && url.includes('/commits?'));
     await browser.click('[data-testid=dashboard-refresh]');
     await browser.waitFor("document.querySelector('[data-testid=dashboard-loading]')", 'dashboard loading state');
+    await browser.waitFor(
+      "document.querySelectorAll('[data-testid=dashboard-loading] .ad-skeleton-block').length >= 10",
+      'dashboard skeleton blocks rendered'
+    );
+    assert.equal(
+      await browser.evaluate("!!document.querySelector('.ad-conflict-spinner')"),
+      false,
+      'loading states must use skeletons, not a spinner'
+    );
     release();
     await browser.waitFor("document.querySelector('[data-testid=dashboard]')", 'dashboard after refresh');
 
@@ -2262,7 +2271,7 @@ async function main() {
     assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-publishing]')"), 'visible publishing widget remains');
     assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-health]')"), 'visible health widget remains');
     await browser.waitFor("!!document.querySelector('[data-testid=dashboard-reviews]')", 'reviews widget renders async data host');
-    await browser.waitFor("!document.querySelector('[data-testid=dashboard-reviews]')?.innerText.includes('Loading')", 'reviews widget resolved', 15000);
+    await browser.waitFor("!document.querySelector('[data-testid=dashboard-reviews-loading]')", 'reviews widget resolved', 15000);
     await browser.click('[data-testid=dashboard-project][data-slug=voxelworld]');
     await browser.waitFor("!!document.querySelector('[data-testid=project-studio]')", 'project home after dashboard');
     await browser.click('[data-testid=project-studio]');
@@ -2475,7 +2484,20 @@ async function main() {
   });
 
   await step('studio collaboration: advisory roles, review request, comment and activity log', async () => {
+    const releaseCollab = fake.holdNext(
+      (method, url) => method === 'GET' && url.includes('/contents/.docs-cms/activity.json')
+    );
     await browser.click('[data-testid=studio-tab-collaboration]');
+    await browser.waitFor(
+      "document.querySelectorAll('[data-testid=studio-module-collaboration] [data-testid=studio-loading] .ad-skeleton-block').length >= 5",
+      'studio module skeleton shown while loading'
+    );
+    assert.equal(
+      await browser.evaluate("!!document.querySelector('.ad-conflict-spinner')"),
+      false,
+      'studio module loading must not render a spinner'
+    );
+    releaseCollab();
     await browser.waitFor("!!document.querySelector('[data-testid=studio-module-collaboration]')", 'collaboration module opened', 30000);
     await browser.waitFor("!!document.querySelector('[data-testid=collab-security-note]')", 'security boundary note visible', 30000);
     const securityText = await browser.evaluate("document.querySelector('[data-testid=collab-security-note]').innerText");

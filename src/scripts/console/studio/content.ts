@@ -183,7 +183,7 @@ function errorText(error: unknown): string {
 /* ------------------------------------------------------------------- render */
 
 export async function render(host: HTMLElement, ctx: StudioContext): Promise<void> {
-  host.replaceChildren(loadingState('Loading content tools…', 'content-loading'));
+  host.replaceChildren(loadingState('Loading content tools…', 'content-loading', 'cards'));
 
   async function loadContent(): Promise<LoadedContent> {
     const snapshot = await ctx.getSnapshot();

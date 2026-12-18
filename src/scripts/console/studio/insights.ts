@@ -1888,7 +1888,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       errorHost.replaceChildren();
       snapshotHost.replaceChildren();
       if (analyticsFetching) {
-        snapshotHost.append(loadingState('Fetching live analytics from provider…', 'analytics-loading'));
+        snapshotHost.append(loadingState('Fetching live analytics from provider…', 'analytics-loading', 'overview'));
         return;
       }
       if (analyticsSoftError && !analyticsSnapshot) {
@@ -2667,7 +2667,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       busy = true;
       setReportControlsDisabled(true);
       reportErrorHost.replaceChildren();
-      previewHost.replaceChildren(loadingState('Building ' + reportTypeLabel(type) + ' report…', 'report-loading'));
+      previewHost.replaceChildren(loadingState('Building ' + reportTypeLabel(type) + ' report…', 'report-loading', 'preview'));
       try {
         const report = await buildReportFor(type);
         if (!host.isConnected) return;
@@ -2708,7 +2708,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         if (currentReport && currentReportType === type) {
           report = currentReport;
         } else {
-          previewHost.replaceChildren(loadingState('Building ' + reportTypeLabel(type) + ' report for export…', 'report-loading'));
+          previewHost.replaceChildren(loadingState('Building ' + reportTypeLabel(type) + ' report for export…', 'report-loading', 'preview'));
           report = await buildReportFor(type);
           if (!host.isConnected) return;
           currentReport = report;

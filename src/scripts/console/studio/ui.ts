@@ -4,6 +4,7 @@
  * never reaches innerHTML.
  */
 import { el } from '../../editor/dom.ts';
+import { skeletonState, type SkeletonVariant } from '../skeleton.ts';
 
 export { el };
 
@@ -85,13 +86,12 @@ export function moduleHeader(title: string, description: string, actions: HTMLEl
   );
 }
 
-export function loadingState(text = 'Loading from GitHub…', testid = 'studio-loading'): HTMLElement {
-  return el(
-    'div',
-    { class: 'ad-studio-state', 'data-testid': testid, role: 'status', 'aria-live': 'polite' },
-    el('span', { class: 'ad-conflict-spinner', 'aria-hidden': 'true' }),
-    el('span', { text })
-  );
+export function loadingState(
+  text = 'Loading from GitHub…',
+  testid = 'studio-loading',
+  variant: SkeletonVariant = 'module'
+): HTMLElement {
+  return skeletonState({ text, testid, variant });
 }
 
 export function errorState(message: string, retry?: () => void, testid = 'studio-error'): HTMLElement {

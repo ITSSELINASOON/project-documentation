@@ -1026,7 +1026,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       return;
     }
     if (!snapshotLoaded) {
-      pageCommitsHost.append(loadingState('Loading pages from GitHub…', 'history-pages-loading'));
+      pageCommitsHost.append(loadingState('Loading pages from GitHub…', 'history-pages-loading', 'list'));
       return;
     }
     if (!selectedPagePath) {
@@ -1043,7 +1043,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       return;
     }
     if (pageState.loading && pageState.items.length === 0) {
-      pageCommitsHost.append(loadingState('Loading revisions from GitHub…', 'history-revision-loading'));
+      pageCommitsHost.append(loadingState('Loading revisions from GitHub…', 'history-revision-loading', 'list'));
       return;
     }
     if (pageState.error && pageState.items.length === 0) {
@@ -1148,7 +1148,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         )
       );
     } else if (pageState.loading) {
-      pageCommitsHost.append(loadingState('Loading more revisions…', 'history-revision-loading-more'));
+      pageCommitsHost.append(loadingState('Loading more revisions…', 'history-revision-loading-more', 'list'));
     }
   }
 
@@ -1158,7 +1158,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
     if (snapshotError) return;
     if (!snapshotLoaded) {
-      compareBody.append(el('p', { class: 'ad-studio-muted', text: 'Loading pages…' }));
+      compareBody.append(loadingState('Loading pages…', 'history-compare-pages-loading', 'inline'));
       return;
     }
     if (!selectedPagePath) {
@@ -1212,7 +1212,8 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       compareBody.append(
         loadingState(
           'Comparing ' + shortSha(baseSha) + ' → ' + shortSha(targetSha) + ' from GitHub…',
-          'history-compare-loading'
+          'history-compare-loading',
+          'compare'
         )
       );
       return;
@@ -1611,7 +1612,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     }
     if (deletedState.phase === 'scanning' && !deletedState.items.length) {
       deletedBodyHost.append(
-        loadingState(deletedProgressText || 'Scanning recent commits…', 'history-deleted-scanning')
+        loadingState(deletedProgressText || 'Scanning recent commits…', 'history-deleted-scanning', 'list')
       );
       return;
     }
@@ -1793,7 +1794,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const preview = deletedPreview && deletedPreview.path === item.path ? deletedPreview : null;
     if (!preview || preview.loading) {
       wrap.append(
-        loadingState('Loading the document as it existed before deletion…', 'history-deleted-preview-loading')
+        loadingState('Loading the document as it existed before deletion…', 'history-deleted-preview-loading', 'preview')
       );
       return wrap;
     }
@@ -2555,7 +2556,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       return;
     }
     if (!snapshotLoaded) {
-      assetBodyHost.append(loadingState('Loading assets from GitHub…', 'history-assets-loading'));
+      assetBodyHost.append(loadingState('Loading assets from GitHub…', 'history-assets-loading', 'cards'));
       return;
     }
     if (!assets.length) {
@@ -2582,7 +2583,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const left = el('div', { class: 'ad-studio-stack' });
     left.append(el('strong', { class: 'ad-studio-list-title', text: 'Asset revisions' }));
     if (assetState.loading && assetState.path === selectedAssetPath && !assetState.items.length) {
-      left.append(loadingState('Loading asset commits from GitHub…', 'history-asset-revisions-loading'));
+      left.append(loadingState('Loading asset commits from GitHub…', 'history-asset-revisions-loading', 'list'));
     } else if (assetState.error && assetState.path === selectedAssetPath && !assetState.items.length) {
       left.append(
         errorState(assetState.error, () => void loadAssetCommits(selectedAssetPath as string), 'history-asset-revisions-error')
@@ -2660,7 +2661,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     ) {
       previewWrap.append(el('p', { class: 'ad-studio-muted', text: 'Select a revision to preview this asset.' }));
     } else if (currentPreview.loading) {
-      previewWrap.append(loadingState('Loading asset from GitHub…', 'history-asset-preview-loading'));
+      previewWrap.append(loadingState('Loading asset from GitHub…', 'history-asset-preview-loading', 'preview'));
     } else if (currentPreview.error) {
       previewWrap.append(
         errorState(

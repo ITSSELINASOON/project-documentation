@@ -1550,7 +1550,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       void fetchActivity();
     };
     if (activityState.loading) {
-      return [panel('Activity log', [loadingState('Loading activity log…', 'activity-loading')], { testid: 'collab-activity-panel' })];
+      return [panel('Activity log', [loadingState('Loading activity log…', 'activity-loading', 'list')], { testid: 'collab-activity-panel' })];
     }
     if (activityState.error && !activityState.events.length) {
       return [
