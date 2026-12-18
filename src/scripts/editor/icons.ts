@@ -40,6 +40,21 @@ const ICONS: Record<string, string> = {
   colRight: svg('<path d="M2 2.5v11M6 2.5v11M9 2.5v11M12 2.5v11" opacity="0.45"/><path d="M9 8H3.5M6 5.5 8.5 8 6 10.5"/>'),
   trash: svg('<path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/><path d="M6.7 7v3.8M9.3 7v3.8" opacity="0.7"/>'),
   headerRow: svg('<rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M2.5 6.5h11"/><path d="M2.5 4.7h11" stroke-width="2.2"/>'),
+  avantRow: svg('<path d="M3 4.5 5.5 2 8 4.5M3 11.5 5.5 14 8 11.5M11 4h2.5M11 8h2.5M11 12h2.5"/>'),
+  highlight: svg('<path d="M3 12.5 4 9l6.5-6.5 3 3L7 12l-4 .5z"/><path d="M9.5 3.5 12.5 6.5"/><path d="M2.5 14h6" opacity="0.6"/>'),
+  superscript: svg('<path d="M2.5 11.5 6.5 6l4 5.5M4 9.5h5"/><path d="M11.5 6.5c.2-.8 2.3-.9 2.3.3 0 .9-2.3 1.2-2.3 2.7h2.5"/>'),
+  subscript: svg('<path d="M2.5 5 6.5 10.5 10.5 5M4 7.2h5"/><path d="M11.5 10.3c.2-.8 2.3-.9 2.3.3 0 .9-2.3 1.2-2.3 2.7h2.5"/>'),
+  paragraph: svg('<path d="M4 4h8M4 8h8M4 12h5"/>'),
+  heading: svg('<path d="M3.5 3v10M10.5 3v10M3.5 8h7"/><path d="M12.5 8h1.2v5M12.5 13h2.4"/>'),
+  quote: svg('<path d="M3.5 5.5h3v3h-2c0 1 .5 1.8 1.8 2M9.5 5.5h3v3h-2c0 1 .5 1.8 1.8 2" transform="translate(0 -1)"/>'),
+  copy: svg('<rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 5.5V4a1 1 0 0 0-1-1h-5a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1h1.5"/>'),
+  outline: svg('<path d="M2.5 4h2M6.5 4h7M4.5 8h2M8.5 8h5M4.5 12h2M8.5 12h5" /><path d="M4.5 4v8" opacity="0.55"/>'),
+  inspector: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="1.2"/><path d="M9.5 2.5v11"/><path d="M4.5 5.5h3M4.5 8h3M11 5.5h1M11 8h1"/>'),
+  search: svg('<circle cx="7" cy="7" r="4"/><path d="m10 10 3.5 3.5"/>'),
+  help: svg('<circle cx="8" cy="8" r="5.8"/><path d="M6.2 6.2a1.8 1.8 0 1 1 2.6 1.6c-.5.3-.8.6-.8 1.2"/><circle cx="8" cy="11.2" r="0.5" fill="currentColor" stroke="none"/>'),
+  chevronDown: svg('<path d="m4 6 4 4 4-4"/>'),
+  more: svg('<circle cx="3.5" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none"/>'),
+  external: svg('<path d="M9 3h4v4M13 3 7.5 8.5"/><path d="M11.5 9.5V12a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1H6"/>'),
 };
 
 export type IconName = keyof typeof ICONS;

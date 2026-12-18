@@ -10,8 +10,16 @@ import type { Editor } from '@tiptap/core';
 import { el, field, selectInput, textInput } from './dom.ts';
 import { CODE_LANGUAGES } from './highlight.ts';
 import { NODE } from '../../lib/editor/types.ts';
-import { isSafeLink } from '../../lib/editor/url-policy.ts';
-import type { DocumentImage, EditorPageLink, ImageUploadDetails } from './controller.ts';
+import { parseCodeMeta, updateCodeMeta } from '../../lib/editor/code-meta.ts';
+import { isSafeLink, safeImageSrc } from '../../lib/editor/url-policy.ts';
+import type {
+  DocumentImage,
+  EditorAsset,
+  EditorPageLink,
+  ImageAlign,
+  ImageUploadDetails,
+  LinkFeedback,
+} from './controller.ts';
 
 type UploadImage = (file: File, details: ImageUploadDetails) => Promise<DocumentImage | null>;
 
@@ -20,7 +28,8 @@ type UploadImage = (file: File, details: ImageUploadDetails) => Promise<Document
 interface DialogExtra {
   label: string;
   testid?: string;
-  onClick: () => void;
+  /** `close` closes the dialog (and resolves any pending onApply path). */
+  onClick: (close: () => void) => void;
   closeAfter?: boolean;
 }
 
@@ -149,7 +158,7 @@ export function openDialog(options: DialogOptions): void {
     });
     button.addEventListener('click', () => {
       if (busy) return;
-      extra.onClick();
+      extra.onClick(() => close());
       if (extra.closeAfter) close();
     });
     extras.append(button);
@@ -192,7 +201,8 @@ export function openDialog(options: DialogOptions): void {
   window.setTimeout(() => {
     if (closed) return;
     const first = body.querySelector<HTMLElement>(FOCUSABLE);
-    (first ?? apply).focus();
+    if (first && !first.hidden && first.offsetParent !== null) first.focus();
+    else apply.focus();
   }, 0);
 }
 
@@ -202,25 +212,33 @@ export function isSafeLinkHref(raw: string): boolean {
   return isSafeLink(raw);
 }
 
-export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[]): void {
+export interface LinkDialogOptions {
+  checkLink?: (href: string) => LinkFeedback | null;
+  onOpenPage?: (path: string) => void;
+}
+
+export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[], options: LinkDialogOptions = {}): void {
   const editing = editor.isActive('link');
   const existing = editing ? (editor.getAttributes('link') as { href?: string; title?: string }) : {};
   const { empty } = editor.state.selection;
   const content = el('div', { class: 'ad-dialog-stack' });
 
   const links = getLinks();
-  let urlInput: HTMLInputElement;
+  let internalSelect: HTMLSelectElement | null = null;
   if (links.length) {
-    const options: Array<[string, string]> = [['', 'Custom URL']];
-    for (const link of links) options.push([link.href, link.label + '  (' + link.href + ')']);
-    const internal = selectInput(options, { testid: 'link-internal', label: 'Internal documentation page' });
-    internal.addEventListener('change', () => {
-      if (internal.value) urlInput.value = internal.value;
-    });
-    content.append(field('Internal page', internal, 'Choose a page in this documentation, or paste a URL below.'));
+    const options: Array<[string, string]> = [['', 'Choose an internal page…']];
+    for (const link of links) {
+      const suffix = link.href && !link.label.includes(link.href) ? ' — ' + link.href : '';
+      options.push([link.href, link.label + suffix]);
+    }
+    internalSelect = selectInput(options, { testid: 'link-internal', label: 'Internal documentation page' });
+    if (typeof existing.href === 'string' && links.some((link) => link.href === existing.href)) {
+      internalSelect.value = existing.href;
+    }
+    content.append(field('Internal page', internalSelect, 'Choose a page in this project, or paste a URL below. Use “Open page” to navigate to it in the console.'));
   }
 
-  urlInput = textInput({
+  const urlInput = textInput({
     value: typeof existing.href === 'string' ? existing.href : '',
     placeholder: 'https://example.com or ../guide/',
     testid: 'link-url',
@@ -232,7 +250,44 @@ export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[])
     testid: 'link-title',
     label: 'Link title',
   });
-  content.append(field('URL', urlInput), field('Title', titleInput, 'Optional tooltip. Serialized as the Markdown link title.'));
+  const feedback = el('p', { class: 'ad-link-feedback', 'data-testid': 'link-warning', hidden: true, role: 'status' });
+  const updateFeedback = (): void => {
+    const href = urlInput.value.trim();
+    feedback.hidden = true;
+    feedback.className = 'ad-link-feedback';
+    if (!href) return;
+    if (!isSafeLinkHref(href)) {
+      feedback.textContent = 'Unsafe link target: use http, https, mailto, tel or a relative path. Protocol-relative and script/data URLs are blocked.';
+      feedback.className = 'ad-link-feedback is-error';
+      feedback.hidden = false;
+      return;
+    }
+    const result = options.checkLink ? options.checkLink(href) : null;
+    if (result) {
+      feedback.textContent = result.message;
+      feedback.className = 'ad-link-feedback is-' + result.level;
+      feedback.hidden = false;
+    } else if (href.startsWith('.')) {
+      feedback.textContent = 'Relative link resolves to a page in this project.';
+      feedback.className = 'ad-link-feedback is-ok';
+      feedback.hidden = false;
+    }
+  };
+  urlInput.addEventListener('input', updateFeedback);
+  if (internalSelect) {
+    internalSelect.addEventListener('change', () => {
+      if (internalSelect && internalSelect.value) {
+        urlInput.value = internalSelect.value;
+        updateFeedback();
+      }
+    });
+  }
+
+  content.append(
+    field('URL', urlInput, 'Relative paths (../guide/), anchors (#section), external http(s), mailto and tel links are supported.'),
+    feedback,
+    field('Title', titleInput, 'Optional tooltip. Serialized as the Markdown link title.')
+  );
 
   let textInputEl: HTMLInputElement | null = null;
   if (empty && !editing) {
@@ -240,21 +295,37 @@ export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[])
     content.append(field('Link text', textInputEl, 'The selection is empty, so this text is inserted with the link.'));
   }
 
+  const extras: DialogExtra[] = [];
+  if (editing) {
+    extras.push({
+      label: 'Remove link',
+      testid: 'link-remove',
+      closeAfter: true,
+      onClick: () => {
+        editor.chain().focus().unsetLink().run();
+      },
+    });
+  }
+  if (internalSelect && links.length && options.onOpenPage) {
+    extras.push({
+      label: 'Open page',
+      testid: 'link-open-page',
+      onClick: (close) => {
+        const target = links.find((link) => link.href === internalSelect?.value);
+        if (!target || !target.path) {
+          urlInput.focus();
+          return;
+        }
+        close();
+        options.onOpenPage?.(target.path);
+      },
+    });
+  }
+
   openDialog({
     title: editing ? 'Edit link' : 'Insert link',
     content,
-    extras: editing
-      ? [
-          {
-            label: 'Remove link',
-            testid: 'link-remove',
-            closeAfter: true,
-            onClick: () => {
-              editor.chain().focus().unsetLink().run();
-            },
-          },
-        ]
-      : undefined,
+    extras,
     onApply: () => {
       const href = urlInput.value.trim();
       if (!isSafeLinkHref(href)) {
@@ -281,11 +352,13 @@ export function openLinkDialog(editor: Editor, getLinks: () => EditorPageLink[])
       return true;
     },
   });
+  updateFeedback();
 }
 
 /* ----------------------------------------------------------------- images */
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'];
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return bytes + ' B';
@@ -294,12 +367,18 @@ function formatBytes(bytes: number): string {
 }
 
 function prettifyFileName(name: string): string {
-  return name
-    .replace(/\.[a-z0-9]+$/i, '')
-    .replace(/[-_]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^./, (character) => character.toUpperCase());
+  return (
+    name
+      .replace(/\.[a-z0-9]+$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^./, (character) => character.toUpperCase()) || 'Image'
+  );
+}
+
+function normaliseAlign(value: unknown): ImageAlign | null {
+  return value === 'left' || value === 'center' || value === 'right' ? value : null;
 }
 
 function insertImageNode(editor: Editor, image: DocumentImage): void {
@@ -314,6 +393,7 @@ function insertImageNode(editor: Editor, image: DocumentImage): void {
         title: image.title,
         width: image.width,
         caption: image.caption,
+        align: normaliseAlign(image.align),
       },
     })
     .run();
@@ -336,6 +416,7 @@ export async function uploadAndInsertImage(
       title: null,
       caption: null,
       width: null,
+      align: null,
     });
     if (!image) {
       onError?.('The image could not be uploaded. Try again.');
@@ -356,9 +437,50 @@ function assertNotInTableCell(editor: Editor, what: string): void {
   }
 }
 
-export function openImageDialog(editor: Editor, upload: UploadImage): void {
-  const content = el('div', { class: 'ad-dialog-stack' });
+export interface ImageDialogOptions {
+  mode?: 'insert' | 'edit';
+  initial?: Partial<DocumentImage>;
+  listAssets?: () => Promise<EditorAsset[]>;
+  onApplyImage?: (image: DocumentImage) => void;
+}
 
+type ImageTab = 'upload' | 'library' | 'url';
+
+/**
+ * Insert image dialog (Upload / Library / URL) and image properties dialog
+ * (edit mode for a selected image). The upload tab keeps the existing pending
+ * upload workflow and test ids used by the console shell.
+ */
+export function openImageDialog(editor: Editor, upload: UploadImage, options: ImageDialogOptions = {}): void {
+  const mode = options.mode ?? 'insert';
+  const initial = options.initial ?? {};
+  const content = el('div', { class: 'ad-dialog-stack' });
+  let activeTab: ImageTab = 'upload';
+
+  const tabs = el('div', { class: 'ad-dialog-tabs', role: 'tablist', 'aria-label': 'Image source' });
+  if (mode === 'insert') {
+    const tabSpecs: Array<[ImageTab, string, string]> = [
+      ['upload', 'Upload', 'image-tab-upload'],
+      ['library', 'Repository', 'image-tab-library'],
+      ['url', 'From URL', 'image-tab-url'],
+    ];
+    for (const [tab, label, testid] of tabSpecs) {
+      const button = el('button', {
+        type: 'button',
+        class: 'ad-dialog-tab is-active',
+        role: 'tab',
+        'aria-selected': 'true',
+        'data-testid': testid,
+        text: label,
+      });
+      button.dataset.tab = tab;
+      button.addEventListener('click', () => setTab(tab));
+      tabs.append(button);
+    }
+    content.append(tabs);
+  }
+
+  /* -------------------------------------------------------------- upload */
   const fileInput = el('input', {
     type: 'file',
     accept: IMAGE_TYPES.join(','),
@@ -369,45 +491,111 @@ export function openImageDialog(editor: Editor, upload: UploadImage): void {
   const dropZone = el('label', { class: 'ad-drop-zone' });
   dropZone.append(
     el('span', { class: 'ad-drop-zone-title', text: 'Drop an image here or choose a file' }),
-    el('span', { class: 'ad-drop-zone-hint', text: 'PNG, JPEG, WebP, GIF or AVIF - stored next to the page.' }),
+    el('span', { class: 'ad-drop-zone-hint', text: 'PNG, JPEG, WebP, GIF or AVIF · stored next to the page in images/, up to 8 MB.' }),
     fileInput
   );
+  const uploadPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-upload' });
+  uploadPanel.append(dropZone);
 
+  /* ------------------------------------------------------------- library */
+  const librarySearch = textInput({ placeholder: 'Search repository images…', testid: 'image-library-search', label: 'Search images' });
+  const libraryStatus = el('p', { class: 'ad-dialog-hint', 'data-testid': 'image-library-status', text: 'Switch to Repository to load images from this project.' });
+  const libraryGrid = el('div', { class: 'ad-image-library', 'data-testid': 'image-library-grid' });
+  const libraryPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-library', hidden: true });
+  libraryPanel.append(field('Search', librarySearch), libraryStatus, libraryGrid);
+
+  /* ----------------------------------------------------------------- url */
+  const urlInput = textInput({
+    value: typeof initial.src === 'string' && /^https?:\/\//i.test(initial.src) ? initial.src : '',
+    placeholder: 'https://example.com/diagram.png or /images/diagram.png',
+    testid: 'image-url',
+    label: 'Image URL',
+  });
+  const urlPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-url', hidden: true });
+  urlPanel.append(field('Image URL', urlInput, 'Remote images are allowed but repository images are safer: the console warns about remote sources on save.'));
+
+  /* -------------------------------------------------------- edit source */
+  const srcInput = textInput({
+    value: typeof initial.src === 'string' ? initial.src : '',
+    placeholder: './images/shot.png or https://example.com/shot.png',
+    testid: 'image-src',
+    label: 'Image destination',
+  });
+  const editSourceField = field('Destination', srcInput, 'Repository-relative path or https URL. Changing it does not move the file.');
+
+  /* -------------------------------------------------------------- preview */
   const preview = el('img', { class: 'ad-image-preview', alt: '' });
   preview.hidden = true;
-  const fileInfo = el('span', { class: 'ad-image-info' });
+  const fileInfo = el('span', { class: 'ad-image-info', 'data-testid': 'image-preview-info' });
   const previewWrap = el('div', { class: 'ad-image-preview-wrap' });
   previewWrap.append(preview, fileInfo);
   previewWrap.hidden = true;
+  let previewBaseInfo = '';
+  preview.addEventListener('load', () => {
+    if (!previewBaseInfo) return;
+    const dims = preview.naturalWidth && preview.naturalHeight ? ' · ' + preview.naturalWidth + ' × ' + preview.naturalHeight + ' px' : '';
+    fileInfo.textContent = previewBaseInfo + dims;
+  });
 
-  const altInput = textInput({ placeholder: 'Describe the image for screen readers', testid: 'image-alt', label: 'Alt text' });
-  const captionInput = textInput({ placeholder: 'Optional caption shown below the image', testid: 'image-caption', label: 'Caption' });
+  content.append(uploadPanel, libraryPanel, urlPanel, editSourceField, previewWrap);
+
+  /* --------------------------------------------------------------- fields */
+  const altInput = textInput({
+    value: typeof initial.alt === 'string' ? initial.alt : '',
+    placeholder: 'Describe the image for screen readers',
+    testid: 'image-alt',
+    label: 'Alt text',
+  });
+  const titleInput = textInput({
+    value: typeof initial.title === 'string' ? initial.title : '',
+    placeholder: 'Optional tooltip (title attribute)',
+    testid: 'image-title',
+    label: 'Image title',
+  });
+  const captionInput = textInput({
+    value: typeof initial.caption === 'string' ? initial.caption : '',
+    placeholder: 'Optional caption shown below the image',
+    testid: 'image-caption',
+    label: 'Caption',
+  });
 
   const naturalInput = el('input', { type: 'checkbox', 'data-testid': 'image-width-natural', 'aria-label': 'Use natural width' });
-  naturalInput.checked = true;
+  naturalInput.checked = initial.width === undefined || initial.width === null;
   const naturalField = el('label', { class: 'ad-checkbox' });
   naturalField.append(naturalInput, el('span', { text: 'Natural width' }));
-
   const widthSlider = el('input', {
     type: 'range',
     min: '25',
     max: '100',
     step: '5',
-    value: '100',
+    value: initial.width === undefined || initial.width === null ? '100' : String(initial.width),
     class: 'ad-range',
     'data-testid': 'image-width-range',
     'aria-label': 'Display width percentage',
   });
-  widthSlider.disabled = true;
-  const widthValue = el('span', { class: 'ad-range-value', text: 'natural' });
+  widthSlider.disabled = naturalInput.checked;
+  const widthValue = el('span', { class: 'ad-range-value', text: naturalInput.checked ? 'natural' : widthSlider.value + '%' });
   const widthRow = el('div', { class: 'ad-width-row' });
   widthRow.append(widthSlider, widthValue, naturalField);
+  const alignSelect = selectInput(
+    [
+      ['', 'Default (block)'],
+      ['left', 'Left'],
+      ['center', 'Center'],
+      ['right', 'Right'],
+    ],
+    { testid: 'image-align', label: 'Image alignment', value: normaliseAlign(initial.align) ?? '' }
+  );
 
-  content.append(dropZone, previewWrap, field('Alt text', altInput, 'Required. Describe what the image shows.'), field('Caption', captionInput), field('Width', widthRow, 'Percent of the content column, or natural image width.'));
+  content.append(
+    field('Alt text', altInput, 'Required for new images. Describe what the image shows for screen readers.'),
+    field('Title', titleInput, 'Tooltip shown on hover; stored in the Markdown title or image metadata marker.'),
+    field('Caption', captionInput, 'Rendered below the image as a figure caption by the build-time image plugin.'),
+    field('Width', widthRow, 'Percent of the content column, or natural image width. Height follows the image aspect ratio.'),
+    field('Alignment', alignSelect, 'Persisted in the image metadata marker and applied by the production build.')
+  );
 
-  let file: File | null = null;
-  let previewUrl: string | null = null;
-  const inline = el('p', { class: 'ad-dialog-hint' });
+  const inline = el('p', { class: 'ad-dialog-hint', role: 'alert' });
   inline.hidden = true;
   content.append(inline);
   const setInlineError = (message: string): void => {
@@ -415,24 +603,144 @@ export function openImageDialog(editor: Editor, upload: UploadImage): void {
     inline.hidden = false;
   };
 
+  let file: File | null = null;
+  let previewUrl: string | null = null;
+
+  /* ------------------------------------------------------------- library data */
+  let assets: EditorAsset[] = [];
+  let assetsLoaded = false;
+  let assetsLoading = false;
+  let selectedAsset: EditorAsset | null = null;
+  const renderLibrary = (): void => {
+    libraryGrid.replaceChildren();
+    if (!options.listAssets) {
+      libraryStatus.textContent = 'The repository asset library is unavailable in this context. Use Upload or From URL.';
+      return;
+    }
+    if (assetsLoading) {
+      libraryStatus.textContent = 'Loading images from GitHub…';
+      return;
+    }
+    const query = librarySearch.value.trim().toLowerCase();
+    const visible = query ? assets.filter((asset) => (asset.name + ' ' + asset.path).toLowerCase().includes(query)) : assets;
+    if (!assets.length) {
+      libraryStatus.textContent = 'No repository images were found in this project yet. Upload one to add it.';
+      return;
+    }
+    if (!visible.length) {
+      libraryStatus.textContent = 'No image matches that search.';
+      return;
+    }
+    libraryStatus.textContent = visible.length + ' of ' + assets.length + ' repository image' + (assets.length === 1 ? '' : 's') + '.';
+    for (const asset of visible) {
+      const button = el('button', {
+        type: 'button',
+        class: 'ad-image-library-item' + (selectedAsset?.path === asset.path ? ' is-selected' : ''),
+        'data-testid': 'image-library-item',
+        'data-path': asset.path,
+        title: asset.path,
+      });
+      const thumb = el('img', { src: asset.url, alt: '', loading: 'lazy' });
+      const name = el('span', { class: 'ad-image-library-name', text: asset.name });
+      const meta = el('span', {
+        class: 'ad-image-library-meta',
+        text: (typeof asset.size === 'number' ? formatBytes(asset.size) + ' · ' : '') + asset.src,
+      });
+      button.append(thumb, el('span', { class: 'ad-image-library-info' }, name, meta));
+      button.addEventListener('click', () => {
+        selectedAsset = asset;
+        previewBaseInfo = asset.name + (typeof asset.size === 'number' ? ' · ' + formatBytes(asset.size) : '');
+        preview.src = asset.url;
+        preview.alt = altInput.value.trim();
+        preview.hidden = false;
+        previewWrap.hidden = false;
+        if (!altInput.value.trim()) altInput.value = prettifyFileName(asset.name);
+        for (const item of Array.from(libraryGrid.querySelectorAll<HTMLElement>('.ad-image-library-item'))) {
+          item.classList.toggle('is-selected', item.dataset.path === asset.path);
+        }
+      });
+      libraryGrid.append(button);
+    }
+  };
+  const loadLibrary = async (): Promise<void> => {
+    if (assetsLoaded || assetsLoading) return;
+    if (!options.listAssets) {
+      renderLibrary();
+      return;
+    }
+    assetsLoading = true;
+    renderLibrary();
+    try {
+      const listed = await options.listAssets();
+      assets = Array.isArray(listed) ? listed : [];
+      assetsLoaded = true;
+      assetsLoading = false;
+      renderLibrary();
+    } catch (err) {
+      // A failed listing is an error, not "no images".
+      assetsLoading = false;
+      libraryStatus.textContent = 'Could not load repository images: ' + (err instanceof Error && err.message ? err.message : String(err));
+      libraryStatus.classList.add('is-error');
+      libraryGrid.replaceChildren();
+    }
+  };
+  librarySearch.addEventListener('input', () => renderLibrary());
+  if (options.listAssets) libraryStatus.textContent = 'Loading repository images…';
+
+  /* --------------------------------------------------------------- tab logic */
+  function setTab(tab: ImageTab): void {
+    activeTab = tab;
+    for (const button of Array.from(tabs.querySelectorAll<HTMLButtonElement>('[data-tab]'))) {
+      const active = button.dataset.tab === tab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    uploadPanel.hidden = tab !== 'upload';
+    libraryPanel.hidden = tab !== 'library';
+    urlPanel.hidden = tab !== 'url';
+    if (tab === 'library') void loadLibrary();
+  }
+
+  if (mode === 'edit') {
+    // Editing an existing image: hide the insert-only tabs, show the path field.
+    tabs.hidden = true;
+    uploadPanel.hidden = true;
+    libraryPanel.hidden = true;
+    urlPanel.hidden = true;
+    editSourceField.hidden = false;
+    if (typeof initial.src === 'string' && initial.src) {
+      previewBaseInfo = initial.src;
+      fileInfo.textContent = initial.src;
+      preview.hidden = true;
+      previewWrap.hidden = true;
+    }
+  } else {
+    editSourceField.hidden = true;
+  }
+
+  /* ---------------------------------------------------------------- file pick */
   const chooseFile = (next: File | null): void => {
     if (!next) return;
     if (!IMAGE_TYPES.includes(next.type)) {
       setInlineError('Unsupported image type. Use ' + IMAGE_TYPES.join(', ') + '.');
       return;
     }
+    if (next.size > MAX_IMAGE_BYTES) {
+      setInlineError('That image is ' + formatBytes(next.size) + '; the limit is ' + formatBytes(MAX_IMAGE_BYTES) + '.');
+      return;
+    }
     inline.hidden = true;
     file = next;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = URL.createObjectURL(next);
+    previewBaseInfo = next.name + ' · ' + formatBytes(next.size);
+    fileInfo.textContent = previewBaseInfo;
     preview.src = previewUrl;
     preview.alt = altInput.value.trim();
     preview.hidden = false;
     previewWrap.hidden = false;
-    fileInfo.textContent = next.name + ' - ' + formatBytes(next.size);
     if (!altInput.value.trim()) altInput.value = prettifyFileName(next.name);
   };
-
   fileInput.addEventListener('change', () => chooseFile(fileInput.files && fileInput.files[0] ? fileInput.files[0] : null));
   dropZone.addEventListener('dragover', (event) => {
     event.preventDefault();
@@ -443,7 +751,29 @@ export function openImageDialog(editor: Editor, upload: UploadImage): void {
     event.preventDefault();
     dropZone.classList.remove('is-dragging');
     const dropped = event.dataTransfer?.files && event.dataTransfer.files[0] ? event.dataTransfer.files[0] : null;
-    chooseFile(dropped);
+    if (dropped) chooseFile(dropped);
+  });
+
+  urlInput.addEventListener('input', () => {
+    const value = urlInput.value.trim();
+    if (!value) return;
+    if (!safeImageSrc(value)) {
+      setInlineError('Enter a safe image URL (http/https, a relative path, or a root-relative path). Protocol-relative and script/data URLs are blocked.');
+      return;
+    }
+    inline.hidden = true;
+    if (!/^https?:\/\//i.test(value)) {
+      preview.hidden = true;
+      previewWrap.hidden = true;
+      return;
+    }
+    previewBaseInfo = value;
+    fileInfo.textContent = value;
+    preview.src = value;
+    preview.alt = altInput.value.trim();
+    preview.hidden = false;
+    previewWrap.hidden = false;
+    if (!altInput.value.trim()) altInput.value = prettifyFileName(value.slice(value.lastIndexOf('/') + 1) || 'image');
   });
 
   naturalInput.addEventListener('change', () => {
@@ -455,27 +785,93 @@ export function openImageDialog(editor: Editor, upload: UploadImage): void {
   });
 
   openDialog({
-    title: 'Insert image',
+    title: mode === 'edit' ? 'Image properties' : 'Insert image',
+    applyLabel: mode === 'edit' ? 'Apply changes' : 'Insert image',
     content,
-    applyLabel: 'Upload and insert',
     onApply: async () => {
-      if (!file) throw new Error('Choose an image file first.');
-      assertNotInTableCell(editor, 'Images');
+      if (mode === 'insert') assertNotInTableCell(editor, 'Images');
       const alt = altInput.value.trim();
-      if (!alt) throw new Error('Alt text is required: describe the image for screen readers.');
-      const details: ImageUploadDetails = {
-        alt,
-        title: null,
-        caption: captionInput.value.trim() || null,
-        width: naturalInput.checked ? null : Number(widthSlider.value),
-      };
-      const image = await upload(file, details);
-      if (!image) throw new Error('The image could not be uploaded. Try again.');
-      insertImageNode(editor, image);
+      if (mode === 'insert' && !alt) throw new Error('Alt text is required: describe the image for screen readers.');
+      const title = titleInput.value.trim() || null;
+      const caption = captionInput.value.trim() || null;
+      const width = naturalInput.checked ? null : Number(widthSlider.value);
+      const align = normaliseAlign(alignSelect.value);
+      let image: DocumentImage;
+      if (mode === 'edit') {
+        const src = srcInput.value.trim();
+        if (!safeImageSrc(src)) throw new Error('Enter a safe image destination (http/https, a relative path, or a root-relative path).');
+        image = { src, alt, title, caption, width, align };
+      } else if (activeTab === 'upload') {
+        if (!file) throw new Error('Choose an image file first.');
+        const details: ImageUploadDetails = { alt, title, caption, width, align };
+        const result = await upload(file, details);
+        if (!result) throw new Error('The image could not be uploaded. Try again.');
+        image = { ...result, alt, title, caption, width, align };
+      } else if (activeTab === 'library') {
+        if (!selectedAsset) throw new Error('Choose an image from the repository list, or switch to Upload to add a new one.');
+        image = { src: selectedAsset.src, alt, title, caption, width, align };
+      } else {
+        const src = urlInput.value.trim();
+        if (!src) throw new Error('Enter an image URL first.');
+        if (!safeImageSrc(src)) throw new Error('Enter a safe image URL (http/https, a relative path, or a root-relative path). Protocol-relative and script/data URLs are blocked.');
+        image = { src, alt, title, caption, width, align };
+      }
+      if (options.onApplyImage) options.onApplyImage(image);
+      else insertImageNode(editor, image);
       return true;
     },
     onClose: () => {
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+    },
+  });
+}
+
+export interface ReplaceImageDialogOptions {
+  src: string;
+  replaceImage?: (src: string, file: File) => Promise<{ src: string } | null>;
+}
+
+/** Replace a pending or committed image file in place (Phase 3 replace workflow). */
+export function openReplaceImageDialog(editor: Editor, position: number, options: ReplaceImageDialogOptions): void {
+  const content = el('div', { class: 'ad-dialog-stack' });
+  const fileInput = el('input', {
+    type: 'file',
+    accept: IMAGE_TYPES.join(','),
+    class: 'ad-image-file',
+    'data-testid': 'image-replace-file',
+    'aria-label': 'Choose replacement image',
+  });
+  const info = el('p', { class: 'ad-dialog-hint' });
+  content.append(
+    el('p', {
+      class: 'ad-dialog-hint',
+      text: 'Replace the file at the same repository path so existing page references keep working. The format must match the current extension; the existing Phase 3 replace-in-place workflow commits committed files in one guarded commit.',
+    }),
+    el('p', { class: 'ad-image-info', text: options.src }),
+    field('Replacement file', fileInput),
+    info
+  );
+  openDialog({
+    title: 'Replace image',
+    applyLabel: 'Replace image',
+    content,
+    onApply: async () => {
+      const file = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+      if (!file) throw new Error('Choose an image file first.');
+      if (!IMAGE_TYPES.includes(file.type)) throw new Error('Unsupported image type. Use ' + IMAGE_TYPES.join(', ') + '.');
+      if (file.size > MAX_IMAGE_BYTES) throw new Error('That image is ' + formatBytes(file.size) + '; the limit is ' + formatBytes(MAX_IMAGE_BYTES) + '.');
+      if (!options.replaceImage) throw new Error('Image replacement is unavailable in this context.');
+      const node = editor.state.doc.nodeAt(position);
+      if (!node || node.type.name !== NODE.image) {
+        throw new Error('The selected image is no longer at that position. Close this dialog and select it again.');
+      }
+      const result = await options.replaceImage(options.src, file);
+      if (!result) throw new Error('The image could not be replaced.');
+      if (result.src && result.src !== node.attrs.src) {
+        editor.view.dispatch(editor.state.tr.setNodeMarkup(position, undefined, { ...node.attrs, src: result.src }));
+      }
+      window.dispatchEvent(new CustomEvent('vw:images-changed'));
+      return true;
     },
   });
 }
@@ -499,7 +895,14 @@ export function openTableDialog(editor: Editor): void {
 
   const grid = el('div', { class: 'ad-dialog-grid' });
   grid.append(field('Rows', rows), field('Columns', cols));
-  content.append(grid, field('First row', headerWrap));
+  content.append(
+    grid,
+    field('First row', headerWrap),
+    el('p', {
+      class: 'ad-dialog-hint',
+      text: 'GitHub-flavored Markdown tables support a header row (plus per-column alignment) only. Merged cells, header columns and column widths cannot be stored in Markdown, so those controls are not offered as lossy output.',
+    })
+  );
 
   openDialog({
     title: 'Insert table',
@@ -522,25 +925,55 @@ export function openTableDialog(editor: Editor): void {
 
 export function openCodeBlockDialog(editor: Editor): void {
   const content = el('div', { class: 'ad-dialog-stack' });
-  const current = editor.isActive('codeBlock') ? String(editor.getAttributes('codeBlock').language ?? '') : '';
+  const active = editor.isActive('codeBlock');
+  const attrs = active ? (editor.getAttributes('codeBlock') as { language?: string | null; meta?: string | null }) : {};
+  const current = typeof attrs.language === 'string' ? attrs.language : '';
+  const existingMeta = typeof attrs.meta === 'string' ? attrs.meta : '';
+  const parsed = parseCodeMeta(existingMeta);
   const language = selectInput(
     CODE_LANGUAGES.map((entry): [string, string] => [entry.value, entry.label]),
     { testid: 'codeblock-language', label: 'Code language', value: CODE_LANGUAGES.some((entry) => entry.value === current) ? current : '' }
   );
-  content.append(field('Language', language, 'Fence info stored in the Markdown.'));
+  const titleInput = textInput({
+    value: parsed.title ?? '',
+    placeholder: 'optional file name, e.g. src/main.ts',
+    testid: 'codeblock-title',
+    label: 'Code block title',
+  });
+  const highlightInput = textInput({
+    value: parsed.highlightSpec,
+    placeholder: 'e.g. 1,3-5',
+    testid: 'codeblock-highlight',
+    label: 'Highlighted lines',
+  });
+  content.append(
+    field('Language', language, 'Fence info stored in the Markdown and highlighted in the editor and build.'),
+    field('Title or filename', titleInput, 'Serialized as title="…" and rendered in the Expressive Code frame header.'),
+    field('Highlight lines', highlightInput, 'Optional line numbers or ranges such as 1,3-5. Stored as an Expressive Code {…} marker.'),
+    el('p', { class: 'ad-dialog-hint', text: 'Other Expressive Code options already present in the fence meta (wrap, frame, custom markers) are preserved.' })
+  );
 
   openDialog({
-    title: editor.isActive('codeBlock') ? 'Code block language' : 'Insert code block',
+    title: active ? 'Code block settings' : 'Insert code block',
     content,
+    applyLabel: active ? 'Apply' : 'Insert code block',
     onApply: () => {
       assertNotInTableCell(editor, 'Code blocks');
+      const rawHighlights = highlightInput.value.trim();
+      if (rawHighlights && !/^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$/.test(rawHighlights)) {
+        throw new Error('Highlight lines must be numbers or ranges such as 1,3-5.');
+      }
+      const meta = updateCodeMeta(existingMeta, {
+        title: titleInput.value.trim() || null,
+        highlights: rawHighlights || null,
+      });
       const value = language.value || null;
-      if (editor.isActive('codeBlock')) {
-        editor.chain().focus().updateAttributes('codeBlock', { language: value }).run();
+      if (active) {
+        editor.chain().focus().updateAttributes('codeBlock', { language: value, meta }).run();
         return true;
       }
-      if (!editor.chain().focus().setCodeBlock({ language: value }).run()) {
-        editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: value } }).run();
+      if (!editor.chain().focus().setCodeBlock({ language: value }).updateAttributes('codeBlock', { meta }).run()) {
+        editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: value, meta } }).run();
       }
       return true;
     },
@@ -560,7 +993,7 @@ export function openCalloutDialog(editor: Editor): void {
   const content = el('div', { class: 'ad-dialog-stack' });
   const kind = selectInput(CALLOUT_KINDS as Array<[string, string]>, { testid: 'callout-kind', label: 'Callout type' });
   const title = textInput({ placeholder: 'Optional title', testid: 'callout-title', label: 'Callout title' });
-  content.append(field('Type', kind), field('Title', title, 'Shown in the callout header.'));
+  content.append(field('Type', kind), field('Title', title, 'Shown in the callout header. Uses Starlight :::note/tip/caution/danger directive syntax.'));
 
   openDialog({
     title: 'Insert callout',

@@ -71,7 +71,12 @@ export function createFakeGitHub(options) {
   const requests = [];
   const blobs = new Map();
   const trees = new Map();
+  // Reachable history on the branch, newest first. Commit objects are stored
+  // separately so a commit created by POST /git/commits only becomes part of
+  // the branch history when the ref update succeeds (an orphaned commit from a
+  // rejected fast-forward is fetchable by SHA but not listed on the branch).
   const commits = [];
+  const commitObjects = new Map();
   const now = new Date('2026-12-15T00:00:00Z').toISOString();
   let nextFailure = null;
   let nextHold = null;
@@ -83,14 +88,16 @@ export function createFakeGitHub(options) {
 
   let headSha = hash('head-initial');
   let headTree = hash('tree-initial');
-  commits.push({
+  const initialCommit = {
     sha: headSha,
     message: 'Initial test state',
     tree: headTree,
     parents: [],
     date: now,
     paths: [...files.keys()],
-  });
+  };
+  commits.push(initialCommit);
+  commitObjects.set(initialCommit.sha, initialCommit);
 
   function fileSha(path) {
     const file = files.get(path);
@@ -137,7 +144,7 @@ export function createFakeGitHub(options) {
   }
 
   function findCommit(sha) {
-    return commits.find((commit) => commit.sha === sha) || null;
+    return commitObjects.get(sha) || null;
   }
 
   function commitSummary(commit) {
@@ -196,31 +203,37 @@ export function createFakeGitHub(options) {
           return response(409, { message: 'sha does not match' });
         }
         files.set(repoPath, { content: body.content, encoding: 'base64' });
+        const previousHead = headSha;
         headSha = hash(headSha + repoPath + body.content);
-        commits.push({
+        const putCommit = {
           sha: headSha,
           message: body.message,
           tree: headTree,
-          parents: [commits[0].sha],
+          parents: [previousHead],
           date: now,
           paths: [repoPath],
-        });
-        return response(200, { content: filePayload(repoPath), commit: commitSummary(commits[commits.length - 1]) });
+        };
+        commitObjects.set(putCommit.sha, putCommit);
+        commits.unshift(putCommit);
+        return response(200, { content: filePayload(repoPath), commit: commitSummary(putCommit) });
       }
       if (method === 'DELETE') {
         const existing = fileSha(repoPath);
         if (!existing || (body.sha && body.sha !== existing)) return response(409, { message: 'sha does not match' });
         files.delete(repoPath);
+        const previousHead = headSha;
         headSha = hash(headSha + 'delete' + repoPath);
-        commits.push({
+        const deleteCommit = {
           sha: headSha,
           message: body.message,
           tree: headTree,
-          parents: [commits[0].sha],
+          parents: [previousHead],
           date: now,
           paths: [repoPath],
-        });
-        return response(200, { commit: commitSummary(commits[commits.length - 1]) });
+        };
+        commitObjects.set(deleteCommit.sha, deleteCommit);
+        commits.unshift(deleteCommit);
+        return response(200, { commit: commitSummary(deleteCommit) });
       }
       return response(405, { message: 'Method not allowed' });
     }
@@ -232,6 +245,11 @@ export function createFakeGitHub(options) {
         if (body && body.sha) {
           const next = findCommit(body.sha);
           if (!next) return response(422, { message: 'commit must exist' });
+          // Like GitHub, a non-forced ref update must be a fast-forward: the
+          // new commit's first parent has to be the current branch head.
+          if (!Array.isArray(next.parents) || next.parents[0] !== headSha) {
+            return response(422, { message: 'Update is not a fast forward' });
+          }
           const tree = trees.get(next.tree);
           if (tree) {
             for (const entry of tree.tree) {
@@ -246,6 +264,7 @@ export function createFakeGitHub(options) {
           }
           headSha = body.sha;
           headTree = next.tree;
+          if (!commits.includes(next)) commits.unshift(next);
           return response(200, { ref: 'refs/heads/' + branch, object: { sha: headSha } });
         }
         return response(422, { message: 'sha required' });
@@ -281,7 +300,9 @@ export function createFakeGitHub(options) {
         date: now,
         paths: (trees.get(body.tree)?.tree ?? []).map((entry) => entry.path),
       };
-      commits.unshift(commit);
+      // Store the object; it only enters branch history once PATCH moves the
+      // ref to it (and is discarded from history if that update is rejected).
+      commitObjects.set(commit.sha, commit);
       return response(201, commitSummary(commit));
     }
 

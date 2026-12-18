@@ -15,7 +15,7 @@ export interface InlineResult {
   reason?: string;
 }
 
-const MARK_ORDER = ['bold', 'italic', 'underline', 'strike', 'code', 'link', 'textStyle'];
+const MARK_ORDER = ['bold', 'italic', 'underline', 'strike', 'highlight', 'code', 'superscript', 'subscript', 'link', 'textStyle'];
 
 function sortMarks(marks: Mark[]): Mark[] {
   const seen = new Set<string>();
@@ -131,7 +131,7 @@ function parseHtmlInline(source: string, start: number): { nodes: DocNode[]; end
     return { nodes: inner.content, end: close + 7 };
   }
 
-  const simple = /^<(u|s|strong|em)>/i.exec(source.slice(start));
+  const simple = /^<(u|s|strong|em|mark|sup|sub)>/i.exec(source.slice(start));
   if (simple) {
     const tag = simple[1].toLowerCase();
     const closing = '</' + tag + '>';
@@ -139,7 +139,20 @@ function parseHtmlInline(source: string, start: number): { nodes: DocNode[]; end
     if (close < 0) return { unsupported: 'unclosed inline HTML' };
     const inner = parseInline(source.slice(start + simple[0].length, close));
     if (inner.unsupported) return { unsupported: inner.reason || 'unsupported inline HTML content' };
-    const mark = tag === 'u' ? MARK.underline : tag === 's' ? MARK.strike : tag === 'strong' ? MARK.bold : MARK.italic;
+    const mark =
+      tag === 'u'
+        ? MARK.underline
+        : tag === 's'
+          ? MARK.strike
+          : tag === 'strong'
+            ? MARK.bold
+            : tag === 'em'
+              ? MARK.italic
+              : tag === 'mark'
+                ? MARK.highlight
+                : tag === 'sup'
+                  ? MARK.superscript
+                  : MARK.subscript;
     markAll(inner.content, { type: mark });
     return { nodes: inner.content, end: close + closing.length };
   }
@@ -305,6 +318,9 @@ function wrapMarks(text: string, marks: Mark[]): string {
   const color = byType.get(MARK.textStyle);
   const colorValue = typeof color?.attrs?.color === 'string' && /^#[0-9a-f]{6}$/i.test(color.attrs.color) ? color.attrs.color : null;
   if (colorValue) out = '<span style="color:' + colorValue.toLowerCase() + '">' + out + '</span>';
+  if (byType.has(MARK.highlight)) out = '<mark>' + out + '</mark>';
+  if (byType.has(MARK.superscript)) out = '<sup>' + out + '</sup>';
+  if (byType.has(MARK.subscript)) out = '<sub>' + out + '</sub>';
   if (byType.has(MARK.underline)) out = '<u>' + out + '</u>';
   if (byType.has(MARK.strike)) out = '~~' + out + '~~';
   if (byType.has(MARK.italic)) out = '*' + out + '*';

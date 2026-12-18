@@ -4,6 +4,7 @@ import {
   assetDirectoryForPage,
   assetReferenceIndex,
   assetSrcForPage,
+  assetUncertainReferences,
   collectAssetReferences,
   formatByteSize,
   imageExtensionForMime,
@@ -76,6 +77,61 @@ test('asset reference scanning finds parsed and raw images and resolves them per
   assert.deepEqual(collectAssetReferences('src/content/docs/p.mdx', '![A](./images/x.png) ![B](./images/x.png)'), ['src/content/docs/images/x.png']);
 });
 
+test('asset reference scanning covers links, references, srcset, MDX attributes, expressions, frontmatter and URL encoding', () => {
+  const raw = [
+    '---',
+    'title: Example',
+    'description: A page.',
+    'hero:',
+    '  image:',
+    '    file: ./images/hero.png',
+    '---',
+    '',
+    '![Inline](./images/a.png)',
+    '',
+    '[Download the diagram](./images/download.png)',
+    '[Spec](../shared/images/spec.pdf)',
+    '',
+    '![Ref image][diagram]',
+    '',
+    '[diagram]: ./images/ref.png "Diagram title"',
+    '',
+    '<img src="./images/html.png" srcset="./images/set-1.png 1x, ./images/set-2.png 2x" alt="">',
+    '',
+    '<Card image="../shared/images/card.png" />',
+    '',
+    "<Card image={'./images/expr.png'} />",
+    '',
+    "<Card cover={cond ? './images/ternary-a.png' : './images/ternary-b.png'} />",
+    '',
+    '![Angle](<./images/angle shot.png>)',
+    '![Encoded](./images/my%20shot.png?v=2#top)',
+    '![External](https://cdn.example.com/images/remote.png)',
+    '![Absolute](/project-documentation/voxelworld/images/absolute.png)',
+  ].join('\n');
+  const refs = collectAssetReferences('src/content/docs/voxelworld/guides/page.mdx', raw);
+  assert.deepEqual(refs, [
+    'src/content/docs/voxelworld/guides/images/a.png',
+    'src/content/docs/voxelworld/guides/images/angle shot.png',
+    'src/content/docs/voxelworld/guides/images/download.png',
+    'src/content/docs/voxelworld/guides/images/expr.png',
+    'src/content/docs/voxelworld/guides/images/hero.png',
+    'src/content/docs/voxelworld/guides/images/html.png',
+    'src/content/docs/voxelworld/guides/images/my shot.png',
+    'src/content/docs/voxelworld/guides/images/ref.png',
+    'src/content/docs/voxelworld/guides/images/set-1.png',
+    'src/content/docs/voxelworld/guides/images/set-2.png',
+    'src/content/docs/voxelworld/guides/images/ternary-a.png',
+    'src/content/docs/voxelworld/guides/images/ternary-b.png',
+    'src/content/docs/voxelworld/shared/images/card.png',
+    'src/content/docs/voxelworld/shared/images/spec.pdf',
+  ]);
+  // External images and absolute site paths are not confirmed repo-relative references.
+  assert.equal(refs.includes('src/content/docs/voxelworld/guides/images/remote.png'), false);
+  assert.equal(refs.includes('src/content/docs/voxelworld/images/absolute.png'), false);
+  assert.equal(refs.some((ref) => ref.includes('1x') || ref.includes('set-2.png 2x')), false);
+});
+
 test('asset reference index maps images to every referencing page', () => {
   const pages = [
     { path: 'src/content/docs/voxelworld/index.mdx', text: '![A](./images/shared.png) ![B](./images/only-a.png)' },
@@ -90,6 +146,78 @@ test('asset reference index maps images to every referencing page', () => {
     'src/content/docs/voxelworld/index.mdx',
   ]);
   assert.deepEqual(pagesReferencingAsset(pages, 'src/content/docs/voxelworld/images/unused.png'), []);
+});
+
+test('uncertain asset usage is reported separately for absolute, dynamic and unresolved syntax', () => {
+  const pages = [
+    {
+      path: 'src/content/docs/voxelworld/index.mdx',
+      text: [
+        '---',
+        'title: Home',
+        'description: Test.',
+        '---',
+        '',
+        '<Card image="/project-documentation/voxelworld/images/absolute.png" />',
+        '',
+        '<Card image={heroShot} />',
+      ].join('\n'),
+    },
+    {
+      path: 'src/content/docs/voxelworld/dynamic.mdx',
+      text: '---\ntitle: Dynamic\ndescription: Test.\n---\n\n<img src={`/images/${name}.png`} />',
+    },
+    {
+      path: 'src/content/docs/voxelworld/broken.mdx',
+      text: '---\ntitle: Broken\ndescription: Test.\n---\n\n![Escape](../../../../../images/escape.png)',
+    },
+    {
+      path: 'src/content/docs/voxelworld/confirmed.mdx',
+      text: [
+        '---',
+        'title: Confirmed',
+        'description: Test.',
+        '---',
+        '',
+        '![Confirmed](./images/absolute.png)',
+        '',
+        '<Card image={heroShot} />',
+      ].join('\n'),
+    },
+  ];
+  const assets = [
+    'src/content/docs/voxelworld/images/absolute.png',
+    'src/content/docs/voxelworld/images/hero-shot.png',
+    'src/content/docs/voxelworld/images/escape.png',
+    'src/content/docs/voxelworld/images/unrelated.png',
+  ];
+  const index = pages[0].path;
+  const dynamic = pages[1].path;
+  const broken = pages[2].path;
+  const confirmed = pages[3].path;
+  const uncertain = assetUncertainReferences(pages, assets);
+
+  const absolute = uncertain.get(assets[0]) ?? [];
+  assert.ok(absolute.some((entry) => entry.pagePath === index && /absolute site path/.test(entry.reason)));
+  assert.ok(absolute.some((entry) => entry.pagePath === dynamic && /dynamic image path/.test(entry.reason)));
+  assert.equal(absolute.some((entry) => entry.pagePath === confirmed), false, 'confirmed page is not repeated as uncertain');
+
+  const hero = uncertain.get(assets[1]) ?? [];
+  assert.ok(hero.some((entry) => entry.pagePath === index && /dynamic expression/.test(entry.reason)));
+  assert.ok(hero.some((entry) => entry.pagePath === dynamic && /dynamic image path/.test(entry.reason)));
+
+  const escaped = uncertain.get(assets[2]) ?? [];
+  assert.ok(escaped.some((entry) => entry.pagePath === broken && /unresolved reference/.test(entry.reason)));
+
+  // The dynamic template on dynamic.mdx could resolve to any images/ file, so
+  // it is the only uncertainty recorded for an otherwise unreferenced asset.
+  const unrelated = uncertain.get(assets[3]) ?? [];
+  assert.deepEqual(unrelated.map((entry) => entry.pagePath), [dynamic]);
+  const withoutWildcard = assetUncertainReferences(
+    pages.filter((page) => page.path !== dynamic),
+    [assets[3]]
+  );
+  assert.equal(withoutWildcard.has(assets[3]), false, 'a truly unreferenced asset has no uncertainty');
 });
 
 test('asset locations follow the colocated page-directory convention', () => {

@@ -74,6 +74,21 @@ export function parseFrontmatter(frontmatter: string): Record<string, unknown> {
   return isRecord(data) ? data : {};
 }
 
+/**
+ * Validate directly edited YAML frontmatter. Returns an error message or null.
+ * Empty frontmatter is allowed (the page then has no metadata keys).
+ */
+export function validateFrontmatterText(frontmatter: string): string | null {
+  if (!frontmatter.trim()) return null;
+  const doc = parseDocument(frontmatter);
+  if (doc.errors.length) return 'Frontmatter is not valid YAML: ' + doc.errors[0].message;
+  const data = doc.toJS();
+  if (data !== null && (typeof data !== 'object' || Array.isArray(data))) {
+    return 'Frontmatter must be a YAML mapping of key: value pairs.';
+  }
+  return null;
+}
+
 function orderValue(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);

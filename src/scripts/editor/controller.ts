@@ -8,6 +8,8 @@
 import type { Editor } from '@tiptap/core';
 import type { DocNode, EditorDocument } from '../../lib/editor/types.ts';
 
+export type ImageAlign = 'left' | 'center' | 'right';
+
 export interface DocumentImage {
   /** Repo-relative src written into Markdown, e.g. ./images/shot.png. */
   src: string;
@@ -16,6 +18,7 @@ export interface DocumentImage {
   caption: string | null;
   /** Rendered width in percent, or null for natural width. */
   width: number | null;
+  align?: ImageAlign | null;
 }
 
 export interface ImageUploadDetails {
@@ -23,6 +26,7 @@ export interface ImageUploadDetails {
   title: string | null;
   caption: string | null;
   width: number | null;
+  align?: ImageAlign | null;
 }
 
 export interface EditorPageLink {
@@ -30,6 +34,27 @@ export interface EditorPageLink {
   label: string;
   /** Path relative to the current page, e.g. ../guides/saving/. */
   href: string;
+  /** Repository path of the page, when known (used by Open page). */
+  path?: string;
+  /** Live URL of the page, when known. */
+  liveUrl?: string;
+}
+
+/** One existing repository image offered by the editor's asset picker. */
+export interface EditorAsset {
+  path: string;
+  name: string;
+  /** Markdown src relative to the open page, e.g. ../images/shot.png. */
+  src: string;
+  /** Displayable URL (raw GitHub URL with a version query). */
+  url: string;
+  size?: number;
+  directory: string;
+}
+
+export interface LinkFeedback {
+  level: 'warn' | 'error';
+  message: string;
 }
 
 export interface EditorRuntimeOptions {
@@ -46,12 +71,20 @@ export interface EditorRuntimeOptions {
    * the src to insert; null cancels.
    */
   uploadImage: (file: File, details: ImageUploadDetails) => Promise<DocumentImage | null>;
-  /** Open the shell's raw-MDX editor for an mdxBlock at a document position. */
+  /** Open the shell's raw-MDX editor for an mdxBlock/mdxImport at a document position. */
   onEditRawBlock: (position: number, node: DocNode) => void;
   /** Called on every user edit (not on programmatic setDocument). */
   onChange: () => void;
   /** Page links offered by the link dialog for internal navigation. */
   internalLinks: EditorPageLink[];
+  /** Existing repository images offered by the image dialog's Library tab. */
+  listAssets?: () => Promise<EditorAsset[]>;
+  /** Replace a pending or committed image file (existing replace-in-place workflow). */
+  replaceImage?: (src: string, file: File) => Promise<{ src: string } | null>;
+  /** Live link feedback (broken internal page warning, etc.) shown in the link dialog. */
+  checkLink?: (href: string) => LinkFeedback | null;
+  /** Open another documentation page from the link dialog's document picker. */
+  onOpenPage?: (path: string) => void;
 }
 
 export interface EditorRuntime {

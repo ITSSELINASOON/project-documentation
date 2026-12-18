@@ -17,10 +17,17 @@
 import { createEditorRuntime } from './editor/index.ts';
 import type {
   DocumentImage,
+  EditorAsset,
   EditorPageLink,
   EditorRuntime,
+  ImageAlign,
   ImageUploadDetails,
+  LinkFeedback,
 } from './editor/controller.ts';
+import { createSourceEditor, type SourceEditorController } from './editor/source-editor.ts';
+import { iconSvg } from './editor/icons.ts';
+import { createOutline, type OutlineController } from './console/outline.ts';
+import { createInspector, type InspectorController } from './console/inspector.ts';
 import {
   GitHubClient,
   GitHubError,
@@ -41,10 +48,30 @@ import {
   createFrontmatter,
   joinPage,
   parseFrontmatter,
+  readMeta,
   readPreviewMeta,
+  validateFrontmatterText,
 } from '../lib/editor/frontmatter.ts';
-import { countWords, validatePage, type Issue } from '../lib/editor/validation.ts';
-import type { EditorDocument, PageMeta, PreviewMeta } from '../lib/editor/types.ts';
+import { countWords, validatePage, walkNodes, type Issue } from '../lib/editor/validation.ts';
+import type { EditorDocument, Eol, PageMeta, PreviewMeta } from '../lib/editor/types.ts';
+import {
+  collectDocumentDiagnostics,
+  collectOutlineHeadings,
+  computeDocumentStats,
+  type OutlineHeading,
+} from '../lib/editor/document-stats.ts';
+import { pageRoute, resolveInternalRoute } from '../lib/editor/routes.ts';
+import { lineColumnAt } from '../lib/editor/source-logic.ts';
+import {
+  draftIsRedundant,
+  pruneDrafts,
+  readDraft,
+  removeDraft,
+  writeDraft,
+  type DraftPendingImage,
+  type DraftStorage,
+  type LocalDraft,
+} from '../lib/console/drafts.ts';
 import { renderPreviewDocument } from '../lib/editor/preview.ts';
 import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, hexColor, safeAccent } from '../lib/project-meta.ts';
 import { buildDashboardModel, type DashboardModel } from '../lib/dashboard.ts';
@@ -62,10 +89,12 @@ import {
   assetExtension,
   assetSrcForPage,
   imageExtensionForMime,
+  isAssetRepoPath,
   mimeForAssetExtension,
   resolveAssetFileName,
   validateImageFile,
 } from '../lib/console/assets.ts';
+import { checkLinkHref } from '../lib/editor/url-policy.ts';
 import {
   deletePages,
   duplicatePages,
@@ -143,6 +172,7 @@ interface PendingImage {
   repoPath: string;
   base64: string;
   dataUrl: string;
+  mime: string;
   bytes: number;
   alt: string;
   title: string | null;
@@ -150,10 +180,17 @@ interface PendingImage {
   width: number | null;
 }
 
-type EditorMode = 'edit' | 'split' | 'preview';
+type EditorMode = 'edit' | 'source' | 'preview';
 type ExplorerSort = 'folder' | 'path' | 'title';
 type ProjectView = 'pages' | 'assets';
 type AssetScope = 'project' | 'site';
+
+interface DraftUiState {
+  tone: 'idle' | 'ok' | 'warn' | 'err';
+  label: string;
+  detail: string;
+  exists: boolean;
+}
 
 interface EditorUi {
   title: HTMLInputElement;
@@ -169,6 +206,25 @@ interface EditorUi {
   details: HTMLButtonElement;
   source: HTMLButtonElement;
   modes: Map<EditorMode, HTMLButtonElement>;
+  /* Phase 4 workspace */
+  pageRoot: HTMLElement;
+  editorBody: HTMLElement;
+  outlinePanel: HTMLElement;
+  inspectorPanel: HTMLElement;
+  outlineButton: HTMLButtonElement;
+  inspectorButton: HTMLButtonElement;
+  outline: OutlineController | null;
+  inspector: InspectorController | null;
+  sourceEditor: SourceEditorController | null;
+  draftIndicator: HTMLElement;
+  draftBannerHost: HTMLElement;
+  sourceDiagnosticTimer: number | null;
+  selectionTimer: number | null;
+  headings: OutlineHeading[];
+  sourceHeadingLines: number[];
+  activeHeading: number | null;
+  reading: HTMLElement;
+  selectionCleanup: (() => void) | null;
 }
 type StatusKind = 'idle' | 'ok' | 'warn' | 'err';
 
@@ -248,6 +304,16 @@ interface ConsoleState {
   assetsError: string;
   assetsLoading: boolean;
   assetsSeq: number;
+  /* Phase 4 editor workspace state */
+  outlineOpen: boolean;
+  inspectorOpen: boolean;
+  availableDraft: LocalDraft | null;
+  draftState: DraftUiState;
+  draftTimer: number | null;
+  analysisTimer: number | null;
+  imageCheckTimer: number | null;
+  missingImages: string[];
+  imageVersions: Map<string, number>;
 }
 
 const state: ConsoleState = {
@@ -296,6 +362,15 @@ const state: ConsoleState = {
   assetsError: '',
   assetsLoading: false,
   assetsSeq: 0,
+  outlineOpen: true,
+  inspectorOpen: true,
+  availableDraft: null,
+  draftState: { tone: 'idle', label: 'No local draft', detail: '', exists: false },
+  draftTimer: null,
+  analysisTimer: null,
+  imageCheckTimer: null,
+  missingImages: [],
+  imageVersions: new Map(),
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -509,6 +584,8 @@ function toast(kind: 'ok' | 'warn' | 'err' | 'idle', title: string, message?: st
     href && isHttpUrl(href) ? h('a', { href, target: '_blank', rel: 'noreferrer', text: 'View commit on GitHub' }) : null
   );
   host.append(node);
+  // Keep bursts (for example move warnings) from burying the editor panels.
+  while (host.childElementCount > 3) host.firstElementChild?.remove();
   window.setTimeout(() => node.remove(), kind === 'err' ? 9000 : 6000);
 }
 
@@ -918,13 +995,20 @@ async function guardDirty(): Promise<boolean> {
   const pendingNote = state.pending.size
     ? ' ' + plural(state.pending.size, 'staged image') + ' would also be discarded.'
     : '';
-  return confirmDialog({
+  const confirmed = await confirmDialog({
     title: 'Discard unsaved changes?',
     message: '“' + pageDisplayPath(page.path, state.config.contentRoot) + '” has changes that have not been committed.',
-    detail: 'Leaving now discards them.' + pendingNote + ' Use Save to commit them to GitHub instead.',
+    detail:
+      'Leaving now discards them and deletes the matching local draft.' +
+      pendingNote +
+      ' Use Save to commit them to GitHub instead.',
     confirmLabel: 'Discard changes',
     danger: true,
   });
+  // An explicit discard also removes the local draft, otherwise the next open
+  // would offer to restore changes the user just chose to discard.
+  if (confirmed) discardDraftForPage(page.path);
+  return confirmed;
 }
 
 /* ----------------------------------------------------------- op helpers */
@@ -1105,13 +1189,31 @@ function wireChrome(): void {
       event.preventDefault();
       const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
       if (state.page && !state.busy && state.dialogs.length === 0 && !state.drawer && !editorDialogOpen) {
+        // Ctrl/Cmd+S saves the local draft synchronously before opening the commit review.
+        saveDraftNow('shortcut');
         void openReview();
+      }
+    }
+    if (modifier && !event.altKey && event.key.toLowerCase() === 'f') {
+      if (state.page && editorUi && state.dialogs.length === 0 && !state.drawer) {
+        const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
+        if (!editorDialogOpen) {
+          if (state.mode === 'source' && editorUi.sourceEditor) {
+            event.preventDefault();
+            editorUi.sourceEditor.focusFind();
+          } else if (state.mode === 'edit' && state.runtime) {
+            event.preventDefault();
+            openVisualFind();
+          }
+        }
       }
     }
   });
 
   window.addEventListener('beforeunload', (event) => {
     if (!state.page?.dirty && state.pending.size === 0) return;
+    // Synchronous local draft write so a refresh/close keeps unsaved work.
+    saveDraftNow('beforeunload');
     event.preventDefault();
     event.returnValue = '';
   });
@@ -2065,9 +2167,14 @@ function copyPathCandidate(rel: string, taken: Set<string>): string {
   return candidate;
 }
 
+/**
+ * Reload remote page data after a conflict without touching local work: the
+ * open editor (unsaved edits, pending uploads) is left alone, and the explorer
+ * selection is preserved as far as the paths still exist. loadPages() prunes
+ * any selected path that disappeared upstream.
+ */
 async function reloadProjectPages(): Promise<void> {
   state.imageDirCache.clear();
-  resetExplorerSelection();
   if (state.project) await loadPages();
   else await loadProjects();
 }
@@ -3031,6 +3138,7 @@ function confirmDeleteAsset(asset: AssetEntry, errorNode: HTMLElement): void {
 
 function renderAssetCard(asset: AssetEntry, inventory: AssetInventory, scopeSlug: string | null): HTMLElement {
   const refs = inventory.references.get(asset.path) ?? [];
+  const uncertain = inventory.uncertainReferences.get(asset.path) ?? [];
   const defaultPage = scopeSlug
     ? projectDirectory(state.config.contentRoot, scopeSlug) + '/index.mdx'
     : state.config.contentRoot.replace(/\/$/, '') + '/index.mdx';
@@ -3081,13 +3189,33 @@ function renderAssetCard(asset: AssetEntry, inventory: AssetInventory, scopeSlug
       'div',
       { class: 'ad-asset-usage' },
       h('span', {
-        class: 'ad-pill' + (refs.length ? ' is-warning' : ''),
+        class: 'ad-pill' + (refs.length ? ' is-warning' : uncertain.length ? ' is-uncertain' : ''),
         'data-testid': 'asset-usage',
-        text: refs.length ? 'Used by ' + plural(refs.length, 'page') : 'Unused',
+        text: refs.length
+          ? 'Used by ' + plural(refs.length, 'page')
+          : uncertain.length
+            ? 'Uncertain usage'
+            : 'Unused',
       }),
       refs.length
         ? h('ul', { class: 'ad-asset-refs' }, ...refs.map((ref) => h('li', { text: pageDisplayPath(ref, state.config.contentRoot) })))
-        : h('span', { class: 'ad-dash-card-note', text: 'No page references this image.' })
+        : uncertain.length
+          ? h(
+              'div',
+              { class: 'ad-asset-uncertain', 'data-testid': 'asset-uncertain-refs' },
+              h('span', {
+                class: 'ad-dash-card-note',
+                text: 'No confirmed reference, but usage could not be ruled out (deletion is blocked):',
+              }),
+              h(
+                'ul',
+                { class: 'ad-asset-refs' },
+                ...uncertain.map((entry) =>
+                  h('li', { text: pageDisplayPath(entry.pagePath, state.config.contentRoot) + ' — ' + entry.reason })
+                )
+              )
+            )
+          : h('span', { class: 'ad-dash-card-note', text: 'No page references this image.' })
     ),
     h(
       'div',
@@ -3871,7 +3999,9 @@ async function runDeleteProject(
   setDialogBusy(handle, true);
   remove.textContent = 'Deleting…';
   try {
-    const deleted = await deleteProjectTree(client, projectOpsConfig(), project.slug);
+    // Delete exactly the snapshot whose counts the confirmation dialog showed;
+    // any concurrent change conflicts and asks for a fresh review.
+    const deleted = await deleteProjectTree(client, projectOpsConfig(), project.slug, { prepared });
     handle.close();
     state.projectsSha =
       (await readTextStable(state.config.projectsFile, deleted.projectsContent))?.sha ?? state.projectsSha;
@@ -3950,17 +4080,242 @@ function refreshEditorChrome(): void {
   const dirty = page.dirty || state.pending.size > 0;
   editorUi.dirty.textContent = dirty ? 'Unsaved changes' : 'Saved';
   editorUi.dirty.classList.toggle('is-dirty', dirty);
-  editorUi.words.textContent = state.runtime ? plural(countWords(state.runtime.getDocument()), 'word') : '';
+  if (!editorUi.words.textContent) {
+    editorUi.words.textContent = state.runtime ? plural(countWords(state.runtime.getDocument()), 'word') : '';
+  }
   editorUi.badge.textContent = page.isNew ? 'New page' : page.dirty ? 'Edited' : 'Copies GitHub';
   editorUi.save.disabled = state.busy || (!dirty && !page.isNew);
+  paintDraftIndicator();
 }
 
 function markDirty(): void {
-  if (!state.page) return;
-  state.page.dirty = true;
-  state.page.revision += 1;
+  const page = state.page;
+  if (!page) return;
+  page.dirty = true;
+  page.revision += 1;
   refreshEditorChrome();
   schedulePreview(180);
+  scheduleDraftSave();
+  scheduleAnalysis(160);
+}
+
+/* ---------------------------------------------------------- drafts (local) */
+
+function draftStorageOrNull(): DraftStorage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function toPageEol(text: string, eol: Eol): string {
+  const lf = text.replace(/\r\n/g, '\n');
+  return eol === 'crlf' ? lf.replace(/\n/g, '\r\n') : lf;
+}
+
+function pendingDraftImages(): DraftPendingImage[] {
+  return [...state.pending.values()].map((image) => ({
+    src: image.src,
+    repoPath: image.repoPath,
+    base64: image.base64,
+    type: image.mime,
+    bytes: image.bytes,
+    alt: image.alt,
+    title: image.title,
+    caption: image.caption,
+    width: image.width,
+  }));
+}
+
+function formatDraftTime(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return 'unknown time';
+  }
+}
+
+function cancelDraftTimer(): void {
+  if (state.draftTimer !== null) {
+    window.clearTimeout(state.draftTimer);
+    state.draftTimer = null;
+  }
+}
+
+function paintDraftIndicator(): void {
+  const ui = editorUi;
+  if (!ui) return;
+  ui.draftIndicator.textContent = state.draftState.label;
+  ui.draftIndicator.className = 'ad-draft-indicator is-' + state.draftState.tone;
+  ui.draftIndicator.title = state.draftState.detail || state.draftState.label;
+  const exists = state.availableDraft && state.page && state.availableDraft.path === state.page.path;
+  ui.draftBannerHost.hidden = !exists;
+}
+
+function setDraftUi(tone: DraftUiState['tone'], label: string, detail: string, exists = false): void {
+  state.draftState = { tone, label, detail, exists };
+  paintDraftIndicator();
+}
+
+/** Remove the local draft for a page (explicit discard / commit / reload). */
+function discardDraftForPage(path: string): void {
+  cancelDraftTimer();
+  const storage = draftStorageOrNull();
+  if (storage) removeDraft(storage, state.config.repo, state.config.branch, path);
+  if (state.availableDraft && state.availableDraft.path === path) state.availableDraft = null;
+}
+
+function serializeCurrentSourceRaw(): string {
+  const page = state.page;
+  if (!page) return '';
+  if (state.mode === 'source' && editorUi?.sourceEditor) {
+    return toPageEol(editorUi.sourceEditor.getValue(), page.snapshot.eol);
+  }
+  try {
+    return currentPageSource();
+  } catch {
+    return page.snapshot.raw;
+  }
+}
+
+function saveDraftNow(reason: 'auto' | 'manual' | 'shortcut' | 'beforeunload' = 'auto'): boolean {
+  const page = state.page;
+  const ui = editorUi;
+  const storage = draftStorageOrNull();
+  cancelDraftTimer();
+  if (!page || !ui || !storage) return false;
+  const hasWork = page.dirty || page.isNew || state.pending.size > 0;
+  if (!hasWork) return false;
+  let content = '';
+  try {
+    content = serializeCurrentSourceRaw();
+  } catch {
+    content = page.snapshot.raw;
+  }
+  const result = writeDraft(storage, {
+    repo: state.config.repo,
+    branch: state.config.branch,
+    path: page.path,
+    baseSha: page.isNew ? null : page.sha,
+    content,
+    updatedAt: Date.now(),
+    pending: pendingDraftImages(),
+  });
+  if (result.ok) {
+    pruneDrafts(storage, state.config.repo, state.config.branch);
+    state.availableDraft = null;
+    setDraftUi(
+      'ok',
+      'Saved locally',
+      'Local draft saved in this browser at ' +
+        formatDraftTime(Date.now()) +
+        '. Saved locally is not committed to GitHub and not deployed.',
+      true
+    );
+    scheduleAnalysis(80);
+    return true;
+  }
+  setDraftUi('err', 'Local save failed', result.error ?? 'Browser storage is unavailable.', false);
+  if (reason === 'manual' || reason === 'shortcut') toast('err', 'Local draft not saved', state.draftState.detail);
+  scheduleAnalysis(80);
+  return false;
+}
+
+function scheduleDraftSave(delay = 700): void {
+  if (!state.page) return;
+  cancelDraftTimer();
+  setDraftUi(
+    'warn',
+    'Saving locally…',
+    'Local autosave pending. This is a browser draft, not a GitHub commit.',
+    state.draftState.exists
+  );
+  state.draftTimer = window.setTimeout(() => {
+    state.draftTimer = null;
+    saveDraftNow('auto');
+  }, Math.max(50, delay));
+}
+
+function manualSaveDraft(): void {
+  const page = state.page;
+  if (!page) return;
+  if (!(page.dirty || page.isNew || state.pending.size > 0)) {
+    setDraftUi('idle', 'No unsaved changes', 'Nothing to save locally; this page matches the loaded or committed state.', false);
+    scheduleAnalysis(60);
+    toast('ok', 'Nothing to save locally', 'The page matches the loaded or committed state.');
+    return;
+  }
+  if (saveDraftNow('manual')) {
+    toast('ok', 'Local draft saved', 'Stored in this browser only. It is not committed to GitHub or deployed.');
+  }
+}
+
+function renderDraftBanner(): void {
+  const ui = editorUi;
+  const page = state.page;
+  if (!ui) return;
+  const draft = state.availableDraft;
+  if (!page || !draft || draft.path !== page.path) {
+    ui.draftBannerHost.replaceChildren();
+    ui.draftBannerHost.hidden = true;
+    return;
+  }
+  ui.draftBannerHost.hidden = false;
+  const remoteChanged = Boolean(draft.baseSha && page.sha && draft.baseSha !== page.sha);
+  const pendingCount = draft.pending.length;
+  const message =
+    'Local draft from ' +
+    formatDraftTime(draft.updatedAt) +
+    ' found' +
+    (pendingCount ? ' with ' + plural(pendingCount, 'staged image') : '') +
+    '. ' +
+    (remoteChanged
+      ? 'Remote changes detected: GitHub has a newer version than the one this draft was based on.'
+      : 'The loaded page still shows the GitHub version until you restore it.');
+  ui.draftBannerHost.replaceChildren(
+    h(
+      'div',
+      {
+        class: 'ad-draft-banner' + (remoteChanged ? ' is-remote-changed' : ''),
+        'data-testid': 'draft-banner',
+        role: 'status',
+      },
+      h(
+        'div',
+        { class: 'ad-draft-banner-text' },
+        h('strong', { text: remoteChanged ? 'Remote changes detected — local draft available' : 'Local draft available' }),
+        h('span', { text: message })
+      ),
+      h(
+        'div',
+        { class: 'ad-draft-banner-actions' },
+        h('button', {
+          class: 'ad-btn primary small',
+          type: 'button',
+          text: remoteChanged ? 'Restore anyway' : 'Restore draft',
+          title: remoteChanged
+            ? 'Restore the local draft over the newer GitHub version; committing will overwrite the remote changes unless you copy them first.'
+            : 'Load the local draft into the editor (not committed yet)',
+          'data-testid': 'draft-restore',
+          onclick: () => restoreAvailableDraft(),
+        }),
+        h('button', {
+          class: 'ad-btn ghost small',
+          type: 'button',
+          text: 'Discard draft',
+          'data-testid': 'draft-discard',
+          onclick: () => discardAvailableDraft(),
+        })
+      )
+    )
+  );
 }
 
 function destroyRuntime(): void {
@@ -3968,6 +4323,27 @@ function destroyRuntime(): void {
     window.clearTimeout(state.previewTimer);
     state.previewTimer = null;
   }
+  cancelDraftTimer();
+  if (state.analysisTimer !== null) {
+    window.clearTimeout(state.analysisTimer);
+    state.analysisTimer = null;
+  }
+  if (state.imageCheckTimer !== null) {
+    window.clearTimeout(state.imageCheckTimer);
+    state.imageCheckTimer = null;
+  }
+  if (editorUi) {
+    if (editorUi.sourceDiagnosticTimer !== null) window.clearTimeout(editorUi.sourceDiagnosticTimer);
+    if (editorUi.selectionTimer !== null) window.clearTimeout(editorUi.selectionTimer);
+    editorUi.selectionCleanup?.();
+    editorUi.sourceEditor?.destroy();
+    editorUi.sourceEditor = null;
+    editorUi.outline?.destroy();
+    editorUi.outline = null;
+    editorUi.inspector?.destroy();
+    editorUi.inspector = null;
+  }
+  for (const bar of Array.from(document.querySelectorAll<HTMLElement>('.ad-visual-find'))) bar.remove();
   if (state.runtime) {
     try {
       state.runtime.destroy();
@@ -3979,7 +4355,250 @@ function destroyRuntime(): void {
   editorUi = null;
 }
 
-/* --------------------------------------------------------------- preview */
+/* ------------------------------------------------------- outline/analysis */
+
+function plainHeadingText(value: string): string {
+  return value
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/[`*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Source line numbers for outline headings, skipping fenced code blocks. */
+function locateSourceHeadingLines(source: string, headings: OutlineHeading[]): number[] {
+  const candidates: Array<{ line: number; level: number; text: string }> = [];
+  const lines = source.split('\n');
+  let fence: { char: string; length: number } | null = null;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fence) fence = { char: marker[0], length: marker.length };
+      else if (marker[0] === fence.char && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const match = /^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/.exec(line);
+    if (!match) continue;
+    candidates.push({ line: index + 1, level: match[1].length, text: plainHeadingText(match[2]) });
+  }
+  const result: number[] = [];
+  let cursor = 0;
+  for (const heading of headings) {
+    let found = -1;
+    for (let index = cursor; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      if (candidate.level === heading.level && candidate.text === heading.text) {
+        found = index;
+        break;
+      }
+    }
+    if (found < 0) {
+      for (let index = cursor; index < candidates.length; index += 1) {
+        if (candidates[index].level === heading.level) {
+          found = index;
+          break;
+        }
+      }
+    }
+    if (found >= 0) {
+      result.push(candidates[found].line);
+      cursor = found + 1;
+    } else {
+      result.push(-1);
+    }
+  }
+  return result;
+}
+
+function currentAnalysisInput(): { document: EditorDocument; meta: PageMeta } | null {
+  const page = state.page;
+  if (!page) return null;
+  if (state.mode === 'source' && editorUi?.sourceEditor) {
+    try {
+      const parsed = parsePage(toPageEol(editorUi.sourceEditor.getValue(), page.snapshot.eol));
+      return { document: parsed.document, meta: parsed.meta };
+    } catch {
+      return null;
+    }
+  }
+  return {
+    document: state.runtime ? state.runtime.getDocument() : page.snapshot.document,
+    meta: page.meta,
+  };
+}
+
+function scheduleAnalysis(delay = 180): void {
+  if (!state.page) return;
+  if (state.analysisTimer !== null) window.clearTimeout(state.analysisTimer);
+  state.analysisTimer = window.setTimeout(() => {
+    state.analysisTimer = null;
+    runAnalysis();
+  }, Math.max(0, delay));
+}
+
+function refreshOutlineActive(): void {
+  const ui = editorUi;
+  if (!ui || !state.page) return;
+  let active: number | null = null;
+  if (state.mode === 'source' && ui.sourceEditor) {
+    const source = ui.sourceEditor.getValue();
+    const line = lineColumnAt(source, ui.sourceEditor.textarea.selectionStart ?? 0).line;
+    for (let index = 0; index < ui.headings.length; index += 1) {
+      if (ui.sourceHeadingLines[index] >= 1 && ui.sourceHeadingLines[index] <= line) active = index;
+    }
+  } else if (state.mode === 'edit' && state.runtime) {
+    const pos = state.runtime.editor.state.selection.from;
+    for (let index = 0; index < ui.headings.length; index += 1) {
+      if (ui.headings[index].pos <= pos) active = index;
+    }
+  }
+  if (active === ui.activeHeading && state.mode !== 'source') return;
+  ui.activeHeading = active;
+  ui.outline?.update(ui.headings, active);
+}
+
+function scheduleOutlineActive(): void {
+  const ui = editorUi;
+  if (!ui) return;
+  if (ui.selectionTimer !== null) return;
+  ui.selectionTimer = window.setTimeout(() => {
+    if (!editorUi) return;
+    editorUi.selectionTimer = null;
+    refreshOutlineActive();
+  }, 40);
+}
+
+function runAnalysis(): void {
+  const page = state.page;
+  const ui = editorUi;
+  if (!page || !ui) return;
+  const input = currentAnalysisInput();
+  if (!input) return;
+  const stats = computeDocumentStats(input.document);
+  const headings = collectOutlineHeadings(input.document);
+  let active: number | null = null;
+  let sourceLines: number[] = [];
+  if (state.mode === 'source' && ui.sourceEditor) {
+    const source = ui.sourceEditor.getValue();
+    sourceLines = locateSourceHeadingLines(source, headings);
+    const line = lineColumnAt(source, ui.sourceEditor.textarea.selectionStart ?? 0).line;
+    for (let index = 0; index < headings.length; index += 1) {
+      if (sourceLines[index] >= 1 && sourceLines[index] <= line) active = index;
+    }
+  } else if (state.runtime) {
+    const pos = state.runtime.editor.state.selection.from;
+    for (let index = 0; index < headings.length; index += 1) {
+      if (headings[index].pos <= pos) active = index;
+      else break;
+    }
+  }
+  ui.headings = headings;
+  ui.sourceHeadingLines = sourceLines;
+  ui.activeHeading = active;
+  ui.outline?.update(headings, active);
+
+  let issues: Issue[] = [
+    ...validatePage(input.document, input.meta),
+    ...collectDocumentDiagnostics(input.document, {
+      pagePath: page.path,
+      knownPagePaths: state.pages.map((entry) => entry.path),
+      contentRoot: state.config.contentRoot,
+      siteBase: state.config.siteBase,
+      missingImages: state.missingImages,
+    }),
+  ];
+  const seen = new Set<string>();
+  issues = issues.filter((issue) => {
+    const key = issue.level + ':' + issue.message;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  ui.inspector?.setAnalysis({ stats, issues, draft: state.draftState });
+  ui.words.textContent = plural(stats.words, 'word');
+  ui.reading.textContent = stats.readingMinutes ? stats.readingMinutes + ' min read' : '';
+  scheduleImageCheck(input.document);
+}
+
+function scheduleImageCheck(document: EditorDocument): void {
+  if (state.imageCheckTimer !== null) window.clearTimeout(state.imageCheckTimer);
+  state.imageCheckTimer = window.setTimeout(() => {
+    state.imageCheckTimer = null;
+    void checkMissingImages(document);
+  }, 700);
+}
+
+async function checkMissingImages(document: EditorDocument): Promise<void> {
+  const page = state.page;
+  const client = state.client;
+  if (!page || !client) return;
+  const references = new Map<string, string>();
+  walkNodes(document.content ?? [], (node) => {
+    if (node.type !== 'image') return;
+    const src = typeof node.attrs?.src === 'string' ? node.attrs.src.trim() : '';
+    if (!src || src.startsWith('/') || src.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(src)) return;
+    if (state.pending.has(src)) return;
+    const repoPath = repoPathForAsset(page.path, src);
+    if (repoPath) references.set(repoPath, src);
+  });
+  if (!references.size) {
+    if (state.missingImages.length) {
+      state.missingImages = [];
+      scheduleAnalysis(0);
+    }
+    return;
+  }
+  const byDirectory = new Map<string, Array<{ repoPath: string; src: string }>>();
+  for (const [repoPath, src] of references) {
+    const slash = repoPath.lastIndexOf('/');
+    const directory = slash >= 0 ? repoPath.slice(0, slash) : '';
+    const list = byDirectory.get(directory) ?? [];
+    list.push({ repoPath, src });
+    byDirectory.set(directory, list);
+  }
+  const missing: string[] = [];
+  for (const [directory, entries] of byDirectory) {
+    try {
+      const listing = await client.listDir(directory);
+      const names = new Set(listing.filter((entry) => entry.type === 'file').map((entry) => entry.name));
+      for (const entry of entries) {
+        const name = entry.repoPath.slice(entry.repoPath.lastIndexOf('/') + 1);
+        if (!names.has(name)) missing.push(entry.src);
+      }
+    } catch {
+      // A failed listing is not evidence that an image is missing.
+    }
+  }
+  if (state.page !== page) return;
+  const next = [...new Set(missing)].sort();
+  if (next.join('\n') === state.missingImages.join('\n')) return;
+  state.missingImages = next;
+  scheduleAnalysis(0);
+}
+
+function focusOutlineHeading(heading: OutlineHeading): void {
+  const ui = editorUi;
+  if (!ui || !state.page) return;
+  if (state.mode === 'preview') setMode('edit', false);
+  if (state.mode === 'source' && ui.sourceEditor) {
+    const line = ui.sourceHeadingLines[heading.index] ?? -1;
+    if (line >= 1) ui.sourceEditor.gotoLine(line);
+    return;
+  }
+  const runtime = state.runtime;
+  if (!runtime) return;
+  const current = runtime.editor.state.doc;
+  const target = Math.min(Math.max(0, heading.pos + 1), current.content.size);
+  runtime.editor.chain().focus().setTextSelection(target).scrollIntoView().run();
+  refreshOutlineActive();
+}
+
+/* ---------------------------------------------------------------- preview */
 
 function previewMetaFor(page: OpenPage): PreviewMeta {
   try {
@@ -4008,7 +4627,7 @@ function renderPreview(): void {
   const page = state.page;
   const runtime = state.runtime;
   if (!editorUi || !page || !runtime) return;
-  if (state.mode === 'edit') return;
+  if (state.mode !== 'preview') return;
   let html = '';
   try {
     html = renderPreviewDocument(runtime.getDocument(), {
@@ -4027,6 +4646,164 @@ function renderPreview(): void {
     return;
   }
   editorUi.preview.srcdoc = html;
+}
+
+/* -------------------------------------------------------- workspace panels */
+
+function updateWorkspacePanels(): void {
+  const ui = editorUi;
+  if (!ui) return;
+  ui.editorBody.dataset.outline = state.outlineOpen ? 'open' : 'closed';
+  ui.editorBody.dataset.inspector = state.inspectorOpen ? 'open' : 'closed';
+  ui.outlineButton.classList.toggle('is-active', state.outlineOpen);
+  ui.outlineButton.setAttribute('aria-pressed', state.outlineOpen ? 'true' : 'false');
+  ui.inspectorButton.classList.toggle('is-active', state.inspectorOpen);
+  ui.inspectorButton.setAttribute('aria-pressed', state.inspectorOpen ? 'true' : 'false');
+}
+
+/* -------------------------------------------------------------- visual find */
+
+function openVisualFind(): void {
+  const runtime = state.runtime;
+  if (!runtime || state.mode !== 'edit') return;
+  const existing = document.querySelector<HTMLElement>('.ad-visual-find');
+  if (existing) {
+    existing.querySelector<HTMLInputElement>('input')?.focus();
+    return;
+  }
+  const editor = runtime.editor;
+  const bar = h('div', { class: 'ad-visual-find', 'data-testid': 'visual-find-bar', role: 'search' });
+  const input = h('input', {
+    class: 'ad-input',
+    type: 'text',
+    placeholder: 'Find in document',
+    'aria-label': 'Find in document',
+    'data-testid': 'visual-find-input',
+    spellcheck: 'false',
+  });
+  const count = h('span', { class: 'ad-visual-find-count', 'data-testid': 'visual-find-count', text: '0 matches' });
+  const prev = h('button', { class: 'ad-btn ghost small', type: 'button', text: 'Prev', title: 'Previous match (Shift+Enter)' });
+  const next = h('button', { class: 'ad-btn ghost small', type: 'button', text: 'Next', title: 'Next match (Enter)' });
+  const close = h('button', { class: 'ad-x', type: 'button', text: '×', 'aria-label': 'Close find' });
+  bar.append(input, count, prev, next, close);
+  document.body.append(bar);
+  const collect = (query: string): Array<{ from: number; to: number }> => {
+    const matches: Array<{ from: number; to: number }> = [];
+    if (!query) return matches;
+    const lower = query.toLowerCase();
+    editor.state.doc.descendants((node, pos) => {
+      if (!node.isText) return;
+      const text = node.text ?? '';
+      const haystack = text.toLowerCase();
+      let at = 0;
+      for (;;) {
+        const found = haystack.indexOf(lower, at);
+        if (found < 0) break;
+        matches.push({ from: pos + found, to: pos + found + query.length });
+        at = found + Math.max(1, lower.length);
+      }
+    });
+    return matches;
+  };
+  const step = (backwards: boolean): void => {
+    const query = input.value;
+    const matches = collect(query);
+    if (!matches.length) {
+      count.textContent = query ? 'No matches' : '0 matches';
+      return;
+    }
+    const selection = editor.state.selection;
+    let target: { from: number; to: number };
+    if (!backwards) {
+      target = matches.find((match) => match.from >= selection.to) ?? matches[0];
+    } else {
+      const before = matches.filter((match) => match.to <= selection.from);
+      target = before[before.length - 1] ?? matches[matches.length - 1];
+    }
+    count.textContent = matches.indexOf(target) + 1 + ' of ' + matches.length;
+    editor.chain().focus().setTextSelection({ from: target.from, to: target.to }).scrollIntoView().run();
+    refreshOutlineActive();
+  };
+  const remove = (): void => {
+    bar.remove();
+    editor.commands.focus();
+  };
+  input.addEventListener('input', () => {
+    const matches = collect(input.value);
+    count.textContent = !input.value ? '0 matches' : matches.length ? matches.length + ' match' + (matches.length === 1 ? '' : 'es') : 'No matches';
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      step(event.shiftKey);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      remove();
+    }
+  });
+  prev.addEventListener('mousedown', (event) => event.preventDefault());
+  next.addEventListener('mousedown', (event) => event.preventDefault());
+  prev.addEventListener('click', () => step(true));
+  next.addEventListener('click', () => step(false));
+  close.addEventListener('click', remove);
+  input.focus();
+  input.select();
+}
+
+/* -------------------------------------------------------- shortcut reference */
+
+const SHORTCUT_REFERENCE: Array<[string, string]> = [
+  ['Bold', 'Ctrl/Cmd + B'],
+  ['Italic', 'Ctrl/Cmd + I'],
+  ['Underline', 'Ctrl/Cmd + U'],
+  ['Strikethrough', 'Ctrl/Cmd + Shift + X'],
+  ['Insert / edit link', 'Ctrl/Cmd + K'],
+  ['Heading 1–6', 'Ctrl/Cmd + Alt + 1–6'],
+  ['Numbered list', 'Ctrl/Cmd + Shift + 7'],
+  ['Bullet list', 'Ctrl/Cmd + Shift + 8'],
+  ['Task list', 'Ctrl/Cmd + Shift + 9'],
+  ['Undo / Redo', 'Ctrl/Cmd + Z / Ctrl/Cmd + Shift + Z'],
+  ['Save local draft & review commit', 'Ctrl/Cmd + S'],
+  ['Find in source / document', 'Ctrl/Cmd + F'],
+  ['Close dialog, menu or find bar', 'Escape'],
+];
+
+function openShortcutsDialog(): void {
+  const list = h(
+    'dl',
+    { class: 'ad-shortcuts-list', 'data-testid': 'shortcuts-list' },
+    ...SHORTCUT_REFERENCE.flatMap(([label, keys]) => [
+      h('dt', { text: label }),
+      h('dd', {}, h('kbd', { text: keys })),
+    ])
+  );
+  const body = h(
+    'div',
+    {},
+    h('p', {
+      class: 'ad-hint',
+      text: 'Shortcuts work in the visual editor unless noted. Slash commands are opened by typing / in an empty paragraph or after a space; Arrow keys choose, Enter runs and Escape closes.',
+    }),
+    list
+  );
+  const footer = h('div', { class: 'ad-row end' });
+  footer.style.width = '100%';
+  const close = h('button', {
+    class: 'ad-btn primary',
+    type: 'button',
+    text: 'Close',
+    'data-testid': 'shortcuts-close',
+    onclick: () => handle.close(),
+  });
+  footer.append(close);
+  const handle = openDialog({
+    title: 'Keyboard shortcuts',
+    subtitle: 'Editing reference',
+    body,
+    footer,
+    narrow: true,
+    testId: 'shortcuts-dialog',
+  });
 }
 
 /* --------------------------------------------------------------- images */
@@ -4109,6 +4886,7 @@ async function uploadImage(file: File, details: ImageUploadDetails): Promise<Doc
     repoPath,
     base64,
     dataUrl: 'data:' + mime + ';base64,' + base64,
+    mime,
     bytes: file.size,
     alt: details.alt,
     title: details.title,
@@ -4118,7 +4896,16 @@ async function uploadImage(file: File, details: ImageUploadDetails): Promise<Doc
   existing.add(name);
   refreshEditorChrome();
   schedulePreview(0);
-  return { src, alt: details.alt, title: details.title, caption: details.caption, width: details.width };
+  scheduleDraftSave();
+  scheduleAnalysis(120);
+  return {
+    src,
+    alt: details.alt,
+    title: details.title,
+    caption: details.caption,
+    width: details.width,
+    align: details.align ?? null,
+  };
 }
 
 /* ------------------------------------------------------------ dashboard */
@@ -4588,9 +5375,40 @@ async function openPage(
     };
     state.pending.clear();
     state.imageCache.clear();
+    state.missingImages = [];
     state.projectView = 'pages';
     state.assetsSeq += 1;
     state.assetsLoading = false;
+    // Look for a local draft for this exact page. Never apply it automatically:
+    // the remote version loads first and the banner asks explicitly, flagging
+    // when GitHub has moved on since the draft was written.
+    const storage = draftStorageOrNull();
+    const stored = storage ? readDraft(storage, state.config.repo, state.config.branch, path) : null;
+    if (stored && storage) {
+      if (draftIsRedundant(stored, raw ?? '')) {
+        removeDraft(storage, state.config.repo, state.config.branch, path);
+        state.availableDraft = null;
+        setDraftUi('idle', 'No local draft', 'This page matches the loaded GitHub state.', false);
+      } else {
+        state.availableDraft = stored;
+        const remoteChanged = Boolean(stored.baseSha && state.page.sha && stored.baseSha !== state.page.sha);
+        setDraftUi(
+          'warn',
+          remoteChanged ? 'Remote changes detected' : 'Local draft available',
+          remoteChanged
+            ? 'A local draft from ' +
+                formatDraftTime(stored.updatedAt) +
+                ' exists, but GitHub has a newer version than the one it was based on. Restore or discard it explicitly.'
+            : 'A local draft from ' +
+                formatDraftTime(stored.updatedAt) +
+                ' differs from the loaded page. Restore or discard it explicitly.',
+          true
+        );
+      }
+    } else {
+      state.availableDraft = null;
+      setDraftUi('idle', 'No local draft', 'This page matches the loaded GitHub state.', false);
+    }
     if (!state.pages.some((entry) => entry.path === path)) {
       state.pages.push({ path, name: path.split('/').pop() ?? path, sha: sha ?? '' });
       state.pages.sort(byPath);
@@ -4624,6 +5442,315 @@ async function openPage(
 
 /* --------------------------------------------------------- editor screen */
 
+/* --------------------------------------------------------- editor actions */
+
+async function listEditorAssets(page: OpenPage): Promise<EditorAsset[]> {
+  const client = requireClient();
+  const inventory = await collectAssetInventory(client, opsConfig(), state.project ? state.project.slug : null);
+  return inventory.assets.map((asset) => ({
+    path: asset.path,
+    name: asset.name,
+    src: assetSrcForPage(page.path, asset.path),
+    url: assetThumbUrl(asset),
+    directory: asset.directory,
+    ...(typeof asset.size === 'number' ? { size: asset.size } : {}),
+  }));
+}
+
+async function replaceEditorImage(page: OpenPage, src: string, file: File): Promise<{ src: string } | null> {
+  if (state.page !== page) throw new Error('The open page changed while the image was being replaced. Try again.');
+  const pending = state.pending.get(src);
+  if (pending) {
+    const existingExt = assetExtension(pending.repoPath);
+    const expectedMime = mimeForAssetExtension(existingExt);
+    const mime = (file.type || '').toLowerCase();
+    const problem = validateImageFile(file);
+    if (problem) throw new Error(problem);
+    if (!expectedMime || expectedMime !== mime) {
+      throw new Error('Choose a .' + existingExt + ' image to replace ' + pending.repoPath.slice(pending.repoPath.lastIndexOf('/') + 1) + '.');
+    }
+    const base64 = await readFileBase64(file);
+    if (state.page !== page) throw new Error('The open page changed while the image was being replaced. Try again.');
+    state.pending.set(src, {
+      ...pending,
+      base64,
+      dataUrl: 'data:' + mime + ';base64,' + base64,
+      mime,
+      bytes: file.size,
+    });
+    window.dispatchEvent(new CustomEvent('vw:images-changed'));
+    scheduleDraftSave();
+    scheduleAnalysis(120);
+    toast('ok', 'Staged image replaced', 'The replacement is staged locally and will be committed with the page.');
+    return { src };
+  }
+  const repoPath = repoPathForAsset(page.path, src);
+  if (!repoPath || !isAssetRepoPath(repoPath)) {
+    throw new Error('Replacement is only available for repository images under images/ or staged uploads. Use Edit image to change a remote/public URL destination.');
+  }
+  const problem = validateImageFile(file);
+  if (problem) throw new Error(problem);
+  const base64 = await readFileBase64(file);
+  const result = await replaceAsset(requireClient(), opsConfig(), {
+    path: repoPath,
+    name: file.name || repoPath.slice(repoPath.lastIndexOf('/') + 1),
+    type: file.type,
+    size: file.size,
+    base64,
+  });
+  state.imageDirCache.clear();
+  state.imageCache.clear();
+  state.imageVersions.set(repoPath, (state.imageVersions.get(repoPath) ?? 0) + 1);
+  window.dispatchEvent(new CustomEvent('vw:images-changed'));
+  schedulePreview(0);
+  const display = pageDisplayPath(repoPath, state.config.contentRoot);
+  setStatus('ok', 'Replaced ' + display + ' on GitHub in one commit. The site updates after the next GitHub Pages build.', result.commitUrl);
+  toast('ok', 'Image replaced', display + ' replaced in place (Phase 3 replace workflow); visible after the next Pages rebuild.', result.commitUrl);
+  return { src };
+}
+
+function checkEditorLink(href: string, page: OpenPage): LinkFeedback | null {
+  const check = checkLinkHref(href);
+  if (!check.href) return { level: 'error', message: 'Unsafe link target: use http, https, mailto, tel or a relative path.' };
+  const targetRoute = resolveInternalRoute(href, pageRoute(page.path, state.config.contentRoot), state.config.siteBase);
+  if (!targetRoute) return null;
+  const known = new Set<string>();
+  for (const path of [...state.pages.map((entry) => entry.path), page.path]) {
+    known.add(pageRoute(path, state.config.contentRoot).toLowerCase());
+  }
+  if (!known.has(targetRoute.toLowerCase())) {
+    return {
+      level: 'warn',
+      message: 'Broken link warning: “' + href + '” does not resolve to a page in this project. It can still be inserted, but the dashboard health check will report it.',
+    };
+  }
+  return null;
+}
+
+function applyEditorMeta(next: PageMeta): void {
+  const page = state.page;
+  if (!page) return;
+  page.meta = next;
+  if (editorUi) {
+    editorUi.title.value = next.title;
+    editorUi.inspector?.syncMeta(next);
+  }
+  markDirty();
+  schedulePreview(0);
+  toast('ok', 'Page details updated', 'Not committed yet. Save to write the frontmatter.');
+}
+
+function applyEditorYaml(frontmatter: string, page: OpenPage): PageMeta {
+  if (state.page !== page) throw new Error('The open page changed while these details were being edited. Reopen the page and try again.');
+  const problem = validateFrontmatterText(frontmatter);
+  if (problem) throw new Error(problem);
+  const clean = frontmatter.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  let meta: PageMeta;
+  try {
+    meta = readMeta(clean);
+  } catch (err) {
+    throw new Error(formatError(err));
+  }
+  page.snapshot = { ...page.snapshot, frontmatter: clean, meta };
+  page.meta = meta;
+  if (editorUi) {
+    editorUi.title.value = meta.title;
+    editorUi.inspector?.syncFromPage(meta);
+  }
+  markDirty();
+  schedulePreview(0);
+  toast('ok', 'YAML frontmatter applied', 'Unknown keys and formatting are kept as typed. Not committed yet; Save to commit.');
+  return meta;
+}
+
+/* ----------------------------------------------------------- source mode */
+
+function applySourceBuffer(options: { silent?: boolean } = {}): boolean {
+  const page = state.page;
+  const ui = editorUi;
+  if (!page || !ui?.sourceEditor) return false;
+  const lf = ui.sourceEditor.getValue();
+  const raw = toPageEol(lf, page.snapshot.eol);
+  try {
+    const parsed = parsePage(raw);
+    page.snapshot = parsed;
+    page.meta = parsed.meta;
+    state.runtime?.setDocument(parsed.document);
+    state.runtime?.refreshImages();
+    if (ui.title) ui.title.value = parsed.meta.title;
+    ui.inspector?.syncFromPage(parsed.meta);
+    ui.sourceEditor.setDiagnostic(null);
+    state.missingImages = [];
+    if (!options.silent) refreshEditorChrome();
+    schedulePreview(0);
+    scheduleAnalysis(0);
+    return true;
+  } catch (err) {
+    const message = formatError(err);
+    ui.sourceEditor.setDiagnostic('Source error: ' + message + ' Fix the highlighted source before switching modes or saving.');
+    setStatus('err', 'Source error: ' + message);
+    return false;
+  }
+}
+
+function refreshSourceDiagnostics(): void {
+  const page = state.page;
+  const ui = editorUi;
+  if (!page || !ui?.sourceEditor) return;
+  try {
+    const parsed = parsePage(toPageEol(ui.sourceEditor.getValue(), page.snapshot.eol));
+    const blocking = validatePage(parsed.document, parsed.meta).filter((issue) => issue.level === 'error');
+    if (blocking.length) {
+      ui.sourceEditor.setDiagnostic('Validation: ' + blocking.map((issue) => issue.message).join(' '));
+    } else {
+      ui.sourceEditor.setDiagnostic(null);
+    }
+    scheduleAnalysis(0);
+  } catch (err) {
+    ui.sourceEditor.setDiagnostic('Source error: ' + formatError(err) + ' Fix the source before switching modes or saving.');
+  }
+}
+
+function scheduleSourceDiagnostics(): void {
+  const ui = editorUi;
+  if (!ui) return;
+  if (ui.sourceDiagnosticTimer !== null) window.clearTimeout(ui.sourceDiagnosticTimer);
+  ui.sourceDiagnosticTimer = window.setTimeout(() => {
+    if (!editorUi) return;
+    editorUi.sourceDiagnosticTimer = null;
+    refreshSourceDiagnostics();
+  }, 260);
+}
+
+function syncModeUi(): void {
+  const ui = editorUi;
+  if (!ui) return;
+  ui.area.dataset.mode = state.mode;
+  for (const [name, button] of ui.modes) {
+    const active = name === state.mode;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  ui.toolbar.hidden = state.mode !== 'edit';
+  if (ui.toolbar.parentElement) ui.toolbar.parentElement.hidden = state.mode !== 'edit';
+}
+
+/* -------------------------------------------------------- draft recovery */
+
+function restoreAvailableDraft(): void {
+  const page = state.page;
+  const draft = state.availableDraft;
+  const ui = editorUi;
+  if (!page || !draft || !ui || draft.path !== page.path) return;
+  try {
+    const parsed = parsePage(draft.content);
+    page.snapshot = parsed;
+    page.meta = parsed.meta;
+    state.pending.clear();
+    for (const entry of draft.pending) {
+      if (!entry || typeof entry.src !== 'string' || typeof entry.repoPath !== 'string' || typeof entry.base64 !== 'string') continue;
+      const mime =
+        typeof entry.type === 'string' && entry.type
+          ? entry.type
+          : mimeForAssetExtension(assetExtension(entry.repoPath)) || 'image/png';
+      state.pending.set(entry.src, {
+        src: entry.src,
+        repoPath: entry.repoPath,
+        base64: entry.base64,
+        dataUrl: 'data:' + mime + ';base64,' + entry.base64,
+        mime,
+        bytes: typeof entry.bytes === 'number' ? entry.bytes : 0,
+        alt: typeof entry.alt === 'string' ? entry.alt : '',
+        title: typeof entry.title === 'string' ? entry.title : null,
+        caption: typeof entry.caption === 'string' ? entry.caption : null,
+        width: typeof entry.width === 'number' ? entry.width : null,
+      });
+    }
+    state.runtime?.setDocument(parsed.document);
+    state.runtime?.refreshImages();
+    if (ui.title) ui.title.value = parsed.meta.title;
+    ui.inspector?.syncFromPage(parsed.meta);
+    if (ui.sourceEditor) {
+      ui.sourceEditor.setValue(draft.content.replace(/\r\n/g, '\n'));
+      if (state.mode === 'source') refreshSourceDiagnostics();
+    }
+    state.availableDraft = null;
+    state.missingImages = [];
+    page.dirty = true;
+    page.revision += 1;
+    setDraftUi(
+      'warn',
+      'Draft restored',
+      'Local draft restored from ' +
+        formatDraftTime(draft.updatedAt) +
+        '. It is not committed yet; Save to commit it to GitHub.',
+      true
+    );
+    // Keep the restored draft recoverable if the tab crashes before the next autosave.
+    scheduleDraftSave(900);
+    refreshEditorChrome();
+    renderDraftBanner();
+    schedulePreview(0);
+    scheduleAnalysis(0);
+    toast('ok', 'Draft restored', 'Restored the local draft. It is not committed until you save and commit.');
+  } catch (err) {
+    toast('err', 'Draft could not be restored', formatError(err));
+    setStatus('err', 'Draft could not be restored: ' + formatError(err));
+  }
+}
+
+function discardAvailableDraft(): void {
+  const draft = state.availableDraft;
+  if (!draft) return;
+  void (async () => {
+    const confirmed = await confirmDialog({
+      title: 'Discard local draft?',
+      message: 'Delete the local draft for “' + pageDisplayPath(draft.path, state.config.contentRoot) + '” from this browser?',
+      detail: 'The loaded GitHub version stays open. Nothing on GitHub changes.',
+      confirmLabel: 'Discard draft',
+      danger: true,
+    });
+    if (!confirmed) return;
+    const storage = draftStorageOrNull();
+    if (storage) removeDraft(storage, state.config.repo, state.config.branch, draft.path);
+    if (state.availableDraft === draft) state.availableDraft = null;
+    setDraftUi('idle', 'Local draft discarded', 'The loaded GitHub version remains open.', false);
+    renderDraftBanner();
+    scheduleAnalysis(60);
+    toast('ok', 'Local draft discarded', 'Kept the version loaded from GitHub.');
+  })();
+}
+
+async function discardLocalChanges(): Promise<void> {
+  const page = state.page;
+  if (!page) return;
+  const confirmed = await confirmDialog({
+    title: 'Discard local changes and reload?',
+    message: 'Discard the local draft and reload “' + pageDisplayPath(page.path, state.config.contentRoot) + '” from GitHub?',
+    detail:
+      'Unsaved edits and staged images in this tab are discarded, the local draft is removed, and the latest committed version is opened. Nothing is deleted on GitHub.',
+    confirmLabel: 'Discard and reload',
+    danger: true,
+  });
+  if (!confirmed) return;
+  cancelDraftTimer();
+  discardDraftForPage(page.path);
+  if (page.isNew) {
+    destroyRuntime();
+    closeMetadataPanel();
+    state.page = null;
+    state.pending.clear();
+    state.availableDraft = null;
+    setDraftUi('idle', 'Local changes discarded', 'The uncommitted new page was discarded; nothing was written to GitHub.', false);
+    if (state.project) await loadPages();
+    else renderWorkspaceEmpty('Site home', 'Choose a page in the rail.', []);
+    return;
+  }
+  await reloadPageFromGitHub(page.path);
+}
+
+/* --------------------------------------------------------- editor screen */
+
 function renderEditorWorkspace(): void {
   const page = state.page;
   const workspace = maybe('workspace');
@@ -4645,6 +5772,7 @@ function renderEditorWorkspace(): void {
     oninput: () => {
       if (!state.page) return;
       state.page.meta.title = title.value;
+      editorUi?.inspector?.syncMeta(state.page.meta);
       markDirty();
     },
   });
@@ -4666,16 +5794,17 @@ function renderEditorWorkspace(): void {
       : null;
 
   const modes = new Map<EditorMode, HTMLButtonElement>();
-  const segment = h('div', { class: 'ad-segment', role: 'group', 'aria-label': 'Editor view' });
-  for (const [mode, label, testid] of [
-    ['edit', 'Edit', 'mode-edit'],
-    ['split', 'Split', 'mode-split'],
-    ['preview', 'Preview', 'mode-preview'],
+  const segment = h('div', { class: 'ad-segment', role: 'group', 'aria-label': 'Editor mode' });
+  for (const [mode, label, testid, tip] of [
+    ['edit', 'Visual', 'mode-edit', 'Visual rich-text editor'],
+    ['source', 'Source', 'mode-source', 'Markdown/MDX source editor'],
+    ['preview', 'Preview', 'mode-preview', 'Readable Starlight-like preview'],
   ] as const) {
     const button = h('button', {
       class: 'ad-seg' + (state.mode === mode ? ' is-active' : ''),
       type: 'button',
       text: label,
+      title: tip,
       'data-testid': testid,
       'aria-pressed': state.mode === mode ? 'true' : 'false',
       onclick: () => setMode(mode),
@@ -4684,17 +5813,46 @@ function renderEditorWorkspace(): void {
     segment.append(button);
   }
 
+  const outlineButton = h('button', {
+    class: 'ad-btn ghost small ad-panel-toggle',
+    type: 'button',
+    title: 'Toggle document outline sidebar',
+    'data-testid': 'outline-toggle',
+    'aria-pressed': state.outlineOpen ? 'true' : 'false',
+    onclick: () => {
+      state.outlineOpen = !state.outlineOpen;
+      updateWorkspacePanels();
+      if (state.outlineOpen) scheduleOutlineActive();
+    },
+  });
+  outlineButton.innerHTML = iconSvg('outline') + '<span>Outline</span>';
+  const inspectorButton = h('button', {
+    class: 'ad-btn ghost small ad-panel-toggle',
+    type: 'button',
+    title: 'Toggle document inspector sidebar',
+    'data-testid': 'inspector-toggle',
+    'aria-pressed': state.inspectorOpen ? 'true' : 'false',
+    onclick: () => {
+      state.inspectorOpen = !state.inspectorOpen;
+      updateWorkspacePanels();
+      if (state.inspectorOpen) scheduleAnalysis(0);
+    },
+  });
+  inspectorButton.innerHTML = iconSvg('inspector') + '<span>Inspector</span>';
+
   const details = h('button', {
     class: 'ad-btn ghost small',
     type: 'button',
     text: 'Details',
+    title: 'Open frontmatter inspector (form + YAML)',
     'data-testid': 'metadata-button',
     onclick: () => openMetadataPanel(),
   });
   const source = h('button', {
     class: 'ad-btn ghost small',
     type: 'button',
-    text: 'Source',
+    text: 'Source dialog',
+    title: 'Open the full-page source dialog (frontmatter + body)',
     'data-testid': 'source-button',
     onclick: () => openSourceDialog(),
   });
@@ -4732,6 +5890,7 @@ function renderEditorWorkspace(): void {
     class: 'ad-btn primary small',
     type: 'button',
     text: 'Save',
+    title: 'Review and commit to GitHub (Ctrl+S also saves the local draft)',
     'data-testid': 'save-button',
     onclick: () => {
       openReview();
@@ -4748,19 +5907,75 @@ function renderEditorWorkspace(): void {
       { class: 'ad-page-tools' },
       segment,
       h('span', { class: 'ad-spacer' }),
+      outlineButton,
+      inspectorButton,
+      details,
+      source,
       move,
       duplicate,
       remove,
-      details,
-      source,
       save
     )
+  );
+
+  /* ----------------------------------------------------------- panels */
+  const outlineHead = h(
+    'div',
+    { class: 'ad-side-head' },
+    h('span', { class: 'ad-side-title', text: 'Outline' }),
+    h('span', { class: 'ad-side-hint', text: 'Headings' }),
+    h('button', {
+      class: 'ad-x',
+      type: 'button',
+      text: '‹',
+      title: 'Collapse outline',
+      'aria-label': 'Collapse outline',
+      'data-testid': 'outline-collapse',
+      onclick: () => {
+        state.outlineOpen = false;
+        updateWorkspacePanels();
+      },
+    })
+  );
+  const outlineScroll = h('div', { class: 'ad-side-scroll' });
+  const outlinePanel = h(
+    'aside',
+    { class: 'ad-outline-panel', 'data-testid': 'outline-panel', 'aria-label': 'Document outline' },
+    outlineHead,
+    outlineScroll
+  );
+
+  const inspectorHead = h(
+    'div',
+    { class: 'ad-side-head' },
+    h('span', { class: 'ad-side-title', text: 'Inspector' }),
+    h('span', { class: 'ad-side-hint', text: 'Document' }),
+    h('button', {
+      class: 'ad-x',
+      type: 'button',
+      text: '›',
+      title: 'Collapse inspector',
+      'aria-label': 'Collapse inspector',
+      'data-testid': 'inspector-collapse',
+      onclick: () => {
+        state.inspectorOpen = false;
+        updateWorkspacePanels();
+      },
+    })
+  );
+  const inspectorScroll = h('div', { class: 'ad-side-scroll' });
+  const inspectorPanel = h(
+    'aside',
+    { class: 'ad-inspector-panel', 'data-testid': 'inspector-panel', 'aria-label': 'Document inspector' },
+    inspectorHead,
+    inspectorScroll
   );
 
   const toolbar = h('div', { class: 'ad-toolbar' });
   const toolbarHost = h('div', { class: 'ad-toolbar-host' }, toolbar);
   const mount = h('div', { class: 'ad-editor-mount', 'data-testid': 'editor-mount' });
   const editorShell = h('div', { class: 'ad-editor-shell' }, mount);
+  const sourceHost = h('div', { class: 'ad-source-host', 'data-testid': 'source-host' });
   const preview = h('iframe', {
     class: 'ad-preview-frame',
     title: 'Page preview',
@@ -4776,27 +5991,110 @@ function renderEditorWorkspace(): void {
       { class: 'ad-preview-bar' },
       h('span', { text: 'Preview' }),
       h('span', { class: 'ad-spacer' }),
-      h('span', { text: 'approximate Starlight' })
+      h('span', { text: 'approximate Starlight · production build is authoritative' })
     ),
     preview
   );
-  const area = h('div', { class: 'ad-editor-area', 'data-mode': state.mode }, toolbarHost, editorShell, previewPane);
+  const area = h(
+    'div',
+    { class: 'ad-editor-area', 'data-mode': state.mode },
+    toolbarHost,
+    editorShell,
+    sourceHost,
+    previewPane
+  );
   const dirty = h('span', { class: 'ad-dirty', 'data-testid': 'dirty-indicator', text: 'Saved' });
   const words = h('span', { class: 'ad-words', 'data-testid': 'word-count' });
+  const reading = h('span', { class: 'ad-words ad-reading', 'data-testid': 'reading-time' });
+  const draftIndicator = h('span', { class: 'ad-draft-indicator', 'data-testid': 'draft-indicator' });
   const status = h('span', { class: 'ad-status-msg', 'data-testid': 'status' });
+  const shortcutsButton = h('button', {
+    class: 'ad-btn ghost small ad-status-btn',
+    type: 'button',
+    text: 'Shortcuts',
+    title: 'Keyboard shortcut reference',
+    'data-testid': 'shortcuts-button',
+    onclick: () => openShortcutsDialog(),
+  });
   const statusbar = h(
     'div',
     { class: 'ad-statusbar' },
     dirty,
     words,
+    reading,
+    draftIndicator,
     status,
     h('span', { class: 'ad-spacer' }),
-    h('span', { text: 'Ctrl+S saves' })
+    shortcutsButton
   );
 
-  editorUi = { title, path: pathLabel, badge, area, toolbar, mount, preview, dirty, words, save, details, source, modes };
-  workspace.replaceChildren(h('div', { class: 'ad-page' }, head, area, statusbar));
+  const editorBody = h(
+    'div',
+    { class: 'ad-editor-body', 'data-outline': 'open', 'data-inspector': 'open' },
+    outlinePanel,
+    h('div', { class: 'ad-editor-main' }, toolbarHost, area, statusbar),
+    inspectorPanel
+  );
+  const draftBannerHost = h('div', { class: 'ad-draft-banner-host', 'data-testid': 'draft-banner-host', hidden: true });
+  const pageRoot = h('div', { class: 'ad-page ad-page-workspace', 'data-testid': 'editor-workspace' }, head, draftBannerHost, editorBody);
+  workspace.replaceChildren(pageRoot);
 
+  /* ---------------------------------------------------- controllers + ui */
+  const ui: EditorUi = {
+    title,
+    path: pathLabel,
+    badge,
+    area,
+    toolbar,
+    mount,
+    preview,
+    dirty,
+    words,
+    save,
+    details,
+    source,
+    modes,
+    pageRoot,
+    editorBody,
+    outlinePanel,
+    inspectorPanel,
+    outlineButton,
+    inspectorButton,
+    outline: null,
+    inspector: null,
+    sourceEditor: null,
+    draftIndicator,
+    draftBannerHost,
+    sourceDiagnosticTimer: null,
+    selectionTimer: null,
+    headings: [],
+    sourceHeadingLines: [],
+    activeHeading: null,
+    reading,
+    selectionCleanup: null,
+  };
+  editorUi = ui;
+
+  const outline = createOutline({ onSelect: (heading) => focusOutlineHeading(heading) });
+  ui.outline = outline;
+  outlineScroll.append(outline.element);
+
+  const inspector = createInspector(page.meta, {
+    getFrontmatterState: () => {
+      const current = state.page ?? page;
+      return { frontmatter: current.snapshot.frontmatter, snapshotMeta: current.snapshot.meta, meta: current.meta };
+    },
+    onApplyMeta: (next) => applyEditorMeta(next),
+    onApplyYaml: (frontmatter) => applyEditorYaml(frontmatter, state.page ?? page),
+    onDiscardDraft: () => {
+      void discardLocalChanges();
+    },
+    onSaveDraft: () => manualSaveDraft(),
+  });
+  ui.inspector = inspector;
+  inspectorScroll.append(inspector.element);
+
+  /* ------------------------------------------------------------- runtime */
   try {
     const runtime = createEditorRuntime({
       mount,
@@ -4807,37 +6105,102 @@ function renderEditorWorkspace(): void {
       onEditRawBlock: (position, node) => openRawBlockDialog(position, node),
       onChange: () => markDirty(),
       internalLinks: buildInternalLinks(),
+      listAssets: () => listEditorAssets(page),
+      replaceImage: (src, file) => replaceEditorImage(page, src, file),
+      checkLink: (href) => checkEditorLink(href, page),
+      onOpenPage: (path) => {
+        void openPage(path);
+      },
     });
     state.runtime = runtime;
     runtime.setInternalLinks(buildInternalLinks());
+    const onSelection = (): void => scheduleOutlineActive();
+    runtime.editor.on('selectionUpdate', onSelection);
+    ui.selectionCleanup = () => runtime.editor.off('selectionUpdate', onSelection);
   } catch (err) {
     mount.replaceChildren(
       h('div', {
         class: 'ad-editor-error',
-        text: 'The visual editor could not start for this page. Use Source to edit the Markdown directly. ' + formatError(err),
+        text:
+          'The visual editor could not start for this page. Use the Source mode or Source dialog to edit the Markdown directly. ' +
+          formatError(err),
       })
     );
     setStatus('err', 'The visual editor could not start: ' + formatError(err));
   }
 
+  /* -------------------------------------------------------- source editor */
+  const initialSource = currentPageSource().replace(/\r\n/g, '\n');
+  const sourceEditor = createSourceEditor(sourceHost, {
+    value: initialSource,
+    onChange: () => {
+      markDirty();
+      scheduleSourceDiagnostics();
+      scheduleOutlineActive();
+    },
+    onCursor: () => {
+      if (state.mode !== 'source') return;
+      scheduleOutlineActive();
+    },
+  });
+  ui.sourceEditor = sourceEditor;
+
+  renderDraftBanner();
+  updateWorkspacePanels();
   refreshEditorChrome();
-  setMode(state.mode, false);
+  setMode(state.mode, false, true);
+  runAnalysis();
   setBusy(false);
-  if (state.mode !== 'edit') schedulePreview(0);
+  if (state.mode === 'preview') schedulePreview(0);
 }
 
-function setMode(mode: EditorMode, focus = true): void {
-  state.mode = mode;
-  if (editorUi) {
-    editorUi.area.dataset.mode = mode;
-    for (const [name, button] of editorUi.modes) {
-      const active = name === mode;
-      button.classList.toggle('is-active', active);
-      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+function setMode(next: EditorMode, focus = true, force = false): void {
+  const page = state.page;
+  if (!page) {
+    state.mode = next;
+    return;
+  }
+  const ui = editorUi;
+  if (!force && next === state.mode) {
+    syncModeUi();
+    return;
+  }
+  // Leaving source: parse the buffer first. A malformed source keeps the
+  // editor in source mode with the error shown instead of discarding edits.
+  if (state.mode === 'source' && next !== 'source') {
+    if (!applySourceBuffer({ silent: true })) return;
+  }
+  if (next === 'source' && ui) {
+    if (state.mode !== 'source' || force) {
+      const source = currentPageSource().replace(/\r\n/g, '\n');
+      if (ui.sourceEditor && ui.sourceEditor.getValue() !== source) ui.sourceEditor.setValue(source);
     }
   }
-  if (mode === 'preview' || mode === 'split') renderPreview();
-  if (focus && mode !== 'preview') state.runtime?.focus();
+  state.mode = next;
+  syncModeUi();
+  if (!ui) return;
+  if (next === 'preview') {
+    renderPreview();
+  } else if (next === 'source') {
+    refreshSourceDiagnostics();
+    scheduleOutlineActive();
+    if (focus) {
+      window.setTimeout(() => {
+        if (state.mode === 'source') editorUi?.sourceEditor?.focus();
+      }, 0);
+    }
+  } else if (next === 'edit') {
+    state.runtime?.setInternalLinks(buildInternalLinks());
+    state.runtime?.refreshImages();
+    refreshEditorChrome();
+    scheduleAnalysis(0);
+    if (focus) {
+      window.setTimeout(() => {
+        if (state.mode === 'edit') state.runtime?.focus();
+      }, 0);
+    }
+  }
+  ui.outline?.update(ui.headings, ui.activeHeading);
 }
 
 /* ------------------------------------------------------------ new page */
@@ -4987,6 +6350,9 @@ function openNewPageDialog(): void {
 function currentPageSource(): string {
   const page = state.page;
   if (!page) return '';
+  if (state.mode === 'source' && editorUi?.sourceEditor) {
+    return toPageEol(editorUi.sourceEditor.getValue(), page.snapshot.eol);
+  }
   if (!state.runtime) return page.snapshot.raw;
   try {
     return serializePage({ snapshot: page.snapshot, document: state.runtime.getDocument(), meta: page.meta });
@@ -5035,7 +6401,7 @@ function openSourceDialog(): void {
     footer,
     dialogClass: 'ad-source-dialog',
     beforeClose: async () => {
-      if (textarea.value === initialSource) return true;
+      if (textarea.value.replace(/\r\n/g, '\n') === initialSource.replace(/\r\n/g, '\n')) return true;
       return confirmDialog({
         title: 'Discard source edits?',
         message: 'The Markdown source in this dialog has not been applied.',
@@ -5052,14 +6418,24 @@ function openSourceDialog(): void {
       return;
     }
     try {
-      const parsed = parsePage(textarea.value);
+      const raw = toPageEol(textarea.value, page.snapshot.eol);
+      const parsed = parsePage(raw);
       page.snapshot = parsed;
       page.meta = parsed.meta;
       state.runtime?.setDocument(parsed.document);
-      if (editorUi) editorUi.title.value = parsed.meta.title;
+      if (editorUi) {
+        editorUi.title.value = parsed.meta.title;
+        editorUi.inspector?.syncFromPage(parsed.meta);
+        editorUi.sourceEditor?.setValue(raw.replace(/\r\n/g, '\n'));
+        if (state.mode === 'source') refreshSourceDiagnostics();
+      }
+      state.missingImages = [];
+      if (state.mode === 'source' || state.mode === 'edit') state.runtime?.refreshImages();
       markDirty();
       handle.close();
       schedulePreview(0);
+      scheduleAnalysis(0);
+      renderDraftBanner();
     } catch (err) {
       error.textContent = formatError(err);
     }
@@ -5119,217 +6495,20 @@ function openRawBlockDialog(position: number, node: DocNode): void {
 
 /* -------------------------------------------------------------- details */
 
+﻿/* -------------------------------------------------------------- details */
+
 function openMetadataPanel(): void {
   const page = state.page;
-  if (!page || state.drawer) return;
-  const meta: PageMeta = { ...page.meta };
-
-  const title = h('input', {
-    class: 'ad-input',
-    type: 'text',
-    value: meta.title,
-    'data-testid': 'metadata-title',
-    'aria-label': 'Title',
-  });
-  const description = h('textarea', {
-    class: 'ad-textarea',
-    rows: 3,
-    value: meta.description,
-    'data-testid': 'metadata-description',
-    'aria-label': 'Description',
-  });
-  const sidebarLabel = h('input', {
-    class: 'ad-input',
-    type: 'text',
-    value: meta.sidebarLabel,
-    placeholder: 'Defaults to the title',
-    'data-testid': 'metadata-sidebar-label',
-    'aria-label': 'Sidebar label',
-  });
-  const sidebarOrder = h('input', {
-    class: 'ad-input',
-    type: 'number',
-    min: 0,
-    step: 1,
-    value: meta.sidebarOrder === null ? '' : String(meta.sidebarOrder),
-    placeholder: 'Auto',
-    'data-testid': 'metadata-sidebar-order',
-    'aria-label': 'Sidebar order',
-  });
-  const hidden = h('input', { type: 'checkbox', checked: meta.sidebarHidden, 'data-testid': 'metadata-sidebar-hidden' });
-  const template = h(
-    'select',
-    { class: 'ad-select', 'data-testid': 'metadata-template', 'aria-label': 'Template' },
-    h('option', { value: '', text: 'Standard page' }),
-    h('option', { value: 'splash', text: 'Splash / landing', selected: meta.template === 'splash' })
-  );
-  const heroTitle = h('input', {
-    class: 'ad-input',
-    type: 'text',
-    value: meta.heroTitle,
-    'data-testid': 'metadata-hero-title',
-    'aria-label': 'Hero title',
-  });
-  const heroTagline = h('input', {
-    class: 'ad-input',
-    type: 'text',
-    value: meta.heroTagline,
-    'data-testid': 'metadata-hero-tagline',
-    'aria-label': 'Hero tagline',
-  });
-  const heroImage = h('input', {
-    class: 'ad-input',
-    type: 'text',
-    value: meta.heroImage,
-    placeholder: './images/hero.png',
-    'data-testid': 'metadata-hero-image',
-    'aria-label': 'Hero image path',
-  });
-  const error = h('p', { class: 'ad-error', role: 'alert' });
-
-  let preserved: string[] = [];
-  try {
-    preserved = Object.keys(parseFrontmatter(page.snapshot.frontmatter)).filter((key) => !FM_KNOWN_KEYS.has(key));
-  } catch {
-    preserved = [];
-  }
-
-  const fields = h(
-    'div',
-    { class: 'ad-drawer-section' },
-    h('h3', { text: 'Title and search' }),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Title' }), title),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Description' }), description)
-  );
-  const sidebarFields = h(
-    'div',
-    { class: 'ad-drawer-section' },
-    h('h3', { text: 'Sidebar' }),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Label' }), sidebarLabel),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Order' }), sidebarOrder),
-    h('label', { class: 'ad-check' }, hidden, h('span', { text: 'Hide from the sidebar' }))
-  );
-  const heroFields = h(
-    'div',
-    { class: 'ad-drawer-section' },
-    h('h3', { text: 'Splash hero' }),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Hero title' }), heroTitle),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Tagline' }), heroTagline),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Image' }), heroImage),
-    h('label', { class: 'ad-field' }, h('span', { text: 'Template' }), template)
-  );
-  const preservedSection = h(
-    'div',
-    { class: 'ad-drawer-section' },
-    h('h3', { text: 'Preserved frontmatter' }),
-    h('p', {
-      class: 'ad-readonly-note',
-      text: 'These keys are not shown above and will be kept exactly as they are when you save.',
-    }),
-    preserved.length
-      ? h('ul', { class: 'ad-preserved' }, ...preserved.map((key) => h('li', { text: key })))
-      : h('p', { class: 'ad-readonly-note', text: 'No extra keys.' })
-  );
-  const errorSection = h('div', { class: 'ad-drawer-section' }, error);
-  const actions = h(
-    'div',
-    { class: 'ad-row' },
-    h('button', {
-      class: 'ad-btn ghost',
-      type: 'button',
-      text: 'Close',
-      onclick: () => closeMetadataPanel(),
-    }),
-    h('span', { class: 'ad-spacer' }),
-    h('button', {
-      class: 'ad-btn primary',
-      type: 'button',
-      text: 'Apply details',
-      'data-testid': 'metadata-apply',
-      onclick: () => {
-        error.textContent = '';
-        if (state.page !== page) {
-          error.textContent = 'The open page changed while these details were being edited. Close this panel and reopen it from the page.';
-          return;
-        }
-        const nextTitle = title.value.trim();
-        if (!nextTitle) {
-          error.textContent = 'A page needs a title.';
-          title.focus();
-          return;
-        }
-        const rawOrder = sidebarOrder.value.trim();
-        const order = rawOrder === '' ? null : Number(rawOrder);
-        if (order !== null && (!Number.isFinite(order) || !Number.isInteger(order) || order < 0)) {
-          error.textContent = 'Sidebar order must be a whole number, or empty.';
-          sidebarOrder.focus();
-          return;
-        }
-        const next: PageMeta = {
-          title: nextTitle,
-          description: description.value.trim(),
-          sidebarLabel: sidebarLabel.value.trim(),
-          sidebarOrder: order,
-          sidebarHidden: hidden.checked,
-          template: template.value === 'splash' ? 'splash' : '',
-          heroTitle: heroTitle.value.trim(),
-          heroTagline: heroTagline.value.trim(),
-          heroImage: heroImage.value.trim(),
-          hasHero: Boolean(heroTitle.value.trim() || heroTagline.value.trim() || heroImage.value.trim()),
-        };
-        page.meta = next;
-        if (editorUi) editorUi.title.value = next.title;
-        markDirty();
-        closeMetadataPanel();
-        schedulePreview(0);
-        toast('ok', 'Page details updated', 'Not committed yet. Save to write the frontmatter.');
-      },
-    })
-  );
-  const drawer = h(
-    'div',
-    { class: 'ad-drawer', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'ad-drawer-title' },
-    h(
-      'div',
-      { class: 'ad-drawer-head' },
-      h('h2', { class: 'ad-drawer-title', id: 'ad-drawer-title', text: 'Page details' }),
-      h('button', {
-        class: 'ad-x',
-        type: 'button',
-        'aria-label': 'Close details',
-        text: '×',
-        onclick: () => closeMetadataPanel(),
-      })
-    ),
-    h('div', { class: 'ad-drawer-body' }, fields, sidebarFields, heroFields, preservedSection, errorSection, actions)
-  );
-  const backdrop = h('div', { class: 'ad-drawer-backdrop' });
-  const layer = h('div', { class: 'ad-drawer-layer', 'data-testid': 'metadata-panel' }, backdrop, drawer);
-  backdrop.addEventListener('click', () => closeMetadataPanel());
-  state.drawer = layer;
-  state.drawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  state.drawerInerted = [];
-  for (const child of Array.from(document.body.children)) {
-    if (child === layer || !(child instanceof HTMLElement)) continue;
-    if (!child.inert) {
-      child.inert = true;
-      state.drawerInerted.push(child);
-    }
-  }
-  document.body.append(layer);
-  title.focus();
+  if (!page) return;
+  state.inspectorOpen = true;
+  updateWorkspacePanels();
+  editorUi?.inspector?.focusTitle();
 }
 
 function closeMetadataPanel(): void {
-  const layer = state.drawer;
-  if (!layer) return;
-  state.drawer = null;
-  layer.remove();
-  for (const child of state.drawerInerted) child.inert = false;
-  state.drawerInerted = [];
-  const target = state.drawerReturnFocus;
-  state.drawerReturnFocus = null;
-  if (target && target.isConnected) target.focus();
+  // The frontmatter inspector is an in-workspace sidebar, not a modal drawer.
+  // Navigation and reload callers keep calling this hook; workspace destruction
+  // cleans the inspector up in destroyRuntime().
 }
 
 /* ---------------------------------------------------------------- links */
@@ -5339,10 +6518,19 @@ function buildInternalLinks(): EditorPageLink[] {
   if (!page) return [];
   return state.pages
     .filter((entry) => entry.path !== page.path)
-    .map((entry) => ({
-      label: pageLabel(entry.path),
-      href: relativePageHref(page.path, entry.path, state.config.contentRoot),
-    }));
+    .map((entry) => {
+      const rel = pageRelative(entry.path);
+      const parts = rel.split('/').filter(Boolean);
+      const file = parts.pop() ?? rel;
+      const folder = parts.join('/');
+      const title = pageLabel(entry.path);
+      return {
+        label: (folder ? folder + ' / ' : '') + title + ' (' + file + ')',
+        href: relativePageHref(page.path, entry.path, state.config.contentRoot),
+        path: entry.path,
+        liveUrl: liveUrlForPage(entry.path, state.config.contentRoot, state.config.siteBase),
+      };
+    });
 }
 
 /* --------------------------------------------------------------- review */
@@ -5351,6 +6539,13 @@ function openReview(): void {
   const page = state.page;
   const runtime = state.runtime;
   if (!page || !runtime || state.busy) return;
+  // The review reads the live editor document, so apply a pending source
+  // buffer first. Malformed source stays in source mode with its diagnostic.
+  if (state.mode === 'source') {
+    if (!applySourceBuffer({ silent: true })) return;
+    const current = editorUi?.sourceEditor?.getValue() ?? '';
+    if (!current.trim() && !page.snapshot.raw.trim()) return;
+  }
   let content = '';
   const document = runtime.getDocument();
   let issues: Issue[] = [];
@@ -5526,10 +6721,27 @@ function openReview(): void {
             class: 'ad-btn small',
             type: 'button',
             text: 'Reload from GitHub',
+            title: 'Discard the unsaved edits and staged images from this review, then open the latest committed file',
             'data-testid': 'review-reload',
             onclick: () => {
-              handle.close();
-              void reloadPageFromGitHub(page.path);
+              void (async () => {
+                const confirmedReload = await confirmDialog({
+                  title: 'Discard unsaved edits and reload?',
+                  message:
+                    'Reload the latest version of “' +
+                    pageDisplayPath(page.path, state.config.contentRoot) +
+                    '” from GitHub?',
+                  detail:
+                    'Your unsaved edits and ' +
+                    plural(state.pending.size, 'staged image') +
+                    ' from this review will be discarded. The conflicted save wrote nothing; reloading opens the latest committed file.',
+                  confirmLabel: 'Discard edits and reload',
+                  danger: true,
+                });
+                if (!confirmedReload) return;
+                handle.close();
+                void reloadPageFromGitHub(page.path);
+              })();
             },
           });
           footer.insertBefore(reloadButton, commit);
@@ -5539,15 +6751,27 @@ function openReview(): void {
   });
 }
 
-/** Discard local edits for a conflicted review and open the latest remote file. */
+/**
+ * Destructive replacement: discard local edits, staged uploads and the open
+ * page, then open the latest remote file. Callers must have asked the user to
+ * confirm the discard first.
+ */
 async function reloadPageFromGitHub(path: string): Promise<void> {
+  // Explicit destructive reload (callers confirm first): remove this page's local
+  // draft as well, otherwise the next open would offer to restore what was discarded.
+  discardDraftForPage(path);
   destroyRuntime();
   closeMetadataPanel();
   state.page = null;
   state.pending.clear();
   state.imageCache.clear();
+  state.missingImages = [];
+  state.availableDraft = null;
   await openPage(path);
   if (state.page && state.page.path === path) {
+    setDraftUi('idle', 'No local draft', 'Reloaded the latest committed version from GitHub; local draft and unsaved edits were discarded.', false);
+    paintDraftIndicator();
+    renderDraftBanner();
     toast('ok', 'Reloaded from GitHub', 'The latest committed version is open; the unsaved edits from the conflicted save were discarded.');
   }
 }
@@ -5610,6 +6834,9 @@ async function commitPage(plan: CommitPlan): Promise<void> {
     state.imageDirCache.clear();
     if (editedDuringSave) {
       page.dirty = true;
+      // The reviewed snapshot was committed, but newer edits exist only in this
+      // tab: keep/schedule a local draft for them rather than deleting it.
+      scheduleDraftSave(250);
       setStatus(
         'warn',
         'Saved the reviewed version of ' + pageDisplayPath(page.path, state.config.contentRoot) + '; newer edits are not committed.',
@@ -5622,6 +6849,26 @@ async function commitPage(plan: CommitPlan): Promise<void> {
       page.dirty = false;
       page.revision = 0;
       if (editorUi) editorUi.title.value = page.meta.title;
+      state.availableDraft = null;
+      discardDraftForPage(page.path);
+      if (editorUi) {
+        editorUi.inspector?.syncFromPage(page.meta);
+        if (editorUi.sourceEditor && state.mode !== 'source') {
+          try {
+            editorUi.sourceEditor.setValue(currentPageSource().replace(/\r\n/g, '\n'));
+          } catch {
+            /* keep visible source buffer */
+          }
+        }
+      }
+      setDraftUi(
+        'ok',
+        'Committed',
+        'Commit ' +
+          result.commitSha.slice(0, 7) +
+          ' is in GitHub. The live site updates only after the next GitHub Pages rebuild finishes.',
+        false
+      );
       setStatus(
         'ok',
         'Committed ' +
@@ -5641,9 +6888,11 @@ async function commitPage(plan: CommitPlan): Promise<void> {
       );
     }
     renderRail();
+    renderDraftBanner();
     refreshEditorChrome();
     state.runtime?.refreshImages();
     schedulePreview(0);
+    scheduleAnalysis(0);
   } finally {
     setBusy(false);
   }

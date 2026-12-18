@@ -58,15 +58,37 @@ project and page, edit with the toolbar, and use **Save** to review and commit. 
 Markdown/MDX; images uploaded from the editor are committed under the page's `images/`
 directory.
 
+The editor workspace has three synchronized modes — **Visual** (Tiptap), **Source**
+(full-page Markdown/MDX editor with syntax highlighting, line numbers, smart
+indent/pairing, bracket checks and Ctrl/Cmd+F find/replace) and **Preview** — plus a
+collapsible **Outline** panel, grouped toolbar with contextual table/code/callout rows, a
+selection bubble toolbar, `/` slash commands, and an **Inspector** with live statistics,
+validation diagnostics (duplicate heading IDs, empty sections, broken internal links,
+missing images), local draft state and **frontmatter Form/YAML** editing. Code fences
+support Expressive Code `title="…"` and `{1,3-5}` line highlights while preserving other
+meta tokens, and images can be uploaded, picked from the repository asset library or
+inserted by URL with alt/title/caption/width/alignment. Unsaved work autosaves to a
+browser-local draft (including pending staged images); a banner offers explicit restore
+or discard on reopen and warns when GitHub has newer changes, since local drafts are
+never applied automatically and are never committed until Save. GFM table limits
+(merged cells, header columns, widths) are explained in the UI and lossy controls are
+disabled. The workspace and its limitations are documented in
+[docs/EDITOR.md](docs/EDITOR.md).
+
 The **page explorer** is a hierarchical, searchable, sortable project tree. Pages can be
 selected (checkbox, Space or Shift+Arrow) and moved, duplicated or deleted in bulk, each
 operation re-reading a fresh remote page tree and committing as one commit with
 `expectedShas` for every touched file. Rename/move asks before rewriting internal links
-and leaves them untouched when declined. An **asset manager** lists the project's (or the
-whole site's) repository images with their page references, uploads with deterministic
+and leaves them untouched when declined; reference-style links, raw MDX/HTML, MDX
+component attributes and frontmatter paths are never rewritten and are reported as
+warnings instead. An **asset manager** lists the project's (or the whole site's)
+repository images with confirmed or uncertain page usage, uploads with deterministic
 collision names (`name-2.ext`), replaces in place when the format matches, and blocks
-deleting an image that any page still references. Conflicts offer a reload action and
-never claim success.
+deleting an image that any page references or may reference through unresolved or
+dynamic syntax. Every commit reads the branch head before validating expected SHAs and
+pins the prepared head for operations, so conflicts offer a reload action (preserving
+page selection and the open editor, or asking before discarding unsaved edits in the
+review dialog) and never claim success.
 
 The **Dashboard** shows totals and content-health checks computed from the repository files
 plus recent commits from the GitHub API, with the time of the snapshot and links to the
@@ -85,8 +107,8 @@ handling, save workflow, security limits and known limitations.
 Requires **Node 24** or newer and **pnpm 11** or newer (`engines` in `package.json`).
 
 ```bash
-pnpm test        # conversion, GitHub client, URL policy, dashboard and preview tests
-pnpm test:e2e    # headless browser run against a mocked GitHub API
+pnpm test        # conversion, Phase 3 console ops, Phase 4 editor/draft logic, GitHub client, preview tests
+pnpm test:e2e    # headless browser run against a mocked GitHub API (Phase 3 + Phase 4 workspace flows)
 pnpm build       # production Astro build
 ```
 
@@ -102,11 +124,13 @@ src/data/                     project list and accent presets
 src/lib/projects.ts           data merged with the content folders
 src/lib/project-meta.ts       accent colour validation and fallbacks
 src/lib/dashboard.ts          pure dashboard totals and content-health model
-src/lib/console/              path policy, link rewriting and transactional page/asset operations
-src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview, URL policy
+src/lib/console/              path policy, link rewriting, page/asset operations, local draft storage
+src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview, URL policy,
+                              code-fence meta, document stats/diagnostics, slash commands, source logic
 src/pages/admin.astro         console shell (noindex, CSP, runtime config)
-src/scripts/admin.ts          console shell, explorer, asset manager, dashboard and save workflow
-src/scripts/editor/           Tiptap editor runtime and toolbar
+src/scripts/admin.ts          console shell, explorer, asset manager, dashboard, editor workspace and save workflow
+src/scripts/console/          outline and inspector/frontmatter panel controllers
+src/scripts/editor/           Tiptap editor runtime, toolbar, bubble/slash menus, source editor, dialogs, node views
 src/styles/tokens.css         palette and fonts for both themes
 src/styles/theme.css          site styling, imported by Starlight
 src/styles/admin.css          console shell and dashboard styling

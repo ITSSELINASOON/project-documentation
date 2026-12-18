@@ -66,14 +66,144 @@ function splitSuffix(href: string): { path: string; suffix: string } {
   return { path: trimmed.slice(0, index), suffix: trimmed.slice(index) };
 }
 
+function isLocalReferenceTarget(value: string): boolean {
+  const v = value.trim();
+  if (!v || v.startsWith('#') || v.startsWith('?') || v.startsWith('//')) return false;
+  if (v.startsWith('/')) return false; // site-absolute targets do not depend on the source page's folder
+  if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return false;
+  if (v.startsWith('\\')) return false;
+  return true;
+}
+
+/** Attribute names that commonly carry link/image targets on HTML/MDX components. */
+const RAW_ATTRIBUTE_NAMES = new Set([
+  'href',
+  'to',
+  'link',
+  'url',
+  'src',
+  'srcset',
+  'imagesrcset',
+  'poster',
+  'image',
+  'images',
+  'file',
+  'path',
+  'slug',
+  'page',
+  'route',
+  'action',
+  'icon',
+  'logo',
+  'cover',
+  'background',
+  'video',
+  'audio',
+]);
+
+/**
+ * Collect targets that look like links inside an opaque raw MDX/HTML block.
+ * These are only used for warnings; raw block source is never rewritten.
+ */
 function rawCandidates(source: string): string[] {
   const found: string[] = [];
-  const md = /\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
+  const md = /!?\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
   let match: RegExpExecArray | null;
-  while ((match = md.exec(source))) found.push(match[1]);
-  const html = /\bhref\s*=\s*["']([^"']+)["']/gi;
-  while ((match = html.exec(source))) found.push(match[1]);
-  return found;
+  while ((match = md.exec(source))) {
+    const target = match[1] ?? match[2];
+    if (target) found.push(target);
+  }
+  const attr = /\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  while ((match = attr.exec(source))) {
+    if (!RAW_ATTRIBUTE_NAMES.has(match[1].toLowerCase())) continue;
+    const value = (match[2] ?? match[3] ?? '').trim();
+    if (!value) continue;
+    if (match[1].toLowerCase() === 'srcset' || match[1].toLowerCase() === 'imagesrcset') {
+      for (const part of value.split(',')) {
+        const candidate = part.trim().split(/\s+/)[0];
+        if (candidate) found.push(candidate);
+      }
+    } else if (!/\s/.test(value)) {
+      found.push(value);
+    }
+  }
+  return [...new Set(found)];
+}
+
+interface ReferenceLinkUse {
+  target: string;
+  image: boolean;
+}
+
+function normalizeReferenceId(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** Relative module specifiers in MDX import/export-from statements. */
+function relativeImportSpecifiers(source: string): string[] {
+  const found: string[] = [];
+  const re = /\bfrom\s+["']([^"']+)["']|\bimport\s+["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(source))) {
+    const specifier = (match[1] ?? match[2] ?? '').trim();
+    if (specifier.startsWith('.')) found.push(specifier);
+  }
+  return [...new Set(found)];
+}
+
+/**
+ * Relative asset/page paths declared in YAML frontmatter (for example
+ * `hero.image.file: ./images/hero.png`). Frontmatter is never rewritten by the
+ * link rewriter, so moved/copied pages report these paths as warnings.
+ */
+function frontmatterPathCandidates(text: string): string[] {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!match) return [];
+  const found: string[] = [];
+  const re = /^[ \t]*(?:-[ \t]+)?[A-Za-z0-9_.-]+:[ \t]*[>|]?[ \t]*["']?((?:\.{1,2}\/)[^\s"'#]+)["']?[ \t]*(?:#.*)?$/gm;
+  let line: RegExpExecArray | null;
+  while ((line = re.exec(match[1]))) {
+    if (line[1]) found.push(line[1]);
+  }
+  return [...new Set(found)];
+}
+
+/**
+ * Find targets used by reference-style Markdown links/images whose reference
+ * definitions exist in the same page. The editor preserves these paragraphs
+ * as opaque raw MDX (not editable inline), so rewriting cannot touch them; the
+ * caller warns about the affected targets instead.
+ */
+function referenceLinkUses(source: string): ReferenceLinkUse[] {
+  const definitions = new Map<string, string>();
+  const defRe = /^[ \t]{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))/gm;
+  let match: RegExpExecArray | null;
+  while ((match = defRe.exec(source))) {
+    const id = normalizeReferenceId(match[1]);
+    const target = (match[2] ?? match[3] ?? '').trim();
+    if (id && target && !definitions.has(id)) definitions.set(id, target);
+  }
+  if (!definitions.size) return [];
+  const uses: ReferenceLinkUse[] = [];
+  const fullRe = /(!?)\[([^\]]*)\]\[([^\]]*)\]/g;
+  while ((match = fullRe.exec(source))) {
+    const id = normalizeReferenceId(match[3] || match[2] || '');
+    const target = definitions.get(id);
+    if (target) uses.push({ target, image: match[1] === '!' });
+  }
+  const shortcutRe = /(?<![!\]])\[([^\]\n]+)\](?![(\[:])/g;
+  while ((match = shortcutRe.exec(source))) {
+    const id = normalizeReferenceId(match[1]);
+    const target = definitions.get(id);
+    if (target) uses.push({ target, image: false });
+  }
+  const seen = new Set<string>();
+  return uses.filter((use) => {
+    const key = (use.image ? 'img:' : 'link:') + normalizeReferenceId(use.target);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function planLinkRewrites(
@@ -137,23 +267,51 @@ export function planLinkRewrites(
               node.attrs = { ...(node.attrs ?? {}), src: nextSrc };
               changes.push({ kind: 'image', pagePath: newPath, from: src, to: nextSrc, targetPath: repoPath });
             }
+          } else if (isLocalReferenceTarget(src)) {
+            warn(
+              'A relative image on ' +
+                page.path +
+                ' could not be resolved for rewriting and was left unchanged; update it by hand: ' +
+                src
+            );
           }
         }
       }
 
       if (node.type === NODE.mdxBlock || node.type === NODE.mdxImport) {
         const source = typeof node.attrs?.source === 'string' ? node.attrs.source : '';
+        if (node.type === NODE.mdxImport && pageMoved) {
+          for (const specifier of relativeImportSpecifiers(source)) {
+            warn(
+              'A relative import on ' +
+                page.path +
+                ' may need updating by hand after the move: ' +
+                specifier
+            );
+          }
+        }
         for (const candidate of rawCandidates(source)) {
           const targetRoute = resolveInternalRoute(candidate, fromRoute, siteBase);
-          if (!targetRoute) continue;
-          const key = targetRoute.toLowerCase();
-          const targetPath = routeToPath.get(key);
-          const targetsMoved = movedOldRoutes.has(key) || Boolean(targetPath && moves.has(targetPath));
-          if (targetsMoved || pageMoved) {
+          if (targetRoute) {
+            const key = targetRoute.toLowerCase();
+            const targetPath = routeToPath.get(key);
+            const targetsMoved = movedOldRoutes.has(key) || Boolean(targetPath && moves.has(targetPath));
+            if (targetsMoved || pageMoved) {
+              warn(
+                'A link inside a raw MDX/HTML block on ' +
+                  page.path +
+                  ' may need updating by hand: ' +
+                  candidate
+              );
+            }
+          } else if (pageMoved && isLocalReferenceTarget(candidate)) {
+            // Includes inline images mixed into paragraphs (preserved as raw
+            // blocks) and relative file links: they are never rewritten, so
+            // report them instead of leaving a silently broken path.
             warn(
-              'A link inside a raw MDX/HTML block on ' +
+              'A link or image inside a raw MDX/HTML block on ' +
                 page.path +
-                ' may need updating by hand: ' +
+                ' may need updating by hand after the move: ' +
                 candidate
             );
           }
@@ -166,9 +324,29 @@ export function planLinkRewrites(
         const href = typeof mark.attrs?.href === 'string' ? mark.attrs.href : '';
         if (!href) continue;
         const targetRoute = resolveInternalRoute(href, fromRoute, siteBase);
-        if (!targetRoute) continue;
+        if (!targetRoute) {
+          if (pageMoved && isLocalReferenceTarget(href)) {
+            warn(
+              'A relative file link on ' +
+                page.path +
+                ' was left unchanged after the move; update it by hand if needed: ' +
+                href
+            );
+          }
+          continue;
+        }
         const targetPath = routeToPath.get(targetRoute.toLowerCase());
-        if (!targetPath) continue;
+        if (!targetPath) {
+          if (pageMoved && isLocalReferenceTarget(href)) {
+            warn(
+              'A relative link on ' +
+                page.path +
+                ' did not resolve to a known page and was left unchanged after the move: ' +
+                href
+            );
+          }
+          continue;
+        }
         const targetNewPath = moves.get(targetPath) ?? targetPath;
         if (!pageMoved && targetNewPath === targetPath) continue;
         const { suffix } = splitSuffix(href);
@@ -178,6 +356,48 @@ export function planLinkRewrites(
         changes.push({ kind: 'link', pagePath: newPath, from: href, to: nextHref, targetPath: targetNewPath });
       }
     });
+
+    // Reference-style links/images are preserved as opaque raw MDX by the
+    // inline parser. They are never rewritten; report affected targets.
+    for (const use of referenceLinkUses(page.text)) {
+      const label = use.image ? 'image' : 'link';
+      const targetRoute = resolveInternalRoute(use.target, fromRoute, siteBase);
+      if (targetRoute) {
+        const key = targetRoute.toLowerCase();
+        const targetPath = routeToPath.get(key);
+        const targetsMoved = movedOldRoutes.has(key) || Boolean(targetPath && moves.has(targetPath));
+        if (targetsMoved || pageMoved) {
+          warn(
+            'A reference-style ' +
+              label +
+              ' on ' +
+              page.path +
+              ' is not rewritten automatically; update it by hand: ' +
+              use.target
+          );
+        }
+      } else if (pageMoved && isLocalReferenceTarget(use.target)) {
+        warn(
+          'A reference-style ' +
+            label +
+            ' on ' +
+            page.path +
+            ' may need updating by hand after the move: ' +
+            use.target
+        );
+      }
+    }
+    if (pageMoved) {
+      for (const candidate of frontmatterPathCandidates(page.text)) {
+        if (!isLocalReferenceTarget(candidate)) continue;
+        warn(
+          'A frontmatter path on ' +
+            page.path +
+            ' is not rewritten automatically; update it by hand after the move: ' +
+            candidate
+        );
+      }
+    }
 
     if (!changes.length) continue;
     for (const change of changes) {
@@ -274,17 +494,41 @@ export function rewritePageForNewLocation(
             node.attrs = { ...(node.attrs ?? {}), src: nextSrc };
             changes.push({ kind: 'image', pagePath: newPath, from: src, to: nextSrc, targetPath: repoPath });
           }
+        } else if (isLocalReferenceTarget(src)) {
+          warn(
+            'A relative image in the copy of ' +
+              page.path +
+              ' could not be resolved and was left unchanged; update it by hand: ' +
+              src
+          );
         }
       }
     }
 
     if (node.type === NODE.mdxBlock || node.type === NODE.mdxImport) {
       const source = typeof node.attrs?.source === 'string' ? node.attrs.source : '';
+      if (node.type === NODE.mdxImport) {
+        for (const specifier of relativeImportSpecifiers(source)) {
+          warn(
+            'A relative import inside the copy of ' +
+              page.path +
+              ' may need updating by hand: ' +
+              specifier
+          );
+        }
+      }
       for (const candidate of rawCandidates(source)) {
         const targetRoute = resolveInternalRoute(candidate, fromRoute, siteBase);
         if (targetRoute && routeToPath.has(targetRoute.toLowerCase())) {
           warn(
             'A link inside a raw MDX/HTML block on ' +
+              page.path +
+              ' may need updating by hand in the copy: ' +
+              candidate
+          );
+        } else if (isLocalReferenceTarget(candidate)) {
+          warn(
+            'A link or image inside a raw MDX/HTML block on ' +
               page.path +
               ' may need updating by hand in the copy: ' +
               candidate
@@ -299,9 +543,18 @@ export function rewritePageForNewLocation(
       const href = typeof mark.attrs?.href === 'string' ? mark.attrs.href : '';
       if (!href) continue;
       const targetRoute = resolveInternalRoute(href, fromRoute, siteBase);
-      if (!targetRoute) continue;
-      const targetPath = routeToPath.get(targetRoute.toLowerCase());
-      if (!targetPath) continue;
+      const targetPath = targetRoute ? routeToPath.get(targetRoute.toLowerCase()) : undefined;
+      if (!targetPath) {
+        if (isLocalReferenceTarget(href)) {
+          warn(
+            'A relative file link in the copy of ' +
+              page.path +
+              ' was left unchanged; update it by hand if needed: ' +
+              href
+          );
+        }
+        continue;
+      }
       const { suffix } = splitSuffix(href);
       // Targets do not move when a page is copied: point back at the originals.
       const nextHref = relativePageHref(newPath, targetPath, contentRoot) + suffix;
@@ -310,6 +563,40 @@ export function rewritePageForNewLocation(
       changes.push({ kind: 'link', pagePath: newPath, from: href, to: nextHref, targetPath });
     }
   });
+
+  // Reference-style links/images stay opaque in the copy and are not rewritten.
+  for (const use of referenceLinkUses(page.text)) {
+    const label = use.image ? 'image' : 'link';
+    const targetRoute = resolveInternalRoute(use.target, fromRoute, siteBase);
+    if (targetRoute && routeToPath.has(targetRoute.toLowerCase())) {
+      warn(
+        'A reference-style ' +
+          label +
+          ' inside the copy of ' +
+          page.path +
+          ' is not rewritten automatically; update it by hand: ' +
+          use.target
+      );
+    } else if (isLocalReferenceTarget(use.target)) {
+      warn(
+        'A reference-style ' +
+          label +
+          ' inside the copy of ' +
+          page.path +
+          ' may need updating by hand: ' +
+          use.target
+      );
+    }
+  }
+  for (const candidate of frontmatterPathCandidates(page.text)) {
+    if (!isLocalReferenceTarget(candidate)) continue;
+    warn(
+      'A frontmatter path inside the copy of ' +
+        page.path +
+        ' is not rewritten automatically; update it by hand: ' +
+        candidate
+    );
+  }
 
   if (!changes.length) return { text: page.text, changes: [], warnings, skipped: false };
 

@@ -160,15 +160,19 @@ function serializeImage(node: DocNode): string {
   const title = attrString(node, 'title');
   const caption = attrString(node, 'caption');
   const width = attrNumber(node, 'width');
-  if (!width && !caption) {
+  const rawAlign = attrString(node, 'align');
+  const align = rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right' ? rawAlign : '';
+  if (!width && !caption && !align) {
     const target = /\s|[()]/.test(src) ? '<' + src.replace(/>/g, '%3E') + '>' : src;
     return '![' + alt.replace(/[\[\]]/g, '') + '](' + target + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
   }
-  // Width and caption ride in the Markdown title. A build-time rehype plugin
-  // turns that into a styled image or <figure> after Astro optimises the file,
-  // so the published site still uses Astro's hashed image URLs.
+  // Width, caption and alignment ride in the Markdown title. A build-time rehype
+  // plugin turns that into a styled image or <figure> after Astro optimises the
+  // file, so the published site still uses Astro's hashed image URLs.
   const meta = ['ad:image'];
   if (width) meta.push('w=' + Math.round(width));
+  if (align) meta.push('a=' + align);
+  if (title) meta.push('t=' + encodeURIComponent(title));
   if (caption) meta.push('c=' + encodeURIComponent(caption));
   const target = /\s|[()]/.test(src) ? '<' + src.replace(/>/g, '%3E') + '>' : src;
   return '![' + alt.replace(/[\[\]]/g, '') + '](' + target + ' "' + meta.join(' ') + '")';

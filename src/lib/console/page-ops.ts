@@ -57,6 +57,8 @@ export interface MoveRequest {
 
 export interface MovePreparation {
   moves: Array<{ from: string; to: string }>;
+  /** Branch head read before the fresh page listing; the commit is pinned to it. */
+  headSha: string;
   /** Fresh text of every page under the content root at preparation time. */
   pages: RemotePageFile[];
   /** Fresh pages keyed by repository path (used for expected SHAs). */
@@ -214,6 +216,8 @@ export async function duplicatePages(
   options: { message?: string } = {}
 ): Promise<DuplicateResult> {
   if (!requests.length) throw validationError('Select at least one page to duplicate.');
+  // Read the branch head before the fresh listing and pin the commit to it.
+  const headSha = await client.resolveHead();
   const freshPages = await listContentPages(client, config.contentRoot);
   const freshByPath = new Map(freshPages.map((page) => [page.path, page]));
   const prepared: Array<{ source: string; target: string; text: string }> = [];
@@ -273,7 +277,7 @@ export async function duplicatePages(
     (duplicates.length === 1
       ? 'docs: duplicate ' + pageLabelForMessage(duplicates[0].source, config.contentRoot) + ' to ' + pageLabelForMessage(duplicates[0].target, config.contentRoot)
       : 'docs: duplicate ' + duplicates.length + ' pages');
-  const result = await client.commitFiles({ message, files, expectedShas });
+  const result = await client.commitFiles({ message, files, expectedShas, expectedHeadSha: headSha });
   return {
     commitSha: result.commitSha,
     commitUrl: result.commitUrl,
@@ -300,6 +304,10 @@ export async function prepareMove(
   requests: readonly MoveRequest[]
 ): Promise<MovePreparation> {
   if (!requests.length) throw validationError('Select at least one page to move.');
+  // Capture the head before any remote read. executeMove pins the commit to it,
+  // so any upstream change during the link-rewrite confirmation (including a
+  // new page with a link to the old path) conflicts instead of being missed.
+  const headSha = await client.resolveHead();
   const freshEntries = await listContentPages(client, config.contentRoot);
   const freshByPath = new Map(freshEntries.map((entry) => [entry.path, entry]));
 
@@ -368,6 +376,7 @@ export async function prepareMove(
 
   return {
     moves: rawMoves,
+    headSha,
     pages,
     remoteByPath,
     linkPlan,
@@ -427,6 +436,7 @@ export function buildMoveCommit(prepared: MovePreparation, rewriteLinks: boolean
     files,
     deletions,
     expectedShas,
+    expectedHeadSha: prepared.headSha,
   };
   return {
     request,
@@ -484,6 +494,7 @@ export async function deletePages(
     seen.add(path);
     unique.push(path);
   }
+  const headSha = await client.resolveHead();
   const freshPages = await listContentPages(client, config.contentRoot);
   const freshByPath = new Map(freshPages.map((page) => [page.path, page]));
   const expectedShas: Record<string, string | null> = {};
@@ -499,7 +510,12 @@ export async function deletePages(
     (unique.length === 1
       ? 'docs: delete ' + pageLabelForMessage(unique[0], config.contentRoot)
       : 'docs: delete ' + unique.length + ' pages');
-  const result = await client.commitFiles({ message, deletions: unique, expectedShas });
+  const result = await client.commitFiles({
+    message,
+    deletions: unique,
+    expectedShas,
+    expectedHeadSha: headSha,
+  });
   return {
     commitSha: result.commitSha,
     commitUrl: result.commitUrl,
@@ -524,7 +540,18 @@ export async function listFilesUnder(client: GitHubClient, dir: string, maxDepth
     const children: string[] = [];
     for (const entry of entries) {
       if (entry.type === 'dir') {
-        if (depth > 0) children.push(entry.path);
+        if (depth > 0) {
+          children.push(entry.path);
+        } else {
+          // Never silently omit a deeper folder from a deletion/listing scope.
+          throw validationError(
+            'Folder ' +
+              entry.path +
+              ' is nested more than ' +
+              maxDepth +
+              ' levels deep, so its files cannot be listed safely. Nothing was changed.'
+          );
+        }
       } else {
         found.push({
           path: entry.path,
@@ -562,6 +589,8 @@ export function removeProjectFromProjectsJson(text: string, slug: string): strin
 export interface ProjectDeletionPreparation {
   slug: string;
   directory: string;
+  /** Branch head read before the project list and folder listing; the commit is pinned to it. */
+  headSha: string;
   files: ProjectFileEntry[];
   pages: number;
   images: number;
@@ -584,6 +613,9 @@ export async function prepareProjectDeletion(
 ): Promise<ProjectDeletionPreparation> {
   const slugCheck = validateProjectSlug(slug);
   if (!slugCheck.ok) throw validationError(slugCheck.error);
+  // Pin the snapshot to the branch head observed before any listing, so a new
+  // nested file added before the commit conflicts instead of being left behind.
+  const headSha = await client.resolveHead();
   const projects = await client.readText(config.projectsFile);
   if (!projects) {
     throw conflictError(config.projectsFile + ' no longer exists on GitHub. Reload projects and try again.');
@@ -598,6 +630,7 @@ export async function prepareProjectDeletion(
   return {
     slug,
     directory,
+    headSha,
     files,
     pages,
     images,
@@ -620,18 +653,34 @@ export interface ProjectDeletionResult {
 /**
  * Delete a project folder (all pages, images and other files) and remove its
  * entry from `projects.json` in one commit. Expected SHAs cover the projects
- * file and every file under the project directory.
+ * file and every file under the project directory, and the commit is pinned to
+ * the head read before the listing so a concurrently added file conflicts
+ * instead of being silently left behind as an orphan.
  */
 export async function deleteProjectTree(
   client: GitHubClient,
   config: OpsConfig & { projectsFile: string },
   slug: string,
-  options: { message?: string } = {}
+  options: { message?: string; prepared?: ProjectDeletionPreparation } = {}
 ): Promise<ProjectDeletionResult> {
-  // Fresh read immediately before committing, not the counts shown in the
-  // confirmation dialog, so files added meanwhile are removed and concurrent
-  // edits conflict instead of being silently overwritten.
-  const prepared = await prepareProjectDeletion(client, config, slug);
+  // The UI passes the preparation whose counts were shown in the confirmation
+  // dialog, so the deletion set and the displayed counts are the same snapshot.
+  // Without it (direct callers) a fresh preparation is read here. Either way
+  // the commit is pinned to that snapshot's branch head and expected SHAs: any
+  // concurrent addition or edit conflicts instead of deleting a file the user
+  // did not see counted (or leaving a newly added file orphaned).
+  let prepared: ProjectDeletionPreparation;
+  if (options.prepared) {
+    prepared = options.prepared;
+    if (prepared.slug !== slug) {
+      throw validationError('The prepared deletion does not match the project ' + slug + '.');
+    }
+    if (prepared.projectsFile !== config.projectsFile) {
+      throw validationError('The prepared deletion does not match the configured project list file.');
+    }
+  } else {
+    prepared = await prepareProjectDeletion(client, config, slug);
+  }
   const freshProjects = await client.readText(config.projectsFile);
   if (!freshProjects || freshProjects.sha !== prepared.projectsFileSha) {
     throw conflictError(config.projectsFile + ' changed on GitHub. Reload and try again.');
@@ -642,6 +691,7 @@ export async function deleteProjectTree(
     files: [{ path: config.projectsFile, content: projectsContent }],
     deletions: prepared.files.map((file) => file.path),
     expectedShas: prepared.expectedShas,
+    expectedHeadSha: prepared.headSha,
   });
   return {
     result,

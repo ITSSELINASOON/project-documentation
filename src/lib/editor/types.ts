@@ -74,6 +74,9 @@ export const MARK = {
   underline: 'underline',
   strike: 'strike',
   code: 'code',
+  highlight: 'highlight',
+  superscript: 'superscript',
+  subscript: 'subscript',
   link: 'link',
   textStyle: 'textStyle',
 } as const;

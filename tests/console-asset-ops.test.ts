@@ -172,8 +172,13 @@ test('replaceAsset guards format and SHA and commits one file replacement', asyn
   // A fresh commit with a stale expected SHA is rejected when the file changes concurrently.
   const release = fake.holdNext((method: string, url: string) => method === 'GET' && url.includes('/contents/' + path));
   const commitsBeforeConflict = fake.commits.length;
+  const requestsBeforeConflict = fake.requests.length;
   const pending = replaceAsset(client, CONFIG, { path, name: 'new.png', type: 'image/png', size: 68, base64: PNG });
-  while (!fake.requests.some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + path))) {
+  while (
+    !fake.requests
+      .slice(requestsBeforeConflict)
+      .some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + path))
+  ) {
     await new Promise((resolve) => setImmediate(resolve));
   }
   fake.files.set(path, { content: PNG, encoding: 'base64' });
@@ -209,4 +214,38 @@ test('deleteAsset blocks referenced images and deletes unreferenced ones in one 
     () => deleteAsset(client, CONFIG, PROJECT + '/images/unused.webp'),
     (error: any) => error.kind === 'conflict'
   );
+});
+
+test('uncertain asset usage is distinguished from unused and blocks deletion', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  // A dynamic component attribute may reference unused.webp; clean.png is truly unreferenced.
+  fake.files.set(PROJECT + '/dynamic.mdx', {
+    content: '---\ntitle: Dynamic\ndescription: Test.\n---\n\n<Card image={unusedPath} />\n',
+    encoding: 'utf8',
+  });
+  fake.files.set(PROJECT + '/images/clean.png', { content: PNG, encoding: 'base64' });
+  const inventory = await collectAssetInventory(client, CONFIG, 'voxelworld');
+  assert.equal(inventory.references.get(PROJECT + '/images/unused.webp'), undefined);
+  assert.equal(inventory.uncertainReferences.get(PROJECT + '/images/unused.webp')?.length, 1);
+  assert.equal(
+    inventory.uncertainReferences.get(PROJECT + '/images/unused.webp')?.[0].pagePath,
+    PROJECT + '/dynamic.mdx'
+  );
+  assert.match(inventory.uncertainReferences.get(PROJECT + '/images/unused.webp')?.[0].reason ?? '', /dynamic expression/);
+  // Confirmed usage is not repeated as uncertainty.
+  assert.equal(inventory.uncertainReferences.has(PROJECT + '/images/shot.png'), false);
+  assert.equal(inventory.uncertainReferences.has(PROJECT + '/images/clean.png'), false);
+
+  const before = fake.commits.length;
+  await assert.rejects(
+    () => deleteAsset(client, CONFIG, PROJECT + '/images/unused.webp'),
+    (error: any) => error.kind === 'validation' && /usage is uncertain/.test(error.message) && /dynamic\.mdx/.test(error.message)
+  );
+  assert.equal(fake.commits.length, before, 'uncertain usage blocks the delete without writing');
+  assert.ok(fake.files.has(PROJECT + '/images/unused.webp'));
+
+  const deleted = await deleteAsset(client, CONFIG, PROJECT + '/images/clean.png');
+  assert.deepEqual(deleted.deleted, [PROJECT + '/images/clean.png']);
+  assert.equal(fake.files.has(PROJECT + '/images/clean.png'), false);
 });

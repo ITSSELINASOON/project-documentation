@@ -7,11 +7,13 @@
 
 export type ElementAttrs = Record<string, string | number | boolean | null | undefined>;
 
-/** Create an element, set attributes and append children. */
+type ElChild = Node | string | number | null | undefined | false | ElChild[];
+
+/** Create an element, set attributes and append children (rest args or an array). */
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   attrs: ElementAttrs = {},
-  children: Array<Node | string> = []
+  ...children: ElChild[]
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   for (const key of Object.keys(attrs)) {
@@ -24,7 +26,15 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     else if (value === true) node.setAttribute(key, '');
     else node.setAttribute(key, String(value));
   }
-  for (const child of children) node.append(child);
+  const appendChild = (child: ElChild): void => {
+    if (child === null || child === undefined || child === false) return;
+    if (Array.isArray(child)) {
+      for (const item of child) appendChild(item);
+      return;
+    }
+    node.append(typeof child === 'number' ? String(child) : child);
+  };
+  for (const child of children) appendChild(child);
   return node;
 }
 

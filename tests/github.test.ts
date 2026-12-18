@@ -321,8 +321,11 @@ test('commitFiles writes a page, an image and a deletion in one commit', async (
   });
 });
 
-test('commitFiles refuses to write when an expected sha is stale', async () => {
+test('commitFiles resolves the branch head before checking expected SHAs and refuses stale writes', async () => {
   const handler: ReplyHandler = (call) => {
+    if (call.method === 'GET' && pathOf(call) === '/git/ref/heads/main') {
+      return jsonResponse({ ref: 'refs/heads/main', object: { sha: 'head-sha' } });
+    }
     if (call.method === 'GET' && pathOf(call) === '/contents/src/content/docs/voxelworld/index.mdx') {
       return jsonResponse({ content: '', sha: 'upstream-sha', encoding: 'base64' });
     }
@@ -346,8 +349,45 @@ test('commitFiles refuses to write when an expected sha is stale', async () => {
     }
   );
 
-  assert.equal(calls.length, 1);
+  // The head is read before validation so a concurrent edit cannot land
+  // between the expected-SHA check and the commit's parent/base selection.
+  assert.deepEqual(
+    calls.map((call) => call.method + ' ' + pathOf(call)),
+    ['GET /git/ref/heads/main', 'GET /contents/src/content/docs/voxelworld/index.mdx']
+  );
   assert.equal(calls.filter((call) => call.method === 'POST').length, 0);
+  assert.equal(calls.filter((call) => call.method === 'PATCH').length, 0);
+});
+
+test('commitFiles rejects a pinned expectedHeadSha that moved before checking files or writing', async () => {
+  const handler: ReplyHandler = (call) => {
+    if (call.method === 'GET' && pathOf(call) === '/git/ref/heads/main') {
+      return jsonResponse({ ref: 'refs/heads/main', object: { sha: 'newer-head-sha' } });
+    }
+    throw new Error('Unexpected request: ' + call.method + ' ' + pathOf(call));
+  };
+  const { client, calls } = makeClient(handler);
+
+  await assert.rejects(
+    () =>
+      client.commitFiles({
+        message: 'docs: move overview',
+        files: [{ path: 'src/content/docs/voxelworld/index.mdx', content: '# Moved' }],
+        expectedShas: { 'src/content/docs/voxelworld/index.mdx': 'sha-from-prepare' },
+        expectedHeadSha: 'older-head-sha',
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof GitHubError);
+      assert.equal(error.kind, 'conflict');
+      assert.match(error.message, /changed on GitHub since this change was prepared/);
+      assert.match(error.message, /Reload/);
+      return true;
+    }
+  );
+  assert.deepEqual(
+    calls.map((call) => call.method + ' ' + pathOf(call)),
+    ['GET /git/ref/heads/main']
+  );
 });
 
 test('commitFiles treats a 404 expected sha as a missing file', async () => {

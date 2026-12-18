@@ -99,9 +99,14 @@ function decodeHtmlText(value: string): string {
     .replace(/&amp;/g, '&');
 }
 
+function imageAlign(value: unknown): 'left' | 'center' | 'right' | null {
+  return value === 'left' || value === 'center' || value === 'right' ? value : null;
+}
+
 function imageNode(attrs: Record<string, string>, caption: string | null): DocNode | null {
   const src = attrs.src || '';
   if (!src) return null;
+  const align = imageAlign(attrs.align ?? attrs['data-align']);
   return {
     type: NODE.image,
     attrs: {
@@ -110,6 +115,7 @@ function imageNode(attrs: Record<string, string>, caption: string | null): DocNo
       title: attrs.title === undefined ? null : decodeHtmlText(attrs.title),
       width: widthFromAttrs(attrs),
       caption: caption ? decodeHtmlText(caption) : null,
+      ...(align ? { align } : {}),
     },
   };
 }
@@ -118,16 +124,24 @@ function decodeUri(value: string): string {
   try { return decodeURIComponent(value); } catch { return value; }
 }
 
-function parseImageTitle(value: string): { title: string | null; width: number | null; caption: string | null } {
+function parseImageTitle(value: string): {
+  title: string | null;
+  width: number | null;
+  caption: string | null;
+  align: 'left' | 'center' | 'right' | null;
+} {
   const raw = value || '';
-  if (!raw.startsWith('ad:image ')) return { title: raw || null, width: null, caption: null };
+  if (!raw.startsWith('ad:image ')) return { title: raw || null, width: null, caption: null, align: null };
   const body = raw.slice('ad:image '.length);
   const widthMatch = /(?:^|[;\s])w=(\d+(?:\.\d+)?)/.exec(body);
   const captionMatch = /(?:^|[;\s])c=([^;]*)/.exec(body);
+  const titleMatch = /(?:^|[;\s])t=([^;]*)/.exec(body);
+  const alignMatch = /(?:^|[;\s])a=(left|center|right)(?=$|[;\s])/i.exec(body);
   return {
-    title: null,
+    title: titleMatch ? decodeUri(titleMatch[1]).trim() || null : null,
     width: widthMatch ? Math.max(1, Math.min(100, Math.round(Number(widthMatch[1])))) : null,
     caption: captionMatch ? decodeUri(captionMatch[1]).trim() || null : null,
+    align: imageAlign(alignMatch?.[1]?.toLowerCase()),
   };
 }
 
@@ -139,7 +153,14 @@ function parseMarkdownImage(line: string): DocNode | null {
   const meta = parseImageTitle(match[3] || '');
   return {
     type: NODE.image,
-    attrs: { src, alt: match[1] || null, title: meta.title, width: meta.width, caption: meta.caption },
+    attrs: {
+      src,
+      alt: match[1] || null,
+      title: meta.title,
+      width: meta.width,
+      caption: meta.caption,
+      ...(meta.align ? { align: meta.align } : {}),
+    },
   };
 }
 

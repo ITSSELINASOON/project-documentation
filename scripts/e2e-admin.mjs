@@ -703,7 +703,16 @@ async function main() {
       `!!document.querySelector('[data-testid=page-item][data-path="${copyPath}"]')`,
       'reloaded explorer shows upstream copy'
     );
-    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=bulk-bar]')"), false);
+    // Reloading remote data keeps the user's selection; the source page still exists.
+    await browser.waitFor(
+      "document.querySelector('[data-testid=bulk-count]')?.innerText === '1 selected'",
+      'selection preserved after duplicate conflict reload'
+    );
+    assert.ok(
+      await browser.evaluate(
+        `document.querySelector('[data-testid=page-select][data-path="${testPath}"]')?.checked === true`
+      )
+    );
 
     // Retry the duplicate at a free path and verify one commit and the copy.
     await selectOne(testPath);
@@ -900,8 +909,18 @@ async function main() {
       'operation error dialog closed'
     );
     await browser.waitFor(
-      "!!document.querySelector('[data-testid=bulk-bar]') === false",
-      'explorer selection cleared and reloaded after delete conflict'
+      "document.querySelector('#ad-status')?.innerText.includes(' in voxelworld')",
+      'explorer reloaded after delete conflict'
+    );
+    // The selected page survives the reload, so the user can retry directly.
+    await browser.waitFor(
+      "document.querySelector('[data-testid=bulk-count]')?.innerText === '1 selected'",
+      'selection preserved after delete conflict reload'
+    );
+    assert.ok(
+      await browser.evaluate(
+        `document.querySelector('[data-testid=page-select][data-path="${copyPath}"]')?.checked === true`
+      )
     );
     await browser.waitFor(
       `!!document.querySelector('[data-testid=page-item][data-path="${copyPath}"]')`,
@@ -909,8 +928,6 @@ async function main() {
     );
 
     // Retry after reload: the delete now succeeds in one commit.
-    await browser.click('[data-testid=page-select][data-path="' + copyPath + '"]');
-    await browser.waitFor("document.querySelector('[data-testid=bulk-count]')?.innerText === '1 selected'", 'selected after reload');
     await browser.click('[data-testid=bulk-delete]');
     await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'delete after conflict confirmation');
     const commitsBeforeCleanDelete = fake.commits.length;
@@ -984,6 +1001,588 @@ async function main() {
     );
   });
 
+  await step('page save conflict: reload requires explicit confirmation before discarding local edits', async () => {
+    const blocksPath = 'src/content/docs/voxelworld/blocks.mdx';
+    await browser.click('[data-testid=project-item][data-slug=voxelworld]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=page-item]').length > 0", 'project pages after reopen');
+    await browser.evaluate(
+      "document.querySelector('[data-testid=page-item][data-path=\"src/content/docs/voxelworld/blocks.mdx\"]').click()"
+    );
+    await browser.waitFor("document.querySelector('[data-testid=page-title]')", 'blocks editor reopened');
+    await sleep(900);
+    await browser.fill('[data-testid=page-title]', 'Blocks pending local edit');
+    await sleep(200);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Unsaved changes');
+    await browser.click('[data-testid=save-button]');
+    await browser.waitFor("!!document.querySelector('[data-testid=review-modal]')", 'review modal for conflict');
+    const requestsBeforeConflict = fake.requests.length;
+    const commitsBeforeConflict = fake.commits.length;
+    const releaseReview = fake.holdNext(
+      (method, url) => method === 'GET' && url.includes('/contents/' + blocksPath + '?')
+    );
+    await browser.click('[data-testid=review-commit]');
+    await waitUntil(
+      () =>
+        fake.requests
+          .slice(requestsBeforeConflict)
+          .some((req) => req.method === 'GET' && req.url.includes('/contents/' + blocksPath + '?')),
+      'held review save sha check'
+    );
+    const originalBlocks = fake.getFile(blocksPath).text;
+    const upstreamBlocks = originalBlocks.replace(/^title:.*$/m, 'title: Blocks upstream edit');
+    assert.notEqual(upstreamBlocks, originalBlocks);
+    fake.files.set(blocksPath, { content: upstreamBlocks, encoding: 'utf8' });
+    releaseReview();
+    await browser.waitFor(
+      "(() => { const el = document.querySelector('[data-testid=review-modal] .ad-review-status.is-error'); return el && /changed upstream on GitHub/.test(el.innerText); })()",
+      'review save conflict error'
+    );
+    assert.equal(fake.commits.length, commitsBeforeConflict, 'conflicting save wrote no commit');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=review-reload]')"));
+
+    // The reload action asks for confirmation; cancelling leaves the review and local edit intact.
+    await browser.click('[data-testid=review-reload]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'discard confirmation before reload');
+    const discardText = await browser.evaluate(
+      "document.querySelector('[data-testid=dialog-confirm]')?.closest('.ad-dialog')?.innerText || ''"
+    );
+    assert.match(discardText, /Discard unsaved edits and reload/);
+    assert.match(discardText, /unsaved edits/i);
+    assert.match(discardText, /discarded/);
+    await browser.click('[data-testid=dialog-cancel]');
+    await sleep(200);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=review-modal]')"));
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=page-title]').value"),
+      'Blocks pending local edit',
+      'unsaved title stays until the discard is confirmed'
+    );
+
+    // Confirming discards the local edit and opens the latest committed page; nothing is written.
+    await browser.click('[data-testid=review-reload]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'second discard confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor("!!document.querySelector('[data-testid=review-modal]') === false", 'review modal closed after reload');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=page-title]')?.value === 'Blocks upstream edit'",
+      'reloaded upstream title'
+    );
+    await sleep(300);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Saved');
+    assert.equal(fake.commits.length, commitsBeforeConflict, 'reload wrote nothing');
+    await browser.screenshot(join(shots, '15-review-conflict-reload.png'));
+  });
+
+  /* ------------------------------------------------------------------
+   * Phase 4: advanced editor workspace
+   * ---------------------------------------------------------------- */
+  const focusVisualEnd = async () => {
+    await browser.evaluate("document.querySelector('.ProseMirror').focus()");
+    await key('End', 'End', 35, 2);
+    await sleep(160);
+  };
+  const insertText = async (text) => {
+    await browser.send('Input.insertText', { text });
+    await sleep(220);
+  };
+  const openInsertMenu = async () => {
+    await browser.evaluate("document.querySelector('[data-testid=toolbar-insert-menu]')?.click()");
+    await sleep(140);
+  };
+  const blocksPath = 'src/content/docs/voxelworld/blocks.mdx';
+
+  await step('phase 4 workspace: outline, live stats, validation, shortcuts', async () => {
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=outline-panel]')"), 'outline panel exists');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=inspector-panel]')"), 'inspector panel exists');
+    await browser.waitFor("document.querySelectorAll('[data-testid=outline-item]').length > 0", 'outline headings');
+    await browser.waitFor(
+      "Number((document.querySelector('[data-testid=stat-words]')?.textContent || '0').replace(/,/g, '')) > 100",
+      'live word statistics'
+    );
+    const statusWords = await browser.evaluate(
+      "Number((document.querySelector('[data-testid=word-count]')?.textContent || '0').replace(/[^0-9]/g, ''))"
+    );
+    assert.ok(statusWords > 100, 'status bar word count is live');
+    assert.ok((await browser.evaluate("document.querySelector('[data-testid=validation-summary]')?.textContent || ''")).length > 0);
+
+    await browser.click('[data-testid=outline-collapse]');
+    await sleep(150);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=editor-workspace] .ad-editor-body')?.dataset.outline"),
+      'closed'
+    );
+    await browser.click('[data-testid=outline-toggle]');
+    await sleep(150);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=editor-workspace] .ad-editor-body')?.dataset.outline"),
+      'open'
+    );
+
+    await browser.evaluate("document.querySelectorAll('[data-testid=outline-item]')[1]?.click()");
+    await browser.waitFor(
+      "document.querySelector('[data-testid=outline-item][aria-current=\"location\"]')?.getAttribute('data-heading-index') === '1'",
+      'outline active heading follows navigation'
+    );
+
+    await browser.click('[data-testid=shortcuts-button]');
+    await browser.waitFor("document.querySelector('[data-testid=shortcuts-dialog]')", 'shortcuts dialog');
+    const shortcutText = await browser.evaluate("document.querySelector('[data-testid=shortcuts-dialog]')?.innerText || ''");
+    assert.match(shortcutText, /Keyboard shortcuts/);
+    assert.match(shortcutText, /Ctrl\/Cmd \+ F/);
+    assert.match(shortcutText, /Ctrl\/Cmd \+ S/);
+    await browser.click('[data-testid=shortcuts-close]');
+    await browser.waitFor("!document.querySelector('[data-testid=shortcuts-dialog]')", 'shortcuts dialog closed');
+    await browser.screenshot(join(shots, '16-phase4-workspace.png'));
+  });
+
+  await step('phase 4 source mode: highlighting, find/replace, preview and visual round-trip', async () => {
+    await browser.click('[data-testid=mode-source]');
+    await browser.waitFor("!!document.querySelector('[data-testid=source-editor-textarea]')", 'source mode editor');
+    await sleep(300);
+    assert.equal(
+      await browser.evaluate("getComputedStyle(document.querySelector('[data-testid=source-host]')).display"),
+      'flex',
+      'source host visible in source mode'
+    );
+    const initial = await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').value");
+    assert.match(initial, /^---\n/, 'source editor shows frontmatter');
+    assert.match(initial, /title:/);
+    assert.ok(await browser.evaluate("document.querySelector('.ad-source-highlight .hljs-section, .ad-source-highlight .hljs-title') !== null"), 'source is syntax highlighted');
+    assert.ok((await browser.evaluate("document.querySelectorAll('.ad-source-gutter-line').length")) > 10, 'source gutter lines');
+    await browser.waitFor("document.querySelector('[data-testid=source-diagnostic]')?.hidden === true", 'no source diagnostic');
+    await browser.screenshot(join(shots, '17-phase4-source.png'));
+
+    const nextSource = initial.trimEnd() + '\n\nSource round-trip paragraph.\n';
+    await browser.fill('[data-testid=source-editor-textarea]', nextSource);
+    await sleep(450);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Unsaved changes');
+
+    // Ctrl+F opens the source find bar; Replace all rewrites the buffer.
+    await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').focus()");
+    await key('f', 'KeyF', 70, 2);
+    await browser.waitFor("!document.querySelector('[data-testid=source-find-bar]')?.hidden", 'source find bar');
+    await browser.fill('[data-testid=source-find]', 'Source round-trip paragraph');
+    await browser.fill('[data-testid=source-replace]', 'Source round-trip replaced');
+    await browser.click('[data-testid=source-replace-all]');
+    await sleep(250);
+    const replaced = await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').value");
+    assert.ok(replaced.includes('Source round-trip replaced'));
+    assert.ok(!replaced.includes('Source round-trip paragraph'));
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=source-find-count]').textContent"), /Replaced 1 match/);
+    await browser.click('[data-testid=source-find-close]');
+    await sleep(150);
+
+    // Smart Enter continues a Markdown list in the source buffer.
+    await browser.evaluate(`(() => {
+      const area = document.querySelector('[data-testid=source-editor-textarea]');
+      area.focus();
+      const value = ${JSON.stringify(replaced.trimEnd() + '\n')};
+      area.value = value + '- item';
+      area.setSelectionRange(area.value.length, area.value.length);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await key('Enter', 'Enter', 13);
+    await sleep(200);
+    assert.match(
+      await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').value"),
+      /- item\n- $/,
+      'Enter continues a Markdown list'
+    );
+
+    // Switching to preview renders the source buffer; switching to visual shows it in Tiptap.
+    await browser.click('[data-testid=mode-preview]');
+    await browser.waitFor(
+      "(document.querySelector('[data-testid=preview-frame]')?.srcdoc || '').includes('Source round-trip replaced')",
+      'preview contains edited source'
+    );
+    await browser.click('[data-testid=mode-edit]');
+    await browser.waitFor(
+      "document.querySelector('.ProseMirror')?.innerText.includes('Source round-trip replaced') === true",
+      'visual editor synced from source'
+    );
+    await sleep(300);
+  });
+
+  await step('phase 4 slash commands, bubble toolbar and link validation warning', async () => {
+    await focusVisualEnd();
+    await key('Enter', 'Enter', 13);
+    await sleep(180);
+    await insertText('/');
+    await browser.waitFor("!document.querySelector('[data-testid=slash-menu]')?.hidden", 'slash menu opens');
+    assert.ok((await browser.evaluate("document.querySelectorAll('[data-testid^=slash-item-]').length")) >= 10, 'slash commands listed');
+    assert.ok((await browser.evaluate("document.querySelector('[data-testid=slash-menu]')?.innerText || ''")).includes('Heading 1'));
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=slash-item-code-block]')"));
+    await key('Escape', 'Escape', 27);
+    await sleep(150);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=slash-menu]').hidden"), true);
+    await key('Backspace', 'Backspace', 8);
+    await sleep(180);
+
+    await insertText('/divider');
+    await browser.waitFor("!document.querySelector('[data-testid=slash-menu]')?.hidden", 'slash menu filtered');
+    await key('Enter', 'Enter', 13);
+    await browser.waitFor("document.querySelectorAll('.ProseMirror hr').length >= 1", 'slash divider inserts horizontal rule');
+    await sleep(250);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=slash-menu]').hidden"), true);
+
+    await focusVisualEnd();
+    await insertText('Bubble sample text');
+    await browser.waitFor("document.querySelector('.ProseMirror')?.innerText.includes('Bubble sample text')", 'typed bubble sample');
+    await key('ArrowLeft', 'ArrowLeft', 37, 10);
+    await key('ArrowLeft', 'ArrowLeft', 37, 10);
+    await browser.waitFor("!document.querySelector('[data-testid=bubble-toolbar]')?.hidden", 'bubble toolbar for selection');
+    const selectedText = await browser.evaluate("String(getSelection()?.toString() || '')");
+    assert.match(selectedText, /sample text/);
+    await browser.click('[data-testid=bubble-highlight]');
+    await sleep(350);
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('.ProseMirror mark')].some((node) => /sample text/.test(node.textContent || ''))"),
+      'bubble toolbar highlight mark applied'
+    );
+
+    // With text still selected, the link dialog warns about a broken internal target.
+    await browser.click('[data-testid=toolbar-link]');
+    await browser.waitFor("!!document.querySelector('[data-testid=link-url]')", 'link dialog opens');
+    await browser.fill('[data-testid=link-url]', './no-such-page/');
+    await browser.waitFor("!document.querySelector('[data-testid=link-warning]')?.hidden", 'broken link warning');
+    assert.match(
+      await browser.evaluate("document.querySelector('[data-testid=link-warning]').innerText"),
+      /Broken link warning/
+    );
+    await browser.click('[data-testid=dialog-cancel]');
+    await browser.waitFor("!document.querySelector('[data-testid=link-url]')", 'link dialog closed');
+    await key('ArrowRight', 'ArrowRight', 39);
+    await sleep(200);
+  });
+
+  await step('phase 4 code blocks: language, title and line highlight across visual, preview and source', async () => {
+    await focusVisualEnd();
+    await key('Enter', 'Enter', 13);
+    await sleep(150);
+    const codeBefore = await browser.evaluate("document.querySelectorAll('.ad-codeblock').length");
+    await openInsertMenu();
+    await browser.click('[data-testid=toolbar-codeblock]');
+    await browser.waitFor("!!document.querySelector('[data-testid=codeblock-language]')", 'code block dialog');
+    await browser.fill('[data-testid=codeblock-language]', 'typescript');
+    await browser.fill('[data-testid=codeblock-title]', 'demo.ts');
+    await browser.fill('[data-testid=codeblock-highlight]', '1');
+    await browser.click('[data-testid=dialog-apply]');
+    await browser.waitFor(`document.querySelectorAll('.ad-codeblock').length === ${codeBefore + 1}`, 'code block inserted');
+    await sleep(350);
+
+    await insertText('const a = 1;');
+    await key('Enter', 'Enter', 13);
+    await insertText('const b = 2;');
+    await browser.waitFor("!document.querySelector('[data-testid=code-context-controls]')?.hidden", 'code contextual toolbar');
+    await sleep(250);
+    const block = await browser.evaluate(`(() => {
+      const blocks = [...document.querySelectorAll('.ad-codeblock')];
+      const node = blocks[blocks.length - 1];
+      return {
+        title: node?.querySelector('.ad-code-title')?.textContent || '',
+        lang: node?.querySelector('.ad-code-lang')?.textContent || '',
+        gutter: node?.querySelectorAll('.ad-code-gutter-line').length || 0,
+        highlights: node?.querySelectorAll('.ad-code-highlight').length || 0,
+      };
+    })()`);
+    assert.equal(block.title, 'demo.ts');
+    assert.equal(block.lang, 'TypeScript');
+    assert.equal(block.gutter, 2);
+    assert.equal(block.highlights, 1);
+
+    // Contextual language select updates the node and fence language.
+    await browser.fill('[data-testid=code-language-select]', 'python');
+    await sleep(300);
+    assert.equal(await browser.evaluate("(() => { const blocks = [...document.querySelectorAll('.ad-codeblock')]; return blocks[blocks.length - 1]?.querySelector('.ad-code-lang')?.textContent || ''; })()"), 'Python');
+
+    await browser.click('[data-testid=mode-preview]');
+    await browser.waitFor(
+      "(() => { const html = document.querySelector('[data-testid=preview-frame]')?.srcdoc || ''; return html.includes('vw-code-title') && html.includes('demo.ts') && html.includes('vw-code-line is-highlight'); })()",
+      'preview renders code title and highlighted line'
+    );
+    await browser.click('[data-testid=mode-edit]');
+    await sleep(350);
+
+    await browser.click('[data-testid=mode-source]');
+    await sleep(350);
+    const source = await browser.evaluate("document.querySelector('[data-testid=source-editor-textarea]').value");
+    assert.ok(source.includes('```python'), 'fence language serialized');
+    assert.ok(source.includes('title="demo.ts"'), 'fence title serialized');
+    assert.ok(source.includes('{1}'), 'highlight marker serialized');
+    assert.ok(source.includes('const b = 2;'), 'code content preserved');
+    await browser.click('[data-testid=mode-edit]');
+    await sleep(350);
+  });
+
+  await step('phase 4 tables: GFM limits disabled with explanation and column alignment applied', async () => {
+    await focusVisualEnd();
+    await key('Enter', 'Enter', 13);
+    await sleep(150);
+    const tablesBefore = await browser.evaluate("document.querySelectorAll('.ProseMirror table').length");
+    await openInsertMenu();
+    await browser.click('[data-testid=toolbar-table]');
+    await browser.waitFor("!!document.querySelector('[data-testid=table-rows]')", 'table dialog');
+    const tableHint = await browser.evaluate("document.querySelector('.ad-dialog-backdrop .ad-dialog')?.innerText || ''");
+    assert.match(tableHint, /Merged cells, header columns and column widths cannot be stored in Markdown/);
+    await browser.click('[data-testid=dialog-apply]');
+    await browser.waitFor(
+      `document.querySelectorAll('.ProseMirror table').length === ${tablesBefore + 1} && !document.querySelector('[data-testid=table-context-controls]')?.hidden`,
+      'table inserted with contextual toolbar'
+    );
+    await sleep(200);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=table-merge-cells]').disabled"), true);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=table-split-cell]').disabled"), true);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=table-header-column-toggle]').disabled"), true);
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=table-merge-cells]').title"), /GitHub-flavored Markdown/);
+    assert.match(
+      await browser.evaluate("document.querySelector('[data-testid=table-context-controls]').innerText"),
+      /GFM tables: header row \+ column alignment only/
+    );
+    await browser.click('[data-testid=table-align-center]');
+    await sleep(300);
+    // Alignment applies to the current column (header and body cells) and leaves other columns alone.
+    const aligned = await browser.evaluate(`(() => {
+      const tables = [...document.querySelectorAll('.ProseMirror table')];
+      const last = tables[tables.length - 1];
+      if (!last) return false;
+      const rows = [...last.querySelectorAll('tr')];
+      const centered = (cell) => /text-align:\\s*center/.test(cell?.getAttribute('style') || '');
+      return rows.length >= 2 && rows.every((row) => centered(row.children[0])) && !centered(rows[0].children[1]);
+    })()`);
+    assert.ok(aligned, 'column alignment applied to the current column only');
+    // Delete the temporary table.
+    await browser.click('[data-testid=table-delete]');
+    await browser.waitFor(`document.querySelectorAll('.ProseMirror table').length === ${tablesBefore}`, 'temporary table deleted');
+    await sleep(200);
+  });
+
+  await step('phase 4 images: repository library, alignment, edit properties and replace dialog', async () => {
+    await focusVisualEnd();
+    await key('Enter', 'Enter', 13);
+    await sleep(150);
+    const imagesBefore = await browser.evaluate("document.querySelectorAll('.ProseMirror .ad-image').length");
+    await openInsertMenu();
+    await browser.click('[data-testid=toolbar-image]');
+    await browser.waitFor("!!document.querySelector('[data-testid=image-tab-library]')", 'image dialog tabs');
+    await browser.click('[data-testid=image-tab-library]');
+    await browser.waitFor(
+      "document.querySelectorAll('[data-testid=image-library-item]').length > 0",
+      'repository image library loaded',
+      30000
+    );
+    assert.match(
+      await browser.evaluate("document.querySelector('[data-testid=image-library-status]').innerText"),
+      /repository image/
+    );
+    await browser.evaluate("document.querySelector('[data-testid=image-library-item]').click()");
+    await sleep(250);
+    await browser.fill('[data-testid=image-alt]', 'Repository diagram');
+    await browser.fill('[data-testid=image-caption]', 'Caption from library');
+    await browser.fill('[data-testid=image-align]', 'center');
+    await browser.click('[data-testid=dialog-apply]');
+    await browser.waitFor(`document.querySelectorAll('.ProseMirror .ad-image').length === ${imagesBefore + 1}`, 'library image inserted');
+    await sleep(350);
+    const inserted = await browser.evaluate(`(() => {
+      const list = [...document.querySelectorAll('.ProseMirror .ad-image')];
+      const node = list[list.length - 1];
+      const img = node.querySelector('img');
+      return {
+        align: node.getAttribute('data-align') || '',
+        alt: img?.getAttribute('alt') || '',
+        src: img?.getAttribute('src') || '',
+        caption: node.querySelector('.ad-image-caption')?.textContent || '',
+      };
+    })()`);
+    assert.equal(inserted.align, 'center');
+    assert.equal(inserted.alt, 'Repository diagram');
+    assert.ok(inserted.src && !inserted.src.startsWith('data:'));
+    assert.equal(inserted.caption, 'Caption from library');
+
+    // Edit image properties from the node view.
+    await browser.evaluate("(() => { const buttons = document.querySelectorAll('[data-testid=image-edit]'); buttons[buttons.length - 1]?.click(); })()");
+    await browser.waitFor("!!document.querySelector('[data-testid=image-src]')", 'image properties dialog');
+    assert.match(await browser.evaluate("document.querySelector('.ad-dialog-backdrop .ad-dialog-title')?.innerText || ''"), /Image properties/);
+    await browser.fill('[data-testid=image-caption]', 'Updated library caption');
+    await browser.fill('[data-testid=image-align]', 'right');
+    await browser.click('[data-testid=dialog-apply]');
+    await browser.waitFor("!document.querySelector('[data-testid=image-src]')", 'image properties applied');
+    await sleep(350);
+    const edited = await browser.evaluate(`(() => {
+      const list = [...document.querySelectorAll('.ProseMirror .ad-image')];
+      const node = list[list.length - 1];
+      return { align: node.getAttribute('data-align') || '', caption: node.querySelector('.ad-image-caption')?.textContent || '' };
+    })()`);
+    assert.equal(edited.align, 'right');
+    assert.equal(edited.caption, 'Updated library caption');
+
+    // Replace dialog opens for the node (the file replace workflow is shared with Phase 3).
+    await browser.evaluate("(() => { const buttons = document.querySelectorAll('[data-testid=image-replace]'); buttons[buttons.length - 1]?.click(); })()");
+    await browser.waitFor("!!document.querySelector('[data-testid=image-replace-file]')", 'replace image dialog');
+    assert.match(await browser.evaluate("document.querySelector('.ad-dialog-backdrop .ad-dialog-title')?.innerText || ''"), /Replace image/);
+    await browser.click('[data-testid=dialog-cancel]');
+    await browser.waitFor("!document.querySelector('[data-testid=image-replace-file]')", 'replace dialog closed');
+
+    // Remove the temporary library image again.
+    await browser.evaluate("(() => { const buttons = document.querySelectorAll('[data-testid=image-remove]'); buttons[buttons.length - 1]?.click(); })()");
+    await browser.waitFor(`document.querySelectorAll('.ProseMirror .ad-image').length === ${imagesBefore}`, 'temporary library image removed');
+    await sleep(300);
+  });
+
+  await step('phase 4 frontmatter: YAML mode keeps unknown keys and rejects invalid YAML', async () => {
+    await browser.click('[data-testid=frontmatter-mode-yaml]');
+    await browser.waitFor("!!document.querySelector('[data-testid=frontmatter-yaml]') && !document.querySelector('[data-testid=frontmatter-yaml-panel]')?.hidden", 'YAML frontmatter panel');
+    const originalYaml = await browser.evaluate("document.querySelector('[data-testid=frontmatter-yaml]').value");
+    assert.match(originalYaml, /title:/);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=metadata-apply]').textContent"), 'Apply YAML');
+
+    // Invalid YAML is rejected with an inline error and writes nothing.
+    await browser.fill('[data-testid=frontmatter-yaml]', 'title: [unclosed\n');
+    await browser.click('[data-testid=metadata-apply]');
+    await browser.waitFor("!document.querySelector('[data-testid=metadata-error]')?.hidden", 'invalid YAML error');
+    assert.ok((await browser.evaluate("document.querySelector('[data-testid=metadata-error]').innerText")).length > 0);
+
+    // Unknown keys survive and appear in the preserved list.
+    await browser.fill('[data-testid=frontmatter-yaml]', originalYaml.trimEnd() + '\ncustomNote: kept by e2e\n');
+    await browser.click('[data-testid=metadata-apply]');
+    await browser.waitFor("document.querySelector('[data-testid=metadata-error]')?.hidden === true", 'valid YAML applied');
+    await sleep(250);
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=preserved-frontmatter]').innerText"), /customNote/);
+
+    // Switch to the form and apply a description edit.
+    await browser.click('[data-testid=frontmatter-mode-form]');
+    await browser.waitFor("!document.querySelector('[data-testid=metadata-panel]')?.hidden", 'form panel visible');
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=metadata-title]').value"),
+      await browser.evaluate("document.querySelector('[data-testid=page-title]').value")
+    );
+    await browser.fill('[data-testid=metadata-description]', 'Phase 4 e2e description.');
+    await browser.click('[data-testid=metadata-apply]');
+    await sleep(300);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Unsaved changes');
+    await browser.screenshot(join(shots, '18-phase4-inspector.png'));
+  });
+
+  await step('phase 4 local drafts: autosave, remote-change warning, restore pending image, explicit discard', async () => {
+    // More edits, including a staged (uncommitted) image that only exists in the draft.
+    await browser.fill('[data-testid=page-title]', 'Blocks draft local title');
+    await sleep(200);
+    await focusVisualEnd();
+    await key('Enter', 'Enter', 13);
+    await sleep(150);
+    const imagesBefore = await browser.evaluate("document.querySelectorAll('.ProseMirror .ad-image').length");
+    await openInsertMenu();
+    await browser.click('[data-testid=toolbar-image]');
+    await browser.waitFor("!!document.querySelector('[data-testid=image-file]')", 'pending image dialog');
+    await browser.setFileInput('[data-testid=image-file]', uploadPath);
+    await sleep(400);
+    await browser.fill('[data-testid=image-alt]', 'Draft staged image');
+    await browser.click('[data-testid=dialog-apply]');
+    await browser.waitFor(`document.querySelectorAll('.ProseMirror .ad-image').length === ${imagesBefore + 1}`, 'pending image inserted');
+    await sleep(350);
+
+    await browser.waitFor(
+      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally'",
+      'autosave writes local draft',
+      10000
+    );
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=inspector-draft-state]')?.textContent"),
+      'Saved locally'
+    );
+    const draftInfo = await browser.evaluate(`(() => {
+      const keys = Object.keys(localStorage).filter((key) => key.startsWith('vw.docs.draft:'));
+      if (!keys.length) return null;
+      const parsed = JSON.parse(localStorage.getItem(keys[0]) || '{}');
+      return { key: keys[0], keys, hasParagraph: String(parsed.content || '').includes('Source round-trip replaced'), pending: Array.isArray(parsed.pending) ? parsed.pending.length : 0, baseSha: parsed.baseSha || null };
+    })()`);
+    assert.ok(draftInfo && draftInfo.pending === 1, 'draft stores the staged pending image');
+    assert.equal(draftInfo.hasParagraph, true);
+    await browser.screenshot(join(shots, '19-phase4-draft-autosaved.png'));
+
+    // Simulate another session changing GitHub while this tab holds the draft.
+    const remoteText = fake.getFile(blocksPath).text.replace(/^title:.*$/m, 'title: Blocks remote after draft');
+    fake.files.set(blocksPath, { content: remoteText, encoding: 'utf8' });
+
+    // Closing the tab flushes the draft (beforeunload) and a new session loads the remote page.
+    const acceptLeave = () => {
+      browser.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    };
+    browser.on('Page.javascriptDialogOpening', acceptLeave);
+    await browser.goto(adminUrl);
+    await browser.waitFor("!!document.querySelector('[data-testid=project-item][data-slug=voxelworld]')", 'projects after reload');
+    await browser.click('[data-testid=project-item][data-slug=voxelworld]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=page-item]').length > 0", 'pages after reload');
+    await browser.evaluate(
+      "document.querySelector('[data-testid=page-item][data-path=\"src/content/docs/voxelworld/blocks.mdx\"]').click()"
+    );
+    await browser.waitFor("!!document.querySelector('[data-testid=page-title]')", 'editor after reload');
+    await sleep(700);
+
+    // The draft is never applied automatically; remote wins until the user chooses Restore.
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=page-title]').value"),
+      'Blocks remote after draft',
+      'draft is not auto-applied over the remote page'
+    );
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Saved');
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-banner]')", 'draft recovery banner');
+    assert.ok(
+      await browser.evaluate("document.querySelector('[data-testid=draft-banner]').classList.contains('is-remote-changed')"),
+      'remote changes called out on draft banner'
+    );
+    const bannerText = await browser.evaluate("document.querySelector('[data-testid=draft-banner]').innerText");
+    assert.match(bannerText, /Remote changes detected/);
+    assert.match(bannerText, /Restore anyway/);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=page-title]').value"),
+      'Blocks remote after draft'
+    );
+    await browser.screenshot(join(shots, '20-phase4-draft-banner.png'));
+
+    await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=page-title]')?.value === 'Blocks draft local title'",
+      'draft restored explicitly'
+    );
+    await browser.waitFor("document.querySelector('[data-testid=dirty-indicator]').innerText === 'Unsaved changes'", 'restored draft marked dirty');
+    await sleep(400);
+    assert.ok(
+      await browser.evaluate("document.querySelector('.ProseMirror')?.innerText.includes('Source round-trip replaced')"),
+      'restored draft includes edited paragraph'
+    );
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('.ProseMirror .ad-image img')].some((img) => (img.getAttribute('src') || '').startsWith('data:image/'))"),
+      'restored draft includes pending staged image'
+    );
+    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=draft-banner]')"), false, 'banner disappears after restore');
+    await sleep(1100);
+    await browser.screenshot(join(shots, '21-phase4-draft-restored.png'));
+
+    // Explicit discard requires confirmation, removes the local draft and reloads GitHub.
+    await browser.click('[data-testid=inspector-discard-draft]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'discard local changes confirmation');
+    const discardText = await browser.evaluate("document.querySelector('[data-testid=dialog-confirm]')?.closest('.ad-dialog')?.innerText || ''");
+    assert.match(discardText, /Discard local changes and reload/);
+    assert.match(discardText, /local draft is removed/);
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=page-title]')?.value === 'Blocks remote after draft'",
+      'discard reloads latest remote page'
+    );
+    await browser.waitFor("document.querySelector('[data-testid=dirty-indicator]').innerText === 'Saved'", 'page clean after discard');
+    await sleep(400);
+    assert.equal(
+      await browser.evaluate("Object.keys(localStorage).filter((key) => key.startsWith('vw.docs.draft:')).length"),
+      0,
+      'explicit discard removes the local draft'
+    );
+    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=draft-banner]')"), false);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=inspector-draft-state]')?.textContent"),
+      'No local draft'
+    );
+  });
+
   await step('report no browser runtime errors', async () => {
     const relevant = browser.pageErrors.concat(browser.consoleErrors).filter((text) => !text.includes('[vite]'));
     assert.deepEqual(relevant, []);
@@ -995,6 +1594,20 @@ try {
   log('\nAll console end-to-end checks passed.');
 } catch (err) {
   log('\nEnd-to-end run failed: ' + (err instanceof Error ? err.stack || err.message : String(err)));
+  if (browser) {
+    for (const text of browser.pageErrors) log('  pageerror: ' + text);
+    for (const text of browser.consoleErrors) log('  console.error: ' + text);
+    try {
+      const status = await browser.evaluate("document.querySelector('[data-testid=status]')?.textContent || ''");
+      if (status) log('  status: ' + status);
+      const workspace = await browser.evaluate("(document.querySelector('[data-testid=workspace]')?.innerText || '').slice(0, 600)");
+      if (workspace) log('  workspace: ' + workspace);
+      const where = await browser.evaluate("location.href + ' | ' + document.body.innerText.slice(0, 500).replace(/\\s+/g, ' ')");
+      log('  page: ' + where);
+    } catch (err) {
+      log('  diagnostic failed: ' + String(err));
+    }
+  }
   process.exitCode = 1;
 } finally {
   if (browser) {

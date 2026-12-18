@@ -11,14 +11,20 @@ import type { DocNode, EditorDocument } from '../../lib/editor/types.ts';
 import { buildEditorExtensions } from './extensions.ts';
 import { createToolbar } from './toolbar.ts';
 import type { ToolbarController } from './toolbar.ts';
+import { createBubbleToolbar } from './bubble-toolbar.ts';
+import type { BubbleToolbarController } from './bubble-toolbar.ts';
+import { createSlashMenu } from './slash-menu.ts';
+import type { SlashMenuController } from './slash-menu.ts';
 import {
   openCalloutDialog,
   openCodeBlockDialog,
   openImageDialog,
   openLinkDialog,
+  openReplaceImageDialog,
   openTableDialog,
   uploadAndInsertImage,
 } from './dialogs.ts';
+import { NODE } from '../../lib/editor/types.ts';
 
 const LINK_DEFAULT_ATTRS = ['target', 'rel', 'class'];
 
@@ -81,11 +87,28 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
   let suppressChange = 0;
   let destroyed = false;
   let toolbar: ToolbarController | null = null;
+  let bubble: BubbleToolbarController | null = null;
+  let slash: SlashMenuController | null = null;
+
+  const linkDialogOptions = { checkLink: options.checkLink, onOpenPage: options.onOpenPage };
+  const openLink = (): void => {
+    if (editor.isDestroyed) return;
+    slash?.hide();
+    openLinkDialog(editor, () => internalLinks, linkDialogOptions);
+  };
+  const openImageInsert = (): void => {
+    if (editor.isDestroyed) return;
+    slash?.hide();
+    openImageDialog(editor, options.uploadImage, { listAssets: options.listAssets });
+  };
 
   const extensions = buildEditorExtensions({
     resolveImage: options.resolveImage,
     onEditRawBlock: (position, node) => options.onEditRawBlock(position, node),
-    openLink: () => openLinkDialog(editor, () => internalLinks),
+    openLink,
+    onEditImage: (position) => openImageAt(position, 'edit'),
+    onReplaceImage: (position) => openImageAt(position, 'replace'),
+    slashKey: (key) => (slash ? slash.handleKey(key) : false),
   });
   // Building the schema up front lets the document be normalised before it is
   // handed to the editor (mark ordering is defined by the schema).
@@ -155,13 +178,113 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
 
   applyDocAttrs();
 
+  const openTable = (): void => openTableDialog(editor);
+  const openCodeBlock = (): void => openCodeBlockDialog(editor);
+  const openCallout = (): void => openCalloutDialog(editor);
+
+  function openImageAt(position: number, mode: 'edit' | 'replace'): void {
+    if (editor.isDestroyed) return;
+    const node = editor.state.doc.nodeAt(position);
+    if (!node || node.type.name !== NODE.image) return;
+    const attrs = node.attrs as Record<string, unknown>;
+    const src = typeof attrs.src === 'string' ? attrs.src : '';
+    if (mode === 'edit') {
+      slash?.hide();
+      openImageDialog(editor, options.uploadImage, {
+        mode: 'edit',
+        initial: {
+          src,
+          alt: typeof attrs.alt === 'string' ? attrs.alt : '',
+          title: typeof attrs.title === 'string' ? attrs.title : null,
+          caption: typeof attrs.caption === 'string' ? attrs.caption : null,
+          width: typeof attrs.width === 'number' ? attrs.width : null,
+          align:
+            attrs.align === 'left' || attrs.align === 'center' || attrs.align === 'right'
+              ? attrs.align
+              : null,
+        },
+        onApplyImage: (image) => {
+          const current = editor.state.doc.nodeAt(position);
+          if (!current || current.type.name !== NODE.image) return;
+          const tr = editor.state.tr.setNodeMarkup(position, undefined, {
+            ...current.attrs,
+            src: image.src,
+            alt: image.alt,
+            title: image.title,
+            width: image.width,
+            caption: image.caption,
+            align: image.align ?? null,
+          });
+          editor.view.dispatch(tr);
+          editor.commands.focus();
+        },
+      });
+      return;
+    }
+    openReplaceImageDialog(editor, position, { src, replaceImage: options.replaceImage });
+  }
+
+  const runSlashCommand = (id: string): void => {
+    if (editor.isDestroyed) return;
+    const heading = /^heading-([1-6])$/.exec(id);
+    if (heading) {
+      editor
+        .chain()
+        .focus()
+        .setHeading({ level: Number(heading[1]) as 1 | 2 | 3 | 4 | 5 | 6 })
+        .run();
+      return;
+    }
+    switch (id) {
+      case 'paragraph':
+        editor.chain().focus().setParagraph().run();
+        return;
+      case 'bullet-list':
+        editor.chain().focus().toggleBulletList().run();
+        return;
+      case 'numbered-list':
+        editor.chain().focus().toggleOrderedList().run();
+        return;
+      case 'task-list':
+        editor.chain().focus().toggleTaskList().run();
+        return;
+      case 'quote':
+        editor.chain().focus().toggleBlockquote().run();
+        return;
+      case 'divider':
+        editor.chain().focus().setHorizontalRule().run();
+        return;
+      case 'code-block':
+        if (!editor.chain().focus().setCodeBlock({ language: null }).run()) {
+          editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: null, meta: null } }).run();
+        }
+        return;
+      case 'table':
+        openTable();
+        return;
+      case 'image':
+        openImageInsert();
+        return;
+      case 'callout':
+        openCallout();
+        return;
+      case 'link':
+        openLink();
+        return;
+      default:
+        return;
+    }
+  };
+
   toolbar = createToolbar(options.toolbar, editor, {
-    openLink: () => openLinkDialog(editor, () => internalLinks),
-    openImage: () => openImageDialog(editor, options.uploadImage),
-    openTable: () => openTableDialog(editor),
-    openCodeBlock: () => openCodeBlockDialog(editor),
-    openCallout: () => openCalloutDialog(editor),
+    openLink,
+    openImage: openImageInsert,
+    openTable,
+    openCodeBlock,
+    openCallout,
   });
+  bubble = createBubbleToolbar(editor, options.mount, { openLink });
+  slash = createSlashMenu(editor, options.mount, { runCommand: runSlashCommand });
 
   return {
     editor,
@@ -187,6 +310,8 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
         normaliseContent(copy.content ?? [], markRank);
         editor.commands.setContent((copy.content ?? []) as never, { emitUpdate: false });
         applyDocAttrs();
+        slash?.hide();
+        bubble?.refresh();
       } finally {
         suppressChange = Math.max(0, suppressChange - 1);
       }
@@ -201,12 +326,12 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
     updateRawBlock(position: number, source: string): boolean {
       if (destroyed) return false;
       const node = editor.state.doc.nodeAt(position);
-      if (!node || node.type.name !== 'mdxBlock') return false;
+      if (!node || (node.type.name !== 'mdxBlock' && node.type.name !== 'mdxImport')) return false;
       const firstLine = source.split('\n')[0] ?? '';
       const tr = editor.state.tr.setNodeMarkup(position, undefined, {
         ...node.attrs,
         source,
-        label: firstLine.slice(0, 90),
+        ...(node.type.name === 'mdxBlock' ? { label: firstLine.slice(0, 90) } : {}),
       });
       editor.view.dispatch(tr);
       return true;
@@ -219,6 +344,10 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
       destroyed = true;
       toolbar?.destroy();
       toolbar = null;
+      bubble?.destroy();
+      bubble = null;
+      slash?.destroy();
+      slash = null;
       editor.destroy();
     },
   };

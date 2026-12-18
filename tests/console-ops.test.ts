@@ -212,8 +212,13 @@ test('deletePages reads fresh SHAs, commits all deletions once and turns a concu
   // Concurrent edit between the fresh listing and the commit is a conflict.
   const path = PROJECT + '/guides/saving.mdx';
   const release = fake.holdNext((method: string, url: string) => method === 'GET' && url.includes('/contents/' + path));
+  const requestsBefore = fake.requests.length;
   const pending = deletePages(client, CONFIG, [path]);
-  while (!fake.requests.some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + path))) {
+  while (
+    !fake.requests
+      .slice(requestsBefore)
+      .some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + path))
+  ) {
     await new Promise((resolve) => setImmediate(resolve));
   }
   fake.files.set(path, { content: page('saving', 'Saving', 'Concurrent edit.'), encoding: 'utf8' });
@@ -276,8 +281,13 @@ test('project deletion conflicts when a project file changes before the commit',
   // has already finished by the time this request arrives).
   const release = fake.holdNext((method: string, url: string) => method === 'GET' && url.includes('/contents/' + notes));
   const commitsBefore = fake.commits.length;
+  const requestsBefore = fake.requests.length;
   const pending = deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld');
-  while (!fake.requests.some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + notes))) {
+  while (
+    !fake.requests
+      .slice(requestsBefore)
+      .some((request: any) => request.method === 'GET' && request.url.includes('/contents/' + notes))
+  ) {
     await new Promise((resolve) => setImmediate(resolve));
   }
   fake.files.set(notes, { content: 'changed concurrently\n', encoding: 'utf8' });
@@ -298,4 +308,182 @@ test('project list removal keeps unrelated entries', () => {
     'a'
   );
   assert.deepEqual(JSON.parse(text), [{ slug: 'b', extra: 1 }, { name: 'no slug' }]);
+});
+
+test('a prepared move conflicts if the branch advances before executeMove (new inbound links cannot be missed)', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  const other = clientFor(fake);
+  const prepared = await prepareMove(client, CONFIG, [
+    { from: PROJECT + '/blocks.mdx', to: PROJECT + '/reference/blocks.mdx' },
+  ]);
+  const commitsBefore = fake.commits.length;
+
+  // Simulate another editor adding a page that links to the old path while the
+  // link-rewrite confirmation is open. This page is not in the prepare snapshot.
+  const addedPath = PROJECT + '/new-page.mdx';
+  const addedText = page('new', 'New', 'See [Blocks](./blocks/).');
+  await other.commitFiles({
+    message: 'docs: add page linking to blocks',
+    files: [{ path: addedPath, content: addedText }],
+    expectedShas: { [addedPath]: null },
+  });
+  assert.equal(fake.commits.length, commitsBefore + 1);
+
+  await assert.rejects(
+    () => executeMove(client, prepared, true),
+    (error: any) =>
+      error.kind === 'conflict' && /changed on GitHub since this change was prepared/.test(error.message)
+  );
+  assert.equal(fake.commits.length, commitsBefore + 1, 'conflicted move writes no commit');
+  assert.ok(fake.files.has(PROJECT + '/blocks.mdx'), 'old path remains');
+  assert.equal(fake.files.has(PROJECT + '/reference/blocks.mdx'), false);
+  assert.equal(fake.getFile(addedPath)!.text, addedText, 'concurrent page is untouched and its link still resolves');
+});
+
+test('project deletion includes nested files, counts match the deletion set, and sibling-prefix folders survive', async () => {
+  const files = fixture();
+  files.set(PROJECT + '/nested/notes/readme.txt', { content: 'nested notes\n', encoding: 'utf8' });
+  files.set(PROJECT + '/nested/deep/extra.bin', { content: 'Ymlu', encoding: 'base64' });
+  files.set(CONTENT + '/voxelworld-extra/index.mdx', {
+    content: page('index', 'Extra', 'Sibling folder with a shared prefix.'),
+    encoding: 'utf8',
+  });
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files });
+  const client = clientFor(fake);
+  const prepared = await prepareProjectDeletion(client, PROJECT_CONFIG, 'voxelworld');
+  assert.deepEqual(
+    prepared.files.map((file) => file.path).sort(),
+    [
+      PROJECT + '/blocks.mdx',
+      PROJECT + '/guides.mdx',
+      PROJECT + '/guides/saving.mdx',
+      PROJECT + '/images/shot.png',
+      PROJECT + '/index.mdx',
+      PROJECT + '/nested/deep/extra.bin',
+      PROJECT + '/nested/notes/readme.txt',
+      PROJECT + '/notes.txt',
+    ].sort()
+  );
+  assert.equal(prepared.files.length, 8);
+  assert.equal(prepared.pages, 4);
+  assert.equal(prepared.images, 1);
+  assert.equal(prepared.others, 3);
+  assert.equal(prepared.pages + prepared.images + prepared.others, prepared.files.length, 'displayed counts match the deletion set');
+  assert.equal(Object.keys(prepared.expectedShas).length, prepared.files.length + 1);
+
+  const result = await deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld');
+  assert.equal(result.pages, 4);
+  assert.equal(result.images, 1);
+  assert.equal(result.others, 3);
+  assert.equal(result.result.deleted.length, 8);
+  for (const file of prepared.files) assert.equal(fake.files.has(file.path), false, file.path);
+  assert.ok(fake.files.has(CONTENT + '/voxelworld-extra/index.mdx'), 'voxelworld-extra is not inside the deleted folder');
+  assert.ok(fake.files.has(CONTENT + '/other/index.mdx'), 'other project is untouched');
+  const projects = JSON.parse(fake.getFile('src/data/projects.json')!.text);
+  assert.deepEqual(projects.map((entry: any) => entry.slug), ['other']);
+  assert.equal(projects[0].custom, true);
+});
+
+test('project deletion commits the confirmed snapshot: concurrent additions conflict instead of deleting unseen files, counts match the deletion set', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  const other = clientFor(fake);
+  const prepared = await prepareProjectDeletion(client, PROJECT_CONFIG, 'voxelworld');
+  assert.equal(prepared.others, 1);
+
+  // Another editor adds a file after the warning counts were prepared but
+  // before the user confirms the typed warning.
+  const added = PROJECT + '/added-during-confirmation.txt';
+  await other.commitFiles({
+    message: 'docs: add file during confirmation',
+    files: [{ path: added, content: 'added later\n' }],
+    expectedShas: { [added]: null },
+  });
+  const commitsBefore = fake.commits.length;
+  await assert.rejects(
+    () => deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld', { prepared }),
+    (error: any) => error.kind === 'conflict' && /changed on GitHub since this change was prepared/.test(error.message)
+  );
+  assert.equal(fake.commits.length, commitsBefore, 'conflicted project deletion writes no commit');
+  assert.ok(fake.files.has(added), 'file that was not in the confirmed counts is not deleted');
+  assert.ok(fake.files.has(PROJECT + '/index.mdx'));
+  assert.match(fake.getFile('src/data/projects.json')!.text, /"voxelworld"/);
+
+  // After reload the fresh preparation includes the added file in its counts
+  // and the deletion set, so displayed counts and actual deletions match.
+  const fresh = await prepareProjectDeletion(client, PROJECT_CONFIG, 'voxelworld');
+  assert.equal(fresh.pages, 4);
+  assert.equal(fresh.images, 1);
+  assert.equal(fresh.others, 2);
+  assert.equal(fresh.files.length, 7);
+  const result = await deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld', { prepared: fresh });
+  assert.equal(result.pages, 4);
+  assert.equal(result.images, 1);
+  assert.equal(result.others, 2);
+  assert.equal(result.result.deleted.length, 7);
+  assert.equal(result.pages + result.images + result.others, result.result.deleted.length);
+  assert.equal(fake.files.has(added), false);
+  for (const file of fresh.files) assert.equal(fake.files.has(file.path), false, file.path);
+});
+
+test('project deletion refuses unsafe deep nesting instead of silently leaving files behind', async () => {
+  const files = fixture();
+  const deepPath = PROJECT + '/a/b/c/d/e/f/g/deep.txt';
+  files.set(deepPath, { content: 'too deep\n', encoding: 'utf8' });
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files });
+  const client = clientFor(fake);
+  const before = fake.commits.length;
+  await assert.rejects(
+    () => prepareProjectDeletion(client, PROJECT_CONFIG, 'voxelworld'),
+    (error: any) => error.kind === 'validation' && /nested more than 6 levels deep/.test(error.message)
+  );
+  await assert.rejects(
+    () => deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld'),
+    (error: any) => error.kind === 'validation' && /nested more than 6 levels deep/.test(error.message)
+  );
+  assert.equal(fake.commits.length, before, 'unsafe deep nesting writes nothing');
+  for (const path of [...files.keys()]) assert.ok(fake.files.has(path), path + ' should still exist');
+});
+
+test('project deletion conflicts when a new nested file is committed after the listing (no orphaned files)', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  const other = clientFor(fake);
+  const added = PROJECT + '/nested/added-later.txt';
+  let refReads = 0;
+  const release = fake.holdNext((method: string, url: string) => {
+    if (method === 'GET' && url.endsWith('/git/ref/heads/main')) {
+      refReads += 1;
+      // 1st ref read = prepareProjectDeletion's pinned snapshot; 2nd = commitFiles.
+      return refReads === 2;
+    }
+    return false;
+  });
+  const commitsBefore = fake.commits.length;
+  const requestsBefore = fake.requests.length;
+  const pending = deleteProjectTree(client, PROJECT_CONFIG, 'voxelworld');
+  while (
+    fake.requests
+      .slice(requestsBefore)
+      .filter((request: any) => request.method === 'GET' && request.url.endsWith('/git/ref/heads/main')).length < 2
+  ) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await other.commitFiles({
+    message: 'docs: add file to project folder',
+    files: [{ path: added, content: 'added while deleting\n' }],
+    expectedShas: { [added]: null },
+  });
+  release();
+  await assert.rejects(
+    () => pending,
+    (error: any) => error.kind === 'conflict' && /changed on GitHub since this change was prepared/.test(error.message)
+  );
+  assert.equal(fake.commits.length, commitsBefore + 1, 'only the concurrent commit landed');
+  assert.ok(fake.files.has(added), 'concurrently added file remains and is not orphaned');
+  assert.ok(fake.files.has(PROJECT + '/index.mdx'), 'project pages were not partially deleted');
+  assert.ok(fake.files.has(PROJECT + '/notes.txt'));
+  assert.ok(fake.files.has('src/data/projects.json'), 'projects.json was not rewritten');
+  assert.match(fake.getFile('src/data/projects.json')!.text, /"voxelworld"/);
 });

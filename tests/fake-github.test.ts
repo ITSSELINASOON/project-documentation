@@ -131,3 +131,53 @@ test('stale expected sha is a conflict before any write', async () => {
   );
   assert.equal(fake.requests.filter((request) => request.method === 'POST').length, blobsBefore);
 });
+
+test('fake GitHub rejects non-fast-forward ref updates and keeps rejected commits out of branch history', async () => {
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files: fixture() });
+  const client = clientFor(fake);
+  const other = clientFor(fake);
+  const initialHead = fake.getHeadSha();
+  const page = await client.readText('src/content/docs/voxelworld/index.mdx');
+  assert.ok(page);
+
+  // Hold the slow commit between expected-SHA validation and commit creation.
+  const release = fake.holdNext(
+    (method: string, url: string) => method === 'GET' && url.endsWith('/git/commits/' + initialHead)
+  );
+  const requestsBefore = fake.requests.length;
+  const commitsBefore = fake.commits.length;
+  const slow = client.commitFiles({
+    message: 'docs: slow update',
+    files: [{ path: 'src/content/docs/voxelworld/index.mdx', content: '---\ntitle: Slow\n---\n\nSlow body.\n' }],
+    expectedShas: { 'src/content/docs/voxelworld/index.mdx': page.sha },
+  });
+  while (
+    !fake.requests
+      .slice(requestsBefore)
+      .some((request: any) => request.method === 'GET' && request.url.endsWith('/git/commits/' + initialHead))
+  ) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  // Another editor commits first: the branch advances past the held base.
+  await other.commitFiles({
+    message: 'docs: concurrent update',
+    files: [{ path: 'src/content/docs/voxelworld/other.mdx', content: '---\ntitle: Other\n---\n\nOther body.\n' }],
+    expectedShas: { 'src/content/docs/voxelworld/other.mdx': null },
+  });
+  const concurrentHead = fake.getHeadSha();
+  assert.notEqual(concurrentHead, initialHead);
+  assert.equal(fake.commits.length, commitsBefore + 1);
+  assert.equal(fake.commits[0].message, 'docs: concurrent update');
+
+  release();
+  await assert.rejects(
+    () => slow,
+    (error: any) => error.kind === 'conflict' && /changed on the server while saving/.test(error.message)
+  );
+  assert.equal(fake.getHeadSha(), concurrentHead, 'rejected ref update did not move the branch');
+  assert.equal(fake.commits.length, commitsBefore + 1, 'rejected commit is not listed in branch history');
+  assert.equal(fake.commits[0].message, 'docs: concurrent update');
+  assert.match(fake.getFile('src/content/docs/voxelworld/index.mdx')!.text, /Old body/, 'slow overwrite did not land');
+  assert.match(fake.getFile('src/content/docs/voxelworld/other.mdx')!.text, /Other body/, 'concurrent commit survived');
+});

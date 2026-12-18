@@ -17,11 +17,13 @@ import {
 import {
   assetExtension,
   assetReferenceIndex,
+  assetUncertainReferences,
   imageExtensionForMime,
   isAssetRepoPath,
   mimeForAssetExtension,
   resolveAssetFileName,
   validateImageFile,
+  type UncertainAssetReference,
 } from './assets.ts';
 import { listContentPages, readRemotePages, type OpsConfig } from './page-ops.ts';
 import { projectDirectory } from './page-paths.ts';
@@ -40,7 +42,10 @@ export interface AssetInventory {
   directories: string[];
   /** Fresh text of every page under the content root, for reference checks. */
   pages: Array<{ path: string; text: string }>;
+  /** Confirmed references: pages whose static reference resolves to the asset. */
   references: Map<string, string[]>;
+  /** Pages with dynamic, absolute or unresolved syntax that may reference the asset. */
+  uncertainReferences: Map<string, UncertainAssetReference[]>;
 }
 
 export interface UploadAssetInput {
@@ -130,7 +135,11 @@ export async function collectAssetInventory(
   const references = assetReferenceIndex(pages);
   assets.sort((a, b) => a.path.localeCompare(b.path));
   directories.sort((a, b) => a.localeCompare(b));
-  return { assets, directories: [...new Set(directories)], pages, references };
+  const uncertainReferences = assetUncertainReferences(
+    pages,
+    assets.map((asset) => asset.path)
+  );
+  return { assets, directories: [...new Set(directories)], pages, references, uncertainReferences };
 }
 
 /** Directory where asset-manager uploads go by default: a project-shared images/ folder. */
@@ -177,6 +186,7 @@ export async function uploadAssets(
     }
   }
   const directory = validateTargetDirectory(config, request.slug, request.directory);
+  const headSha = await client.resolveHead();
   const existing = await client.listDir(directory);
   const used = new Set<string>();
   for (const entry of existing) if (entry.type === 'file') used.add(entry.name.toLowerCase());
@@ -200,7 +210,7 @@ export async function uploadAssets(
     (uploaded.length === 1
       ? 'docs: upload ' + uploaded[0].slice(uploaded[0].lastIndexOf('/') + 1) + ' to ' + label
       : 'docs: upload ' + uploaded.length + ' images to ' + label);
-  const result = await client.commitFiles({ message, files, expectedShas });
+  const result = await client.commitFiles({ message, files, expectedShas, expectedHeadSha: headSha });
   return {
     commitSha: result.commitSha,
     commitUrl: result.commitUrl,
@@ -249,6 +259,7 @@ export async function replaceAsset(
     );
   }
 
+  const headSha = await client.resolveHead();
   const directory = request.path.slice(0, request.path.lastIndexOf('/'));
   const entries = await client.listDir(directory);
   const existing = entries.find((entry) => entry.type === 'file' && entry.path === request.path);
@@ -260,6 +271,7 @@ export async function replaceAsset(
     message: options.message?.trim() || 'docs: replace image ' + displayPath(request.path, config.contentRoot),
     files: [{ path: request.path, content: { base64: request.base64.replace(/\s+/g, '') }, encoding: 'base64' }],
     expectedShas: { [request.path]: existing.sha },
+    expectedHeadSha: headSha,
   });
   return {
     commitSha: result.commitSha,
@@ -284,6 +296,7 @@ export async function deleteAsset(
   if (!isAssetRepoPath(path)) {
     throw validationError('Only files inside an images/ folder can be deleted here.');
   }
+  const headSha = await client.resolveHead();
   const directory = path.slice(0, path.lastIndexOf('/'));
   const entries = await client.listDir(directory);
   const existing = entries.find((entry) => entry.type === 'file' && entry.path === path);
@@ -303,11 +316,27 @@ export async function deleteAsset(
         '. Remove those references first.'
     );
   }
+  const uncertainBy = assetUncertainReferences(pages, [path]).get(path) ?? [];
+  if (uncertainBy.length) {
+    const shown = uncertainBy
+      .slice(0, 4)
+      .map((entry) => displayPath(entry.pagePath, config.contentRoot) + ' (' + entry.reason + ')');
+    const extra = uncertainBy.length - shown.length;
+    throw validationError(
+      'Cannot delete ' +
+        displayPath(path, config.contentRoot) +
+        ': usage is uncertain — ' +
+        shown.join('; ') +
+        (extra > 0 ? ' and ' + extra + ' more' : '') +
+        '. Remove or simplify that reference first.'
+    );
+  }
 
   const result = await client.commitFiles({
     message: options.message?.trim() || 'docs: delete image ' + displayPath(path, config.contentRoot),
     deletions: [path],
     expectedShas: { [path]: existing.sha },
+    expectedHeadSha: headSha,
   });
   return {
     commitSha: result.commitSha,

@@ -49,3 +49,27 @@ test('caption text is inserted as text, never as markup', () => {
   assert.equal(caption.children[0].type, 'text');
   assert.equal(caption.children[0].value, '<script>alert(1)</script>');
 });
+
+test('alignment becomes display/margin styles and real title attributes survive the marker', () => {
+  const centered = transform(image('ad:image w=60;a=center;t=Architecture%20overview;c=Diagram'));
+  assert.equal(centered.tagName, 'figure');
+  assert.equal(centered.properties.style, 'text-align:center');
+  const img = centered.children[0];
+  assert.equal(img.properties.title, 'Architecture overview');
+  assert.match(img.properties.style, /width:60%/);
+  assert.match(img.properties.style, /display:block/);
+  assert.match(img.properties.style, /margin-left:auto;margin-right:auto/);
+});
+
+test('right and left alignment work with or without a caption', () => {
+  // Without a caption the paragraph is kept and only the image itself is styled.
+  const right = transform(image('ad:image a=right;t=Tooltip'));
+  assert.equal(right.tagName, 'p');
+  assert.equal(right.children[0].properties.title, 'Tooltip');
+  assert.match(right.children[0].properties.style, /display:block/);
+  assert.match(right.children[0].properties.style, /margin-left:auto;margin-right:0/);
+  const left = transform(image('ad:image a=left'));
+  assert.equal(left.tagName, 'p');
+  assert.equal(left.children[0].properties.title, undefined);
+  assert.ok(!/margin-left:auto/.test(left.children[0].properties.style || ''));
+});

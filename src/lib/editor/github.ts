@@ -83,6 +83,12 @@ export interface CommitRequest {
   files?: CommitFile[];
   deletions?: string[];
   expectedShas?: Record<string, string | null>;
+  /**
+   * Optional branch head resolved when the change was prepared. When set, the
+   * commit is refused if the branch has moved since (for example a page was
+   * added or an inbound link was edited during a confirmation dialog).
+   */
+  expectedHeadSha?: string;
 }
 
 export interface CommitResult {
@@ -267,13 +273,25 @@ export class GitHubClient {
     return { base64, sha: typeof entry.sha === 'string' ? entry.sha : '', size };
   }
 
+  /** Current commit SHA of the configured branch. */
+  async resolveHead(): Promise<string> {
+    const branch = encodePath(this.branch);
+    const refData = asRecord(
+      await this.request('GET', this.repoUrl() + '/git/ref/heads/' + branch)
+    );
+    return this.requireSha(refData?.object, 'the branch head');
+  }
+
   /**
    * Commit several files and deletions in one commit.
    *
-   * Git Data API flow: resolve the branch head and base tree, upload a blob per
-   * file, build one tree that adds and removes paths, create the commit with the
-   * head as its parent, then move the branch ref without force. expectedShas turn
-   * a concurrent upstream edit into a conflict before anything is written.
+   * Git Data API flow: resolve the branch head first, verify expected SHAs (and
+   * an optional pinned expectedHeadSha) against that state, upload a blob per
+   * file, build one tree on the pinned base tree, create the commit with the head
+   * as its parent, then move the branch ref without force. Reading the head
+   * before validation closes the race where a concurrent edit lands between the
+   * expected-SHA check and the commit; a branch that moved after the head was
+   * read either fails the expected-SHA check or the non-fast-forward ref update.
    */
   async commitFiles(request: CommitRequest): Promise<CommitResult> {
     if (typeof request.message !== 'string' || request.message.trim() === '') {
@@ -293,6 +311,15 @@ export class GitHubClient {
       throw new GitHubError('validation', 0, 'Nothing to commit: add or delete at least one file.');
     }
 
+    const headSha = await this.resolveHead();
+    if (request.expectedHeadSha && request.expectedHeadSha !== headSha) {
+      throw new GitHubError(
+        'conflict',
+        409,
+        'The branch changed on GitHub since this change was prepared. Reload and try again.'
+      );
+    }
+
     const expected = request.expectedShas ?? {};
     for (const path of [...files.map((file) => file.path), ...deletions]) {
       if (!Object.prototype.hasOwnProperty.call(expected, path)) continue;
@@ -307,10 +334,6 @@ export class GitHubClient {
     }
 
     const branch = encodePath(this.branch);
-    const refData = asRecord(
-      await this.request('GET', this.repoUrl() + '/git/ref/heads/' + branch)
-    );
-    const headSha = this.requireSha(refData?.object, 'the branch head');
 
     const commitData = asRecord(
       await this.request('GET', this.repoUrl() + '/git/commits/' + encodeURIComponent(headSha))

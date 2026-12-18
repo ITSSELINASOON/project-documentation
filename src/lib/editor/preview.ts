@@ -18,6 +18,7 @@
 import { common, createLowlight } from 'lowlight';
 import type { DocNode, EditorDocument, Mark, PreviewMeta } from './types';
 import { compactUrl, safeImageSrc, safeLinkHref, schemeOf } from './url-policy.ts';
+import { parseCodeMeta } from './code-meta.ts';
 
 export interface PreviewContext {
   meta: PreviewMeta;
@@ -333,6 +334,9 @@ function renderMarks(text: string, marks: Mark[] | undefined): string {
   if (present.has('italic')) html = '<em>' + html + '</em>';
   if (present.has('underline')) html = '<u>' + html + '</u>';
   if (present.has('strike')) html = '<s>' + html + '</s>';
+  if (present.has('highlight')) html = '<mark>' + html + '</mark>';
+  if (present.has('superscript')) html = '<sup>' + html + '</sup>';
+  if (present.has('subscript')) html = '<sub>' + html + '</sub>';
 
   if (present.has('textStyle')) {
     const style = attrsByName.get('textStyle');
@@ -464,21 +468,40 @@ function renderCodeBlock(node: DocNode): string {
   const attrs = node.attrs || {};
   const languageRaw = typeof attrs.language === 'string' ? attrs.language.trim() : '';
   const code = rawText(node.content);
-  const highlighted = highlightCode(code, languageRaw);
+  const meta = parseCodeMeta(typeof attrs.meta === 'string' ? attrs.meta : '');
   const safeLanguage = sanitizeLanguage(languageRaw);
   const className = safeLanguage ? 'language-' + safeLanguage : 'language-text';
   const label = languageRaw || 'plaintext';
+  let body = '';
+  if (meta.highlights.length > 0) {
+    // Marked lines are rendered one element per line (plain escaped text) so
+    // the highlight bands line up; plain blocks keep full syntax colouring.
+    const marked = new Set(meta.highlights);
+    body = code
+      .split('\n')
+      .map((line, index) =>
+        marked.has(index + 1)
+          ? '<span class="vw-code-line is-highlight">' + escapeHtml(line) + '</span>'
+          : '<span class="vw-code-line">' + escapeHtml(line) + '</span>'
+      )
+      .join('\n');
+  } else {
+    const highlighted = highlightCode(code, languageRaw);
+    body = highlighted === null ? escapeHtml(code) : highlighted;
+  }
   return (
     '<figure class="expressive-code vw-code" data-language="' +
     escapeHtml(languageRaw) +
     '">' +
     '<figcaption class="vw-code-head"><span class="vw-code-lang">' +
     escapeHtml(label) +
-    '</span><span class="vw-code-copy" aria-hidden="true">copy</span></figcaption>' +
+    '</span>' +
+    (meta.title ? '<span class="vw-code-title">' + escapeHtml(meta.title) + '</span>' : '') +
+    '<span class="vw-code-copy" aria-hidden="true">copy</span></figcaption>' +
     '<pre class="vw-code-pre"><code class="' +
     className +
     '">' +
-    (highlighted === null ? escapeHtml(code) : highlighted) +
+    body +
     '</code></pre>' +
     '</figure>'
   );
@@ -598,6 +621,16 @@ function renderImage(node: DocNode, context: PreviewContext): string {
   const title = typeof attrs.title === 'string' ? attrs.title : '';
   const caption = typeof attrs.caption === 'string' ? attrs.caption.trim() : '';
   const width = widthStyle(attrs.width);
+  const align = attrs.align === 'center' || attrs.align === 'right' || attrs.align === 'left' ? attrs.align : null;
+  const alignCss =
+    align === 'center'
+      ? 'display:block;margin-left:auto;margin-right:auto'
+      : align === 'right'
+        ? 'display:block;margin-left:auto;margin-right:0'
+        : '';
+  const mediaStyle = [width ? width.replace(/^ style="|"$/g, '') : '', alignCss].filter(Boolean).join(';');
+  const styleAttr = mediaStyle ? ' style="' + escapeHtml(mediaStyle) + '"' : '';
+  const figureAlign = align ? ' style="text-align:' + align + '"' : '';
 
   let media: string;
   const rawSafe = safeImageSrc(rawSrc);
@@ -613,12 +646,12 @@ function renderImage(node: DocNode, context: PreviewContext): string {
       escapeHtml(alt) +
       '"' +
       (title ? ' title="' + escapeHtml(title) + '"' : '') +
-      width +
+      styleAttr +
       ' loading="lazy" decoding="async">';
   }
 
   if (!caption) return media;
-  return '<figure class="vw-figure">' + media + '<figcaption class="vw-figcaption">' + escapeHtml(caption) + '</figcaption></figure>';
+  return '<figure class="vw-figure"' + figureAlign + '>' + media + '<figcaption class="vw-figcaption">' + escapeHtml(caption) + '</figcaption></figure>';
 }
 
 function renderBlock(node: DocNode, state: RenderState, context: PreviewContext): string {
@@ -796,6 +829,9 @@ const BASE_CSS: string[] = [
   '.vw-code-head{display:flex;align-items:center;gap:.6rem;padding:.5rem .85rem;border-bottom:1px solid var(--vw-line-soft);font-family:var(--vw-font-mono);font-size:.75rem;color:var(--vw-ink-3)}',
   '.vw-code-lang{text-transform:lowercase;letter-spacing:.04em}',
   '.vw-code-copy{margin-inline-start:auto;padding:.05rem .45rem;border:1px solid var(--vw-line);border-radius:.3rem;font-size:.6875rem;color:var(--vw-ink-3)}',
+  '.vw-code-title{color:var(--vw-ink-2);font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.vw-code-line{display:inline-block;min-width:100%;padding:0 .4rem;margin:0 -.4rem}',
+  '.vw-code-line.is-highlight{background:color-mix(in oklab,var(--vw-accent) 13%,transparent);box-shadow:inset 2px 0 0 color-mix(in oklab,var(--vw-accent) 60%,transparent)}',
   '.vw-code-pre{margin:0;padding:.85rem 1rem;overflow:auto;background:var(--vw-surface);font-family:var(--vw-font-mono);font-size:.84375rem;line-height:1.65;tab-size:2}',
   '.vw-code-pre code{background:none;padding:0;color:var(--vw-ink);font-size:inherit}',
   '.hljs-comment,.hljs-quote{color:var(--vw-ink-3);font-style:italic}',
