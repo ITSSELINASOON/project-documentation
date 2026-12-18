@@ -4,8 +4,9 @@
  * Migration assistant (ZIP / folder / file uploads planned with the pure
  * planner and committed create-only through commitPrepared), exports and full
  * backups (deterministic stored ZIP archives downloaded in the browser) and
- * validated backups restored into a brand-new project folder without ever
- * overwriting existing paths.
+ * validated backups restored into a brand-new project folder: pages/assets are
+ * create-only while CMS JSON and projects.json are merged without replacing
+ * existing entries, all in one pinned, expected-SHA guarded commit.
  */
 import type { StudioContext, StudioSnapshot } from './types.ts';
 import {
@@ -46,6 +47,7 @@ import {
   mergeTemplates,
   customTemplatesOnly,
 } from '../../../lib/cms/content.ts';
+import { CMS_PATHS } from '../../../lib/cms/models.ts';
 import type {
   BlocksData,
   CmsSnippet,
@@ -67,6 +69,7 @@ import {
   exportDocumentsArchive,
   validateBackupArchive,
   restoreBackupPlan,
+  mergeBackupRestore,
   buildRestoreCommit,
   type ZipReadLimits,
   type ImportInputFile,
@@ -79,6 +82,8 @@ import {
   type BackupManifest,
   type BackupCounts,
   type RestorePlan,
+  type RestoreMergeResult,
+  type RestoreExistingState,
   type RestoreCommitPlan,
 } from '../../../lib/cms/portability.ts';
 import { commitPrepared } from '../../../lib/cms/store.ts';
@@ -274,9 +279,14 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
   let restoreValidation: BackupValidation | null = null;
   let restoreTargetSlug = '';
   let restorePlan: RestorePlan | null = null;
+  let restoreMerge: RestoreMergeResult | null = null;
+  let restoreCommitPlan: RestoreCommitPlan | null = null;
+  let restorePreviewHead: string | null = null;
+  let restorePreviewSlug: string | null = null;
   let restorePlanError: string | null = null;
   let lastRestoreResult: {
     slug: string;
+    projectName: string;
     commitSha: string;
     commitUrl: string;
     files: string[];
@@ -284,7 +294,12 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     assets: number;
     warnings: string[];
     firstPagePath: string | null;
-    cms: { templates: number; snippets: number; blocks: number; folders: number; redirects: number };
+    cms: { templates: number; snippets: number; blocks: number; folders: number; redirects: number; settings: boolean };
+    added: Array<{ kind: string; label: string }>;
+    skipped: Array<{ kind: string; key: string; label: string; reason: string }>;
+    createdFiles: number;
+    updatedFiles: number;
+    projectsFile: string;
   } | null = null;
 
   /* --------------------------------------------------------------- shell DOM */
@@ -1089,11 +1104,24 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
     const gathered = await gatherProjectImages(projectSlug);
     warnings.push(...gathered.warnings);
+    const projectMeta =
+      ctx.projects.find((project) => project.slug === projectSlug) ?? (ctx.project?.slug === projectSlug ? ctx.project : null);
     const input: ExportInput = {
       projectSlug,
       pages: texts,
       contentRoot: ctx.config.contentRoot,
       images: gathered.images,
+      ...(projectMeta && typeof projectMeta.name === 'string' && projectMeta.name.trim()
+        ? {
+            project: {
+              name: projectMeta.name,
+              ...(projectMeta.description !== undefined ? { description: projectMeta.description } : {}),
+              ...(projectMeta.accent !== undefined ? { accent: projectMeta.accent } : {}),
+              ...(projectMeta.accentLight !== undefined ? { accentLight: projectMeta.accentLight } : {}),
+              ...(projectMeta.order !== undefined && Number.isFinite(projectMeta.order) ? { order: projectMeta.order } : {}),
+            },
+          }
+        : {}),
     };
     if (scope === 'backup') {
       const include = options.allCms
@@ -1465,22 +1493,42 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     return make('-' + Date.now().toString(36).slice(-4));
   }
 
-  async function freshProjectsAt(head: string): Promise<string[] | null> {
-    try {
-      const file = await ctx.client.readTextAt(ctx.config.projectsFile, head);
-      if (!file) return null;
-      const parsed: unknown = JSON.parse(file.text);
-      if (!Array.isArray(parsed)) return null;
-      const slugs: string[] = [];
-      for (const entry of parsed) {
-        if (entry && typeof entry === 'object' && typeof (entry as { slug?: unknown }).slug === 'string') {
-          slugs.push((entry as { slug: string }).slug);
-        }
-      }
-      return slugs;
-    } catch {
-      return null;
-    }
+  function existingFileFrom(file: { text: string; sha: string } | null): { text: string | null; sha: string | null } {
+    return file ? { text: file.text, sha: file.sha } : { text: null, sha: null };
+  }
+
+  async function readRestoreExistingState(head: string): Promise<RestoreExistingState> {
+    const [templates, snippets, blocks, folders, redirects, settings, projects] = await Promise.all([
+      ctx.client.readTextAt(CMS_PATHS.templates, head),
+      ctx.client.readTextAt(CMS_PATHS.snippets, head),
+      ctx.client.readTextAt(CMS_PATHS.blocks, head),
+      ctx.client.readTextAt(CMS_PATHS.folders, head),
+      ctx.client.readTextAt(CMS_PATHS.redirects, head),
+      ctx.client.readTextAt(CMS_PATHS.settings, head),
+      ctx.client.readTextAt(ctx.config.projectsFile, head),
+    ]);
+    return {
+      templates: existingFileFrom(templates),
+      snippets: existingFileFrom(snippets),
+      blocks: existingFileFrom(blocks),
+      folders: existingFileFrom(folders),
+      redirects: existingFileFrom(redirects),
+      settings: existingFileFrom(settings),
+      projects: existingFileFrom(projects),
+      projectsFile: ctx.config.projectsFile,
+    };
+  }
+
+  /** Check every planned page/asset target path at the pinned head. */
+  async function freshTargetCollisions(plan: RestorePlan, head: string): Promise<string[]> {
+    const collisions: string[] = [];
+    await Promise.all(
+      plan.files.map(async (file) => {
+        const existingSha = await ctx.client.remoteShaAt(file.targetPath, head);
+        if (existingSha !== null) collisions.push(file.targetPath);
+      })
+    );
+    return collisions.sort((a, b) => a.localeCompare(b));
   }
 
   function renderBackupsTab(): HTMLElement {
@@ -1495,8 +1543,9 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
     wrap.append(
       notice(
-        'Backups contain documentation pages, images and CMS configuration (custom templates, snippets, reusable blocks, folder metadata, redirects and settings) with a manifest of sizes and CRC-32 checksums. ' +
-          'Store backup archives securely. Restoring only creates new paths inside a brand-new project folder — it never overwrites existing files or the current project.',
+        'Backups contain documentation pages, images, CMS configuration (custom templates, snippets, reusable blocks, folder metadata, redirects and settings) and optional project metadata, with a manifest of sizes and CRC-32 checksums. ' +
+          'Store backup archives securely. Restoring creates new paths inside a brand-new project folder, merges CMS records by id/path/source without replacing existing entries (collisions are skipped and reported), preserves existing settings, ' +
+          'and registers the restored project in projects.json in the same commit. Existing pages, assets and unrelated CMS records are never overwritten.',
         'warn',
         'backup-restore-note'
       )
@@ -1557,7 +1606,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       panel(
         'Create a full backup',
         [
-          el('div', { class: 'ad-studio-fields' }, field('Project', backupProjectSelect, 'Exports the project’s pages and images plus all CMS library files (custom templates, snippets, blocks, folders, redirects, settings).')),
+          el('div', { class: 'ad-studio-fields' }, field('Project', backupProjectSelect, 'Exports the project’s pages and images plus all CMS library files (custom templates, snippets, blocks, folders, redirects, settings) and project registration metadata when available.')),
           el('div', { class: 'ad-studio-row' }, backupButton),
           el('p', { class: 'ad-studio-muted', text: 'Archives are written with stored (uncompressed) ZIP entries and a manifest.json of sizes and CRC-32 checksums so they validate and restore in this browser.' }),
           backupResultHost,
@@ -1574,13 +1623,48 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           'Backup restored',
           [
             el('p', { text: 'Restored ' + res.files.length + ' file(s) (' + res.pages + ' page(s), ' + res.assets + ' asset(s)) into the new project folder "' + res.slug + '".' }),
+            el(
+              'div',
+              { class: 'ad-studio-chip-row' },
+              pill(res.pages + ' page(s)', 'ok'),
+              pill(res.assets + ' asset(s)', 'ok'),
+              pill(res.createdFiles + ' file(s) created', 'ok'),
+              pill(res.updatedFiles + ' file(s) updated', res.updatedFiles ? 'warn' : 'neutral'),
+              pill(res.added.length + ' CMS/registration item(s) added', 'ok'),
+              pill(res.skipped.length + ' skipped', res.skipped.length ? 'warn' : 'neutral')
+            ),
             el('p', { class: 'ad-studio-path', text: projectDirectory(ctx.config.contentRoot, res.slug) + '/' }),
             el('p', {
               class: 'ad-studio-muted',
               text:
-                'Add "' + res.slug + '" to ' + ctx.config.projectsFile + ' to list the restored project in the console and site navigation. ' +
-                'Shared CMS data present in the archive (templates: ' + res.cms.templates + ', snippets: ' + res.cms.snippets + ', blocks: ' + res.cms.blocks + ', folder metadata: ' + res.cms.folders + ', redirects: ' + res.cms.redirects + ') was validated but is not merged into .docs-cms/*.json by buildRestoreCommit.',
+                'One atomic commit wrote all files (expected blobs were verified at the pinned head before committing): ' + res.files.length + ' file(s), ' +
+                res.createdFiles + ' created and ' + res.updatedFiles + ' updated. Archive CMS data: custom templates ' + res.cms.templates +
+                ', snippets ' + res.cms.snippets + ', blocks ' + res.cms.blocks + ', folder metadata ' + res.cms.folders +
+                ', redirects ' + res.cms.redirects + ', settings ' + (res.cms.settings ? 'present' : 'absent') + '.',
             }),
+            el('p', {
+              text:
+                'Project "' + res.projectName + '" (' + res.slug + ') was registered in ' + res.projectsFile + ' in the same commit. Existing CMS entries and unrelated projects were preserved.',
+            }),
+            res.added.length
+              ? el(
+                  'ul',
+                  { class: 'ad-studio-list', 'data-testid': 'restore-result-added' },
+                  ...res.added.slice(0, 30).map((item) => el('li', { class: 'ad-studio-muted', text: 'Added ' + item.kind + ': ' + item.label }))
+                )
+              : null,
+            res.skipped.length
+              ? el(
+                  'div',
+                  { class: 'ad-studio-stack', 'data-testid': 'restore-result-skipped' },
+                  el('span', { class: 'ad-studio-muted', text: 'Skipped/not restorable items (' + res.skipped.length + '), preserved existing data:' }),
+                  el(
+                    'ul',
+                    { class: 'ad-studio-list' },
+                    ...res.skipped.slice(0, 40).map((item) => el('li', { class: 'ad-studio-muted', text: item.kind + ' "' + item.key + '": ' + item.reason }))
+                  )
+                )
+              : null,
             res.warnings.length ? notice('Restore notes: ' + res.warnings.slice(0, 10).join(' · '), 'warn') : null,
             el(
               'div',
@@ -1632,6 +1716,10 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         restoreFileName = file.name;
         restoreValidation = validation;
         restorePlan = null;
+        restoreMerge = null;
+        restoreCommitPlan = null;
+        restorePreviewHead = null;
+        restorePreviewSlug = null;
         restorePlanError = null;
         if (validation.valid && validation.manifest) {
           restoreTargetSlug = suggestRestoreSlug(validation.manifest.projectSlug);
@@ -1647,10 +1735,10 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const restoreChildren: HTMLElement[] = [
       el('p', {
         text:
-          'Validate a backup archive before restoring. Restore targets must be a NEW project slug (not in projects.json) and every planned target file must be absent at the pinned branch head; ' +
-          'collisions refuse the restore instead of overwriting anything. Only pages and assets are written by buildRestoreCommit; shared CMS data is validated and reported but not merged.',
+          'Validate a backup archive before restoring. Restore targets must be a NEW project slug (not in projects.json). Preview resolves the branch head first, reads existing CMS files and projects.json at that pinned head, ' +
+          'and computes every page/asset create plus the safe CMS merge and project registration. Existing target paths, invalid existing JSON and slug conflicts refuse the restore; CMS id/path/source collisions are skipped and reported without overwriting existing entries.',
       }),
-      field('Backup archive (.zip)', restoreInput, 'Archives exported by this console use stored ZIP entries and validate in the browser. Maximum archive size: ' + formatBytes(MAX_ZIP_ARCHIVE_BYTES) + '.'),
+      field('Backup archive (.zip)', restoreInput, 'Archives exported by this console use stored ZIP entries and validate in the browser. Deflate-compressed archives need a platform inflater and are rejected honestly when unavailable. Maximum archive size: ' + formatBytes(MAX_ZIP_ARCHIVE_BYTES) + '.'),
       restoreErrorHost,
     ];
 
@@ -1689,6 +1777,12 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                 'dl',
                 { class: 'ad-studio-kv' },
                 el('dt', { text: 'Original project' }), el('dd', { text: manifest.projectSlug }),
+                el('dt', { text: 'Project metadata' }),
+                el('dd', {
+                  text: manifest.project
+                    ? manifest.project.name + (manifest.project.description ? ' — ' + manifest.project.description : '') + (manifest.project.order !== undefined ? ' (order ' + manifest.project.order + ')' : '')
+                    : 'Not in this archive; restore derives defaults from the original slug.',
+                }),
                 el('dt', { text: 'Exported at' }), el('dd', { text: manifest.exportedAt + ' (' + formatDate(manifest.exportedAt) + ')' }),
                 el('dt', { text: 'Archive contentRoot' }), el('dd', { text: manifest.contentRoot || '—' }),
                 el('dt', { text: 'Pages' }), el('dd', { text: String(counts.pages) }),
@@ -1727,67 +1821,87 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
               const slugCheck = validateProjectSlug(slugRaw);
               if (!slugCheck.ok) throw new Error(slugCheck.error);
               const slug = slugCheck.rel;
-              const takenProjects = new Set(allProjectSlugsWith(''));
-              if (takenProjects.has(slug)) {
+              if (allProjectSlugsWith('').includes(slug)) {
                 throw new Error('Project "' + slug + '" already exists. Choose a new project slug so the restore cannot touch an existing project.');
               }
-              const plan = restoreBackupPlan(bytes, {
-                targetProjectSlug: slug,
-                contentRoot: ctx.config.contentRoot,
-                existingPaths: existingRepoPaths(),
-              });
+              const previewHead = restorePreviewHead;
+              const previewSlug = restorePreviewSlug;
+              const plan = restorePlan;
+              const merge = restoreMerge;
+              const commitPlan = restoreCommitPlan;
+              if (!plan || !merge || !commitPlan || !previewHead || !previewSlug) {
+                throw new Error('Preview the restore first so the merge plan and pinned branch head are known.');
+              }
+              if (previewSlug !== slug || plan.projectSlug !== slug) {
+                throw new Error('The project slug changed since the preview. Run Preview restore again.');
+              }
               if (!plan.valid) throw new Error('Restore plan is invalid: ' + (plan.errors[0] ?? 'unknown error'));
+              if (!merge.valid) throw new Error('Restore merge is invalid: ' + (merge.errors[0] ?? 'unknown error'));
               if (plan.summary.collisions > 0) {
                 throw new Error('Restore refused: ' + plan.summary.collisions + ' target path(s) already exist under ' + projectDirectory(ctx.config.contentRoot, slug) + '/. Nothing was written — choose a different new project slug.');
               }
-              const commitPlan: RestoreCommitPlan = buildRestoreCommit(plan, { message: 'chore(cms): restore backup into ' + slug });
-              if (!commitPlan.files.length) throw new Error('There is nothing to restore: the archive contains no pages or assets.');
+              if (!commitPlan.files.length) throw new Error('There is nothing to restore: the archive produced no files to write.');
 
-              // Resolve the head BEFORE the final remote checks and pin the commit to it.
+              // Re-resolve the head immediately before committing: a stale preview must not commit.
               const head = await ctx.client.resolveHead();
-              const freshSlugs = await freshProjectsAt(head);
-              if (freshSlugs && freshSlugs.includes(slug)) {
-                throw new Error('Project "' + slug + '" is already listed in ' + ctx.config.projectsFile + ' on GitHub. Choose a new project slug. Nothing was written.');
+              if (head !== previewHead) {
+                throw new Error(
+                  'Restore aborted: the branch head changed since the preview (' + shortSha(previewHead) + ' → ' + shortSha(head) + '). Nothing was written. Run Preview restore again.'
+                );
               }
-              for (const file of commitPlan.files) {
-                const existingSha = await ctx.client.remoteShaAt(file.path, head);
-                if (existingSha !== null) {
-                  throw new Error('Restore aborted: ' + file.path + ' already exists on GitHub at the pinned head (' + shortSha(head) + '). Nothing was written — choose a different new project slug.');
+              for (const [path, expectedSha] of Object.entries(commitPlan.expectedShas)) {
+                const actualSha = await ctx.client.remoteShaAt(path, head);
+                if (actualSha !== expectedSha) {
+                  throw new Error(
+                    'Restore aborted: ' + path + ' changed on GitHub at the pinned head (' + shortSha(head) + '). Nothing was written. Run Preview restore again.'
+                  );
                 }
               }
               if (!host.isConnected) return;
+              const addedSummary = merge.added.map((item) => item.kind + ': ' + item.label);
+              const skippedSummary = merge.skipped.map((item) => item.kind + ' "' + item.key + '": ' + (item.reason ?? 'skipped'));
+              const detailLines = [
+                'One atomic commit pinned to branch head ' + shortSha(head) + ' writes ' + commitPlan.files.length + ' file(s): pages/assets are create-only (expectedSha null), existing CMS/projects files update with their verified blob SHA. Nothing existing is overwritten or deleted.',
+                '',
+                'Pages: ' + plan.summary.pages + ' · Assets: ' + plan.summary.assets + ' · File collisions: 0',
+                'JSON files created: ' + merge.counts.jsonCreate + ' · JSON files updated: ' + merge.counts.jsonUpdate,
+                'CMS/registration added (' + merge.added.length + '): ' + (addedSummary.length ? addedSummary.slice(0, 12).join(', ') + (addedSummary.length > 12 ? ' …' : '') : 'none'),
+                'Skipped/collisions (' + merge.skipped.length + '): ' + (skippedSummary.length ? skippedSummary.slice(0, 8).join(' · ') + (skippedSummary.length > 8 ? ' · …' : '') : 'none'),
+                merge.registration
+                  ? 'Register project "' + merge.registration.name + '" (' + merge.registration.slug + ') in ' + ctx.config.projectsFile + '.'
+                  : 'No project registration change.',
+              ];
+              if (merge.warnings.length) {
+                detailLines.push('Warnings (' + merge.warnings.length + '): ' + merge.warnings.slice(0, 8).join(' · '));
+              }
               const confirmed = await ctx.confirm({
                 title: 'Restore backup into new project?',
-                message: 'Restore ' + plan.summary.pages + ' page(s) and ' + plan.summary.assets + ' asset(s) into ' + projectDirectory(ctx.config.contentRoot, slug) + '/?',
-                detail:
-                  'Creates only new paths in one commit pinned to branch head ' + shortSha(head) + ' (every expectedSha is null). Nothing existing is overwritten or deleted.\n\n' +
-                  'Pages: ' + plan.summary.pages + ' · Assets: ' + plan.summary.assets + ' · Collisions: 0' +
-                  (plan.warnings.length ? '\nWarnings (' + plan.warnings.length + '): ' + plan.warnings.slice(0, 8).join(' · ') : '') +
-                  '\n\nShared CMS library data in the archive is NOT merged by buildRestoreCommit: templates ' + plan.cms.templates.length +
-                  ', snippets ' + plan.cms.snippets.length + ', blocks ' + plan.cms.blocks.length + ', folder metadata ' + plan.cms.folders.length +
-                  ', redirects ' + plan.cms.redirects.length + ' only validated and reported. Add "' + slug + '" to ' + ctx.config.projectsFile + ' after restoring to list the project.',
+                message:
+                  'Restore ' + plan.summary.pages + ' page(s), ' + plan.summary.assets + ' asset(s) and ' + merge.added.length +
+                  ' CMS/registration item(s) into ' + projectDirectory(ctx.config.contentRoot, slug) + '/?',
+                detail: detailLines.join('\n'),
                 confirmLabel: 'Restore ' + commitPlan.files.length + ' file(s)',
               });
               if (!confirmed) return;
               if (!host.isConnected) return;
 
-              const expectedShas: Record<string, string | null> = {};
-              for (const file of commitPlan.files) expectedShas[file.path] = null;
               const result = await commitPrepared(ctx.client, {
-                message: 'chore(cms): restore backup into ' + slug,
+                message: commitPlan.message,
                 files: commitPlan.files.map((file) => ({ path: file.path, content: file.content, encoding: file.encoding })),
-                expectedShas,
+                expectedShas: commitPlan.expectedShas,
                 expectedHeadSha: head,
               });
               const firstPagePath = commitPlan.files.find((file) => /\.mdx?$/i.test(file.path))?.path ?? null;
+              const projectName = merge.registration?.name ?? slug;
               lastRestoreResult = {
                 slug,
+                projectName,
                 commitSha: result.commitSha,
                 commitUrl: result.commitUrl,
                 files: result.files.length ? result.files : commitPlan.files.map((file) => file.path),
                 pages: plan.summary.pages,
                 assets: plan.summary.assets,
-                warnings: [...plan.warnings, ...commitPlan.warnings],
+                warnings: commitPlan.warnings.slice(),
                 firstPagePath,
                 cms: {
                   templates: plan.cms.templates.length,
@@ -1795,11 +1909,17 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                   blocks: plan.cms.blocks.length,
                   folders: plan.cms.folders.length,
                   redirects: plan.cms.redirects.length,
+                  settings: plan.cms.present.settings,
                 },
+                added: merge.added.map((item) => ({ kind: item.kind, label: item.label })),
+                skipped: merge.skipped.map((item) => ({ kind: item.kind, key: item.key, label: item.label, reason: item.reason ?? 'Skipped.' })),
+                createdFiles: commitPlan.files.filter((file) => commitPlan.expectedShas[file.path] === null).length,
+                updatedFiles: commitPlan.files.filter((file) => commitPlan.expectedShas[file.path] !== null).length,
+                projectsFile: ctx.config.projectsFile,
               };
               await ctx.logActivity({
-                type: 'import.completed',
-                summary: 'Restored backup into new project "' + slug + '" (' + plan.summary.pages + ' pages, ' + plan.summary.assets + ' assets)',
+                type: 'restore.completed',
+                summary: 'Restored backup into new project "' + slug + '" (' + plan.summary.pages + ' pages, ' + plan.summary.assets + ' assets, ' + merge.added.length + ' CMS/project additions)',
                 targetPath: projectDirectory(ctx.config.contentRoot, slug),
                 commitSha: result.commitSha,
                 metadata: {
@@ -1807,9 +1927,15 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                   pages: plan.summary.pages,
                   assets: plan.summary.assets,
                   files: commitPlan.files.length,
+                  jsonFilesCreated: merge.counts.jsonCreate,
+                  jsonFilesUpdated: merge.counts.jsonUpdate,
+                  cmsAdded: merge.added.length,
+                  cmsSkipped: merge.skipped.length,
+                  cmsCollisions: merge.counts.collisions,
                   templatesInArchive: plan.cms.templates.length,
                   snippetsInArchive: plan.cms.snippets.length,
                   blocksInArchive: plan.cms.blocks.length,
+                  projectRegistered: Boolean(merge.registration),
                 },
               });
               // Clear the restore draft; the result panel keeps the report.
@@ -1818,9 +1944,13 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
               restoreValidation = null;
               restoreTargetSlug = '';
               restorePlan = null;
+              restoreMerge = null;
+              restoreCommitPlan = null;
+              restorePreviewHead = null;
+              restorePreviewSlug = null;
               restorePlanError = null;
-              ctx.toast('ok', 'Backup restored', 'Restored ' + commitPlan.files.length + ' file(s) into new project "' + slug + '".', result.commitUrl);
-              setStatusText('Restored backup into new project "' + slug + '" (' + commitPlan.files.length + ' file(s)).', 'ok', result.commitUrl);
+              ctx.toast('ok', 'Backup restored', 'Restored ' + commitPlan.files.length + ' file(s) into new project "' + slug + '" and registered it in ' + ctx.config.projectsFile + '.', result.commitUrl);
+              setStatusText('Restored backup into new project "' + slug + '" (' + commitPlan.files.length + ' file(s) committed).', 'ok', result.commitUrl);
               await refreshFromRepository();
             });
           },
@@ -1835,28 +1965,41 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
             restorePlanHost.append(notice(restorePlanError, 'err', 'restore-plan-error'));
           }
           if (!restorePlan) {
-            restorePlanHost.append(el('p', { class: 'ad-studio-muted', text: 'Enter a new project slug and click “Preview restore” to compute the planned target files.' }));
+            restorePlanHost.append(el('p', { class: 'ad-studio-muted', text: 'Enter a new project slug and click “Preview restore” to read existing CMS data at the branch head and compute the full merge plan.' }));
           } else {
             const plan = restorePlan;
+            const merge = restoreMerge;
             const taken = allProjectSlugsWith('').includes(plan.projectSlug);
-            const refused = !plan.valid || plan.summary.collisions > 0 || taken;
-            if (plan.errors.length) {
-              restorePlanHost.append(el('ul', { class: 'ad-studio-list', 'data-testid': 'restore-plan-errors' }, ...plan.errors.map((error) => el('li', { class: 'ad-studio-muted', text: error }))));
+            const mergeInvalid = Boolean(merge && !merge.valid);
+            const refused = !plan.valid || plan.summary.collisions > 0 || taken || mergeInvalid;
+            const previewStale = restorePreviewSlug !== null && restorePreviewSlug !== slugInput.value.trim().toLowerCase();
+            if (plan.errors.length || (merge && merge.errors.length)) {
+              const errorList = [...plan.errors, ...(merge?.errors ?? [])];
+              restorePlanHost.append(el('ul', { class: 'ad-studio-list', 'data-testid': 'restore-plan-errors' }, ...errorList.map((error) => el('li', { class: 'ad-studio-muted', text: error }))));
             }
             if (taken) {
               restorePlanHost.append(notice('Project "' + plan.projectSlug + '" already exists in projects.json. Choose a new project slug — restores never write into an existing project.', 'err'));
             }
             if (plan.summary.collisions > 0) {
-              restorePlanHost.append(notice('Collisions: ' + plan.summary.collisions + ' target path(s) already exist. The restore is refused and will not overwrite them.', 'err'));
+              restorePlanHost.append(notice('Collisions: ' + plan.summary.collisions + ' target path(s) already exist at the pinned head. The restore is refused and will not overwrite them.', 'err'));
             }
+            if (mergeInvalid) {
+              restorePlanHost.append(notice('Existing CMS or projects JSON is invalid, or the project slug is already registered. Fix the conflict or choose a new slug; nothing can be committed.', 'err'));
+            }
+            if (previewStale) {
+              restorePlanHost.append(notice('The slug changed since the preview. Run “Preview restore” again to recompute the plan.', 'warn'));
+            }
+            const stat = (value: string, label: string, testid: string): HTMLElement =>
+              el('div', { class: 'ad-studio-stat', 'data-testid': testid }, el('span', { class: 'ad-studio-stat-value', text: value }), el('span', { class: 'ad-studio-stat-label', text: label }));
             restorePlanHost.append(
               el(
                 'div',
                 { class: 'ad-studio-stats' },
-                el('div', { class: 'ad-studio-stat' }, el('span', { class: 'ad-studio-stat-value', text: String(plan.summary.pages) }), el('span', { class: 'ad-studio-stat-label', text: 'Pages to create' })),
-                el('div', { class: 'ad-studio-stat' }, el('span', { class: 'ad-studio-stat-value', text: String(plan.summary.assets) }), el('span', { class: 'ad-studio-stat-label', text: 'Assets to create' })),
-                el('div', { class: 'ad-studio-stat' }, el('span', { class: 'ad-studio-stat-value', text: String(plan.summary.collisions) }), el('span', { class: 'ad-studio-stat-label', text: 'Collisions' })),
-                el('div', { class: 'ad-studio-stat' }, el('span', { class: 'ad-studio-stat-value', text: String(plan.cms.templates.length + plan.cms.snippets.length + plan.cms.blocks.length) }), el('span', { class: 'ad-studio-stat-label', text: 'CMS items in archive (not merged)' }))
+                stat(String(plan.summary.pages), 'Pages to create', 'restore-stat-pages'),
+                stat(String(plan.summary.assets), 'Assets to create', 'restore-stat-assets'),
+                stat(String(merge ? merge.added.length : 0), 'CMS/project items to add', 'restore-stat-added'),
+                stat(String(merge ? merge.skipped.length : 0), 'Skipped/collisions', 'restore-stat-skipped'),
+                stat(String(plan.summary.collisions), 'File collisions', 'restore-stat-collisions')
               )
             );
             restorePlanHost.append(
@@ -1864,11 +2007,43 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                 class: 'ad-studio-muted',
                 text:
                   'Target project folder: ' + projectDirectory(plan.contentRoot, plan.projectSlug) + '/. ' +
-                  (plan.cms.templates.length + plan.cms.snippets.length + plan.cms.blocks.length + plan.cms.folders.length + plan.cms.redirects.length
-                    ? 'The archive also contains shared CMS library data (templates ' + plan.cms.templates.length + ', snippets ' + plan.cms.snippets.length + ', blocks ' + plan.cms.blocks.length + ', folder metadata ' + plan.cms.folders.length + ', redirects ' + plan.cms.redirects.length + '); buildRestoreCommit only writes pages and assets, so that data is not merged.'
-                    : 'The archive contains no shared CMS library data.')
+                  (restorePreviewHead ? 'Existing state was read at pinned head ' + shortSha(restorePreviewHead) + '. ' : '') +
+                  (merge && merge.registration
+                    ? 'Project registration: add "' + merge.registration.name + '" (' + merge.registration.slug + ') to ' + ctx.config.projectsFile + (merge.registration.fromManifest ? ' from backup metadata.' : ' using defaults derived from the original slug "' + plan.originalProjectSlug + '".')
+                    : 'No project registration will be written.')
               })
             );
+            if (merge) {
+              const jsonRows = merge.jsonFiles.map((file) => [
+                el('code', { class: 'ad-studio-path', text: file.path }),
+                pill(file.action, file.action === 'create' ? 'ok' : 'warn'),
+                el('span', { class: 'ad-studio-muted', text: file.action === 'update' ? 'expectedSha ' + shortSha(file.expectedSha ?? '') : 'expectedSha null' }),
+              ]);
+              restorePlanHost.append(
+                panel(
+                  'Files to create/update (' + merge.counts.jsonCreate + ' create, ' + merge.counts.jsonUpdate + ' update)',
+                  [table(['File', 'Action', 'Expected blob SHA'], jsonRows, { testid: 'restore-json-files', empty: 'No CMS or projects.json changes to write.' })],
+                  { subtitle: 'Updated files are written atomically with their pinned head expected SHAs; existing entries are preserved.' }
+                )
+              );
+              const added = merge.added;
+              const skipped = merge.skipped;
+              restorePlanHost.append(
+                el(
+                  'div',
+                  { class: 'ad-studio-stack', 'data-testid': 'restore-merge-summary' },
+                  el('p', { class: 'ad-studio-muted', text: 'CMS/registration added (' + added.length + '): ' + (added.length ? added.map((item) => item.kind + ':' + item.key).join(', ') : 'none') }),
+                  skipped.length
+                    ? el(
+                        'div',
+                        { class: 'ad-studio-stack', 'data-testid': 'restore-merge-skipped' },
+                        el('span', { class: 'ad-studio-muted', text: 'Items not restorable / skipped collisions (' + skipped.length + '), existing entries kept:' }),
+                        el('ul', { class: 'ad-studio-list' }, ...skipped.slice(0, 40).map((item) => el('li', { class: 'ad-studio-muted', text: item.kind + ' "' + item.key + '": ' + (item.reason ?? 'skipped') })))
+                      )
+                    : null
+                )
+              );
+            }
             restorePlanHost.append(
               table(
                 ['Archive path', 'Target path', 'Kind', 'Action'],
@@ -1878,25 +2053,33 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                   el('span', { text: file.kind }),
                   pill(file.action, file.action === 'create' ? 'ok' : 'err'),
                 ]),
-                { empty: 'No pages or assets in this backup.' }
+                { testid: 'restore-files-table', empty: 'No pages or assets in this backup.' }
               )
             );
-            if (plan.warnings.length) {
-              restorePlanHost.append(el('ul', { class: 'ad-studio-list' }, ...plan.warnings.map((warning) => el('li', { class: 'ad-studio-muted', text: warning }))));
+            const warnings = merge ? merge.warnings : plan.warnings;
+            if (warnings.length) {
+              restorePlanHost.append(el('ul', { class: 'ad-studio-list', 'data-testid': 'restore-plan-warnings' }, ...warnings.map((warning) => el('li', { class: 'ad-studio-muted', text: warning }))));
             }
             if (refused) restorePlanHost.append(notice('Restore refused: resolve the errors/collisions or choose a new, empty project slug. Nothing has been written.', 'err'));
           }
           const slugNow = slugInput.value.trim().toLowerCase();
           const slugOk = validateProjectSlug(slugNow).ok;
           const plan = restorePlan;
+          const merge = restoreMerge;
+          const commitPlan = restoreCommitPlan;
           const taken = plan ? allProjectSlugsWith('').includes(plan.projectSlug) : false;
-          const ready = Boolean(plan && plan.valid && plan.projectSlug === slugNow && plan.summary.collisions === 0 && !taken && slugOk);
+          const previewMatches = restorePreviewSlug !== null && restorePreviewSlug === slugNow;
+          const ready = Boolean(
+            plan && merge && commitPlan && plan.valid && merge.valid && plan.projectSlug === slugNow && previewMatches && plan.summary.collisions === 0 && !taken && slugOk && commitPlan.files.length > 0
+          );
           restoreRunBtn.disabled = !(ready && ctx.can('create'));
           if (!ctx.can('create')) restoreRunBtn.title = permissionTitle('create') ?? '';
-          else if (!plan) restoreRunBtn.title = 'Preview the restore first.';
-          else if (plan.summary.collisions > 0 || taken || !plan.valid) restoreRunBtn.title = 'Resolve the restore errors or collisions first.';
-          else if (plan.projectSlug !== slugNow) restoreRunBtn.title = 'The slug changed since the preview. Preview again.';
-          else restoreRunBtn.title = 'Restore into new project "' + slugNow + '" in one guarded create-only commit.';
+          else if (!plan || !merge) restoreRunBtn.title = 'Preview the restore first.';
+          else if (!plan.valid || !merge.valid) restoreRunBtn.title = 'Resolve the restore errors first.';
+          else if (plan.summary.collisions > 0 || taken) restoreRunBtn.title = 'Resolve the restore errors or collisions first.';
+          else if (!previewMatches) restoreRunBtn.title = 'The slug changed since the preview. Preview again.';
+          else if (!commitPlan || commitPlan.files.length === 0) restoreRunBtn.title = 'There is nothing to restore.';
+          else restoreRunBtn.title = 'Restore into new project "' + slugNow + '" and merge CMS data in one guarded atomic commit.';
         };
 
         const previewRestoreBtn = button(
@@ -1906,6 +2089,10 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
               clearError();
               restorePlanError = null;
               restorePlan = null;
+              restoreMerge = null;
+              restoreCommitPlan = null;
+              restorePreviewHead = null;
+              restorePreviewSlug = null;
               const bytes = restoreBytes;
               if (!bytes) throw new Error('Choose a validated backup archive first.');
               const slugRaw = slugInput.value.trim().toLowerCase();
@@ -1922,17 +2109,47 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
                 paintRestorePlan();
                 return;
               }
+              setStatusText('Resolving branch head and existing CMS data…', 'idle');
+              const head = await ctx.client.resolveHead();
+              const existingState = await readRestoreExistingState(head);
+              const initialPlan = restoreBackupPlan(bytes, {
+                targetProjectSlug: slug,
+                contentRoot: ctx.config.contentRoot,
+              });
+              if (!initialPlan.valid) {
+                restorePlan = initialPlan;
+                restorePreviewHead = head;
+                restorePreviewSlug = slug;
+                if (!host.isConnected) return;
+                paintRestorePlan();
+                setStatusText('Restore preview failed: ' + (initialPlan.errors[0] ?? 'invalid backup'), 'err');
+                return;
+              }
+              const freshCollisions = await freshTargetCollisions(initialPlan, head);
               const plan = restoreBackupPlan(bytes, {
                 targetProjectSlug: slug,
                 contentRoot: ctx.config.contentRoot,
-                existingPaths: existingRepoPaths(),
+                existingPaths: freshCollisions,
               });
+              const merge = mergeBackupRestore(plan, existingState);
+              const commitPlan = plan.valid && merge.valid
+                ? buildRestoreCommit(plan, { message: 'chore(cms): restore backup into ' + slug, merge })
+                : null;
               restorePlan = plan;
+              restoreMerge = merge;
+              restoreCommitPlan = commitPlan;
+              restorePreviewHead = head;
+              restorePreviewSlug = slug;
               if (!host.isConnected) return;
               paintRestorePlan();
               if (!plan.valid) setStatusText('Restore preview failed: ' + (plan.errors[0] ?? 'invalid backup'), 'err');
+              else if (!merge.valid) setStatusText('Restore refused: ' + (merge.errors[0] ?? 'existing CMS/projects data is invalid'), 'err');
               else if (plan.summary.collisions > 0) setStatusText('Restore refused: ' + plan.summary.collisions + ' target collision(s). Choose a different new project slug.', 'err');
-              else setStatusText('Restore preview ready: ' + plan.summary.pages + ' page(s), ' + plan.summary.assets + ' asset(s) → ' + projectDirectory(ctx.config.contentRoot, slug) + '/.', 'idle');
+              else setStatusText(
+                'Restore preview ready at head ' + shortSha(head) + ': ' + plan.summary.pages + ' page(s), ' + plan.summary.assets + ' asset(s), ' + merge.added.length +
+                  ' CMS/registration addition(s), ' + merge.skipped.length + ' skipped → ' + projectDirectory(ctx.config.contentRoot, slug) + '/.',
+                'idle'
+              );
             });
           },
           { testid: 'backup-restore-preview' }
@@ -1950,7 +2167,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           panel(
             'Restore into a new project',
             [
-              field('New project slug', slugInput, 'Must not exist in projects.json. Target folder: ' + ctx.config.contentRoot + '/<slug>/. Restore never overwrites existing files.'),
+              field('New project slug', slugInput, 'Must not exist in projects.json. Target folder: ' + ctx.config.contentRoot + '/<slug>/. Restore creates new pages/assets, merges CMS records without replacing existing entries, preserves existing settings, and registers the project in projects.json in one atomic commit.'),
               el('div', { class: 'ad-studio-row' }, previewRestoreBtn, restoreRunBtn),
               restorePlanHost,
             ],
@@ -1962,7 +2179,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
     wrap.append(
       panel('Validate and restore a backup', restoreChildren, {
-        subtitle: 'Select a backup archive to verify its manifest, sizes, CRC-32 checksums and CMS data before previewing a create-only restore.',
+        subtitle: 'Select a backup archive to verify its manifest, sizes, CRC-32 checksums and CMS data before previewing a guarded restore that also merges CMS data and registers the project.',
         testid: 'backup-restore-panel',
       })
     );
@@ -1983,7 +2200,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
   );
   const header = moduleHeader(
     'Import, export & portability',
-    'Migration assistant, real ZIP exports, full backups with manifests and validated create-only restore into a new project.',
+    'Migration assistant, real ZIP exports, full backup manifests and guarded restore that merges CMS data and registers the new project.',
     [refreshButton]
   );
   host.replaceChildren(

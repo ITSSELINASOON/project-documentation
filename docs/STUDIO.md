@@ -48,7 +48,7 @@ controller and guards unsaved editor changes first.
   open review requests, recent activity and quick links.
 - **History** – paginated commit history per page/asset, side-by-side and unified diffs with
   word-level highlights, frontmatter/metadata changes, restore as a new commit (history is never
-  rewritten), bounded deleted-document scanning/recovery and asset version restore.
+  rewritten), paginated deleted-document scanning/recovery and asset version restore.
 - **Publishing** – derives a real publishing state from workflow runs, deployments, Pages
   build/info and pull requests; lists run jobs and failed steps (never invented logs); supports
   confirmed rerun and deploy-workflow dispatch; creates preview pull requests; queues scheduled
@@ -64,16 +64,21 @@ controller and guards unsaved editor changes first.
 - **SEO** – page metadata editor with guarded commits, repository SEO audit, redirect manager,
   sitemap inspection and navigation checks.
 - **Insights** – documentation statistics, content performance, optional analytics provider
-  configuration/fetch, and real report exports (CSV, Excel XML, HTML, PDF) computed from actual
-  repository data. Traffic data is never estimated.
+  configuration/fetch (trusted-origin validation, `redirect: 'error'`, explicit confirmation
+  before sending a session token to a custom destination), and real report exports (CSV,
+  Excel XML/SpreadsheetML — not native XLSX, HTML, PDF) computed from actual repository data. Traffic data is never estimated.
 - **Collaboration** – advisory workspace members/roles, review requests, anchored comments,
   resolution/replies and activity log.
-- **Automation** – automation rule management, run history, schedule summary, real local rule
-  evaluation preview and local webhook signature/event utilities. Browser UI never pretends to
-  execute a production webhook.
+- **Automation** – automation rule management, persisted run history with per-occurrence
+  dedupe, schedule summary, real local rule evaluation preview and local webhook
+  signature/event utilities. Browser UI never pretends to execute a production webhook;
+  scheduled/event execution happens in GitHub Actions.
 - **Import & export** – migration assistant for Markdown/MDX and common documentation-export
   layouts, strict ZIP validation, export of projects/documents/full backups, backup validation
-  and restore into new paths only.
+  and complete restore into a brand-new project slug only: pages/assets are create-only,
+  CMS metadata (templates, snippets, blocks, folders, redirects, settings) and
+  `projects.json` registration are merged by id/path/source without overwriting existing
+  entries, skipped collisions are reported, and everything lands in one pinned non-force commit.
 - **Workspace** – UI density/fonts, default editor mode, dashboard widget visibility/order,
   shortcut reference and recent documents, stored in browser localStorage.
 
@@ -89,12 +94,13 @@ GitHub Pages serves static files only. Features fall into three honest classes:
 - **Class B — GitHub-native:** commits, pull requests, branch refs, preview build artifacts
   (`.github/workflows/preview.yml`, `contents: read`), Pages deployments/builds, scheduled
   publish (`.github/workflows/scheduled-publish.yml`, `contents: write`) and automation runs
-  (`.github/workflows/cms-automation.yml`, `contents: write`, optional `CMS_WEBHOOK_SECRET`).
+  (`.github/workflows/cms-automation.yml`, `contents: write`, optional `CMS_WEBHOOK_SECRET`
+  secret and `CMS_WEBHOOK_ALLOWED_HOSTS` variable).
   They are real Actions/Pages features but only become active after the owner commits and
   pushes the workflow files to the default branch.
 - **Class C — external infrastructure required:** true multi-user server-side authorization,
   live inbound webhook receiving, analytics credentials/API proxying (or provider
-  endpoints/CSP allowances), and any secret that must not live in a static browser. Studio
+  accounts), and any secret that must not live in a static browser. Studio
   provides honest unconfigured/permission/error states for these instead of faking them.
 
 ## Redirects, shared blocks and the build hook
@@ -172,24 +178,47 @@ schedule tab links there).
 
 ### CMS automation (`cms-automation.yml` + `scripts/cms-automation-runner.mjs`)
 
-Daily at `06:17 UTC` and manual dispatch with a `trigger` input (`manual` or `schedule`),
-`contents: write`. It reads `.docs-cms/automation.json`, evaluates enabled rules for the trigger
-with deterministic health checks from `src/lib/cms/intelligence.ts`, executes real actions
-(health summaries, signed outgoing webhook POSTs, GitHub release-note summaries), logs runs and
-records history in `.docs-cms/automation-runs.json` via `CmsStore.updateJson`. A failed action is
-recorded as a failed run and the process exits non-zero. Outgoing webhooks require a valid HTTPS
-URL with no embedded credentials or sensitive query parameters; the runner signs the raw JSON
-body with HMAC-SHA256 in `x-cms-signature-256` using the environment variable named by the
-rule's `secretRef` when present, otherwise `CMS_WEBHOOK_SECRET` (the workflow provides
-`CMS_WEBHOOK_SECRET`). Without a token the runner prints that history was not committed and
-exits 0.
+Polls every 15 minutes (`*/15 * * * *` UTC) and also runs on pushes to `main` (ignoring
+`.docs-cms/**`-only commits), pull requests to `main`, completion of the `CI` workflow and
+manual dispatch with a `trigger` input (`manual` or `schedule`); `contents: write`,
+non-cancelling concurrency, recursion guards against its own automation commits and the
+`CMS automation` workflow. It reads `.docs-cms/automation.json`, evaluates enabled rules
+for the trigger with deterministic health checks from `src/lib/cms/intelligence.ts`,
+executes real actions (health summaries, signed outgoing webhook POSTs, GitHub release-note
+summaries), logs runs and records history in `.docs-cms/automation-runs.json` via
+`CmsStore.updateJson` with a guarded merge so concurrent commits cannot duplicate a
+successful occurrence. A failed action is recorded as a failed run and the process exits
+non-zero.
+
+Per-rule cron expressions are evaluated in UTC at the 15-minute polling precision (plus
+any GitHub Actions scheduling delay; exact-minute execution is not promised). Only the
+latest due occurrence within a bounded 24-hour catch-up window and never before
+`rule.createdAt` fires; missed older occurrences are skipped, occurrences already recorded
+as successful are skipped, and failed occurrences may retry. `lastRunAt` is updated in a
+separate best-effort guarded commit after run history. Pull-request runs evaluate rules but
+skip the run-history commit because PR tokens may be read-only.
+
+Outgoing webhooks require a valid public HTTPS URL with no embedded credentials or
+sensitive query parameters. Immediately before sending, the runner resolves DNS and
+refuses private, loopback, link-local, reserved or internal destinations (including mixed
+public/private answers), refuses HTTP redirects (`redirect: 'error'`), and optionally
+enforces an exact host allowlist from the comma-separated `CMS_WEBHOOK_ALLOWED_HOSTS`
+repository variable. DNS rebinding between validation and `fetch` remains a residual risk
+unless that allowlist pins the hostname. The runner signs the raw JSON body with
+HMAC-SHA256 in `x-cms-signature-256` using the environment variable named by the rule's
+`secretRef` when present (restricted to the `CMS_WEBHOOK_SECRET` or
+`CMS_WEBHOOK_SECRET_<NAME>` namespace), otherwise `CMS_WEBHOOK_SECRET` (the workflow
+provides `CMS_WEBHOOK_SECRET`; alternate namespace secrets need explicit workflow env
+mapping). Without a token the runner prints that history was not committed and exits 0.
 
 ### Local build and preview notes
 
 `pnpm build` runs the new build hook; `.docs-cms/` is not required for builds to succeed (the
-hook only acts when those files exist). `pnpm test:e2e` runs against a fake GitHub API; real
-GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and `GITHUB_INTEGRATION_REPO`
-(separate scratch repository) and were not executed in this environment.
+hook only acts when those files exist). `pnpm test:e2e` runs against a fake GitHub API with
+normal browser security (no `--disable-web-security`) and includes a browser CSP/provider
+security step; real GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and
+`GITHUB_INTEGRATION_REPO` (separate scratch repository) and were not executed in this
+environment.
 
 ## External infrastructure setup (Class C)
 
@@ -200,11 +229,19 @@ GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and `GITHUB_INTEGRAT
   timeseries endpoints with Bearer token; if the live provider rejects the current API shape only
   that adapter needs updating), Umami (requires an API endpoint; statistics/metrics), and GA4
   (`runReport` calls to the default Google URL or a custom proxy endpoint that receives the
-  runReport JSON bodies via `POST {endpoint}?property=<id>`). The `/admin/` page currently has
-  `connect-src https://api.github.com` in its CSP; external analytics origins or proxies are
-  blocked until the deployment adds a permitted endpoint or updates CSP. Until configured and
-  reachable, Insights shows unconfigured or real fetch/permission/CORS errors, not traffic
-  numbers. Provider adapters were tested against deterministic fake responses, not live accounts.
+  runReport JSON bodies via `POST {endpoint}?property=<id>`). The `/admin/` page CSP allows
+  `connect-src 'self' https://api.github.com https://plausible.io
+  https://analyticsdata.googleapis.com` plus validated HTTPS origins added at build time
+  through the comma/space-separated `CMS_ANALYTICS_ORIGINS` environment variable (maximum
+  16 extra origins, exact origins only, no wildcards, credentials, paths, queries or
+  fragments). Custom absolute endpoints outside the default Plausible/GA4 origins are
+  rejected before any request unless their origin is trusted, and root-relative same-origin
+  proxy paths such as `/analytics/umami` are allowed by `'self'`. Every provider fetch uses
+  `redirect: 'error'`, and the Insights UI asks for explicit confirmation showing the
+  endpoint and destination origin before sending a session token to a custom endpoint
+  (including Umami or a proxy). Until configured and reachable, Insights shows unconfigured
+  or real fetch/permission/CORS/CSP errors, not traffic numbers. Provider adapters were
+  tested against deterministic fake responses, not live accounts.
 - **Live webhook receiving:** GitHub cannot deliver webhooks to static Pages. Use an external
   HTTPS endpoint (serverless function or small service) that verifies the raw body signature with
   `verifyGitHubWebhookSignature` (`src/lib/cms/webhooks.ts`), deduplicates delivery IDs with
@@ -222,10 +259,13 @@ GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and `GITHUB_INTEGRAT
   because no scratch-repository token is available. All new Studio browser flows were exercised
   against the fake GitHub API in e2e; real API edge responses (rate limits, 422s, missing
   scopes, large files >1 MB) depend on those adapters and are surfaced through inline errors.
-- **Workflows have not run on GitHub Actions:** the new preview/scheduled/automation workflows
-  and CI e2e job were validated locally (YAML/script syntax, unit tests, fake runner tests) but
-  are not active until committed and pushed. The existing CI e2e job has not been verified on
-  GitHub Actions in this environment.
+- **Workflows have not run on GitHub Actions here:** the preview, scheduled-publish,
+  CMS automation, CI and deploy workflows were validated locally (`scripts/validate-workflows.mjs`
+  YAML/script syntax checks, unit tests, fake runner tests, local build and secure-browser
+  e2e) but are not observed on GitHub Actions in this environment. The CI workflow runs
+  typecheck, unit tests, build, workflow validation and an `e2e` job on pull requests and
+  manual dispatch; deploy runs build and `e2e` in parallel and gates Pages deployment on
+  both. Browser tests use normal browser security (no `--disable-web-security`).
 - **Browser coverage:** the automated e2e suite runs in one Chromium/Edge browser engine;
   Firefox, Safari, real screen readers, zoom and IME hardware are not verified.
 - **Bundle size:** Studio modules are lazy-loaded chunks, but the main admin script (editor,
@@ -239,15 +279,21 @@ GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and `GITHUB_INTEGRAT
   renderer; arbitrary MDX/JSX inside blocks is not executed. The marker must remain an empty
   `<div data-shared-block="id"></div>` to match. Production Pages rebuild is required to see
   changes.
-- **History/recovery:** deleted-document scanning is bounded to the newest 25 commits because
-  GitHub has no deleted-files index; root deletion commits without a parent cannot be recovered
-  from a parent snapshot; files above GitHub's inline contents limit need manual handling.
-- **Backups/imports:** restore creates new paths only and refuses collisions. Studio's backup
-  validator uses synchronous stored-entry ZIP reading; third-party deflated archives may need
-  re-export as stored ZIPs for restore validation (import handles deflated ZIPs async). Backup
-  CMS data is returned/reported but page/asset restore does not merge CMS JSON automatically;
-  project slug metadata (`projects.json`) must be updated separately. Imported unsupported files
-  and unresolved links are reported, not silently discarded.
+- **History/recovery:** deleted-document scanning loads commits in pages of 25 (GitHub has
+  no deleted-files index). Older pages are fetched only when the user chooses to load them,
+  so a partial scan is reported as partial and never implies that missing results cannot be
+  recovered; deduplication keeps the newest removal per path across pages. Root deletion
+  commits without a parent cannot be recovered from a parent snapshot; files above GitHub's
+  inline contents limit need manual handling.
+- **Backups/imports:** restore targets a brand-new project slug; existing target pages,
+  assets and an already-registered slug refuse the restore, while CMS entries that collide
+  by id/path/source are skipped and reported without overwriting existing data. The merge
+  covers templates, snippets, blocks, folders, valid redirects, settings and `projects.json`
+  registration in the same pinned commit; existing settings are preserved and corrupt
+  existing CMS JSON refuses the merge. Studio's backup validator uses synchronous
+  stored-entry ZIP reading; third-party deflated archives need a platform inflater (import
+  handles deflated ZIPs async and rejects them honestly when no inflater is available).
+  Imported unsupported files and unresolved links are reported, not silently discarded.
 - **Collaboration:** comments anchor to document path plus optional heading/section text and
   revision SHA, not live text offsets; approvals follow listed reviewers' latest decisions.
   Role changes require refreshing Studio identity and are advisory only.
@@ -255,11 +301,17 @@ GitHub integration tests require `GITHUB_INTEGRATION_TOKEN` and `GITHUB_INTEGRAT
   automatic fix is applied. The displayed score is an explicitly labeled derived error-free-page
   percentage because the engine has no opaque numeric score. Computing graph and health checks
   parses the snapshot twice on initial load; very large repositories may notice a brief pause.
-- **Automation:** schedules/cron run in UTC; webhook rules execute only via the GitHub Actions
-  runner (or an external receiver), not in the browser. Repo config rejects secret-looking keys
-  except `secretRef` (an environment variable name only); the workflow passes the optional
-  `CMS_WEBHOOK_SECRET` repository secret for signature headers, and a rule's `secretRef` can
-  select another environment variable when the workflow/runtime provides it.
+- **Automation:** schedules/cron run in UTC at 15-minute GitHub Actions polling precision
+  plus Actions delay; the runner catches up only the latest due occurrence within 24 hours
+  and never runs occurrences before `rule.createdAt`. Webhook rules execute only via the
+  GitHub Actions runner (or an external receiver), not in the browser. Repo config rejects
+  secret-looking keys except `secretRef`, which is restricted to the `CMS_WEBHOOK_SECRET`
+  namespace; the workflow passes the optional `CMS_WEBHOOK_SECRET` repository secret and the
+  optional `CMS_WEBHOOK_ALLOWED_HOSTS` host allowlist variable. Destinations are validated
+  against private/loopback/reserved/internal addresses after DNS resolution and redirects
+  are refused; DNS rebinding between validation and fetch remains a residual risk unless
+  the host allowlist is set. Local concurrent runner invocations can both execute actions
+  before either commits, though persisted history dedupes successful occurrences.
 - **Sitemap/navigation inspection:** sitemap checks fetch the deployed static sitemap when
   reachable; if the site is unavailable or the preview is not deployed, an honest fetch error is
   shown rather than a fabricated sitemap. Navigation checks work from repository metadata and do

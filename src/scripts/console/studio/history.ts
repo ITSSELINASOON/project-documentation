@@ -6,7 +6,8 @@
  *   two revisions (with word-level highlights and frontmatter changes), and
  *   restore through prepareRestorePlan -> ctx.confirm -> commitFiles (a new
  *   commit on top of the branch; history is never rewritten).
- * - Deleted documents: bounded scan of recent commits for removed/renamed-away
+ * - Deleted documents: paginated scan of recent commits (25 per page, older pages
+ *   loaded on request) for removed/renamed-away
  *   Markdown/MDX files, preview of the file at the deleting commit's parent and
  *   recovery to a non-colliding path as a new commit.
  * - Assets: commit history for an image, preview of any historical blob and
@@ -22,11 +23,14 @@ import {
   buildRestoreCommitRequest,
   buildRevisionComparison,
   compareFrontmatter,
+  deletedScanPageState,
   extractRemovedFiles,
+  mergeRemovedFiles,
   prepareAssetRestorePlan,
   prepareRecoveryPlan,
   prepareRestorePlan,
   suggestRecoveryPath,
+  summarizeDeletedScan,
   type FrontmatterComparison,
   type RemovedFileEntry,
   type RevisionComparison,
@@ -101,7 +105,11 @@ interface DeletedState {
   scanned: number;
   failed: number;
   error: string;
+  errorSource: 'scan' | 'older' | null;
   selectedPath: string | null;
+  nextPage: number;
+  hasMore: boolean;
+  complete: boolean;
 }
 
 interface DeletedPreviewState {
@@ -386,9 +394,14 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     scanned: 0,
     failed: 0,
     error: '',
+    errorSource: null,
     selectedPath: null,
+    nextPage: 2,
+    hasMore: false,
+    complete: false,
   };
   const deletedDetailsCache = new Map<string, CommitDetails>();
+  const deletedSeenCommitShas = new Set<string>();
   let deletedPreview: DeletedPreviewState | null = null;
   let deletedProgressText = '';
   let deletedScanSeq = 0;
@@ -510,7 +523,10 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
   const scanBtn = button('Scan recent commits', () => void scanDeleted(), {
     variant: 'primary',
     testid: 'history-scan-deleted',
-    title: 'Inspect the newest ' + DELETED_SCAN_LIMIT + ' commits for removed Markdown/MDX documents',
+    title:
+      'Inspect the newest ' +
+      DELETED_SCAN_LIMIT +
+      ' commits for removed Markdown/MDX documents; you can load older commits a page at a time',
   });
   const deletedStatusHost = el('div', {
     'data-testid': 'history-deleted-status',
@@ -536,7 +552,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
             DELETED_SCAN_LIMIT +
             ' commits on ' +
             ctx.config.branch +
-            ' and inspects each commit for removed or renamed-away .md/.mdx files.',
+            ' and inspects each commit for removed or renamed-away .md/.mdx files. If the document was deleted earlier, load older commits a page at a time.',
         })
       ),
       deletedStatusHost,
@@ -1535,28 +1551,41 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       deletedStatusHost.append(
         notice(deletedProgressText || 'Scanning recent commits…', 'info', 'history-deleted-scan-status')
       );
-    } else if (deletedState.phase === 'done') {
-      const found = deletedState.items.length;
-      const message =
-        'Scanned the newest ' +
-        deletedState.scanned +
-        ' commit' +
-        (deletedState.scanned === 1 ? '' : 's') +
-        ' on ' +
-        ctx.config.branch +
-        ': ' +
-        found +
-        ' deleted or renamed-away Markdown/MDX document' +
-        (found === 1 ? '' : 's') +
-        ' found.' +
-        (deletedState.failed ? ' ' + deletedState.failed + ' commit' + (deletedState.failed === 1 ? '' : 's') + ' could not be read.' : '');
-      deletedStatusHost.append(notice(message, deletedState.failed ? 'warn' : 'ok', 'history-deleted-scan-status'));
+      return;
     }
+    if (deletedState.phase === 'done') {
+      const summary = summarizeDeletedScan({
+        scanned: deletedState.scanned,
+        failed: deletedState.failed,
+        found: deletedState.items.length,
+        hasMore: deletedState.hasMore,
+        branch: ctx.config.branch,
+      });
+      deletedStatusHost.append(
+        notice(summary.status, deletedState.failed || deletedState.error ? 'warn' : summary.tone, 'history-deleted-scan-status')
+      );
+    }
+  }
+
+  function deletedOlderButton(): HTMLButtonElement {
+    return button(
+      deletedState.phase === 'scanning'
+        ? 'Loading older commits…'
+        : deletedState.errorSource === 'older'
+          ? 'Retry loading older commits'
+          : 'Load older commits',
+      () => void loadOlderDeleted(),
+      {
+        testid: 'history-scan-older',
+        disabled: deletedState.phase === 'scanning' || recoveryBusy,
+        title: 'Search the next ' + DELETED_SCAN_LIMIT + ' older commits on ' + ctx.config.branch,
+      }
+    );
   }
 
   function renderDeletedTab(): void {
     scanBtn.disabled = deletedState.phase === 'scanning' || recoveryBusy;
-    scanBtn.textContent = deletedState.phase === 'scanning' ? 'Scanning…' : 'Scan recent commits';
+    scanBtn.textContent = deletedState.phase === 'scanning' && deletedState.scanned === 0 ? 'Scanning…' : 'Scan recent commits';
     renderDeletedStatus();
     deletedBodyHost.replaceChildren();
 
@@ -1568,7 +1597,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
             DELETED_SCAN_LIMIT +
             ' commits on ' +
             ctx.config.branch +
-            ' to find Markdown/MDX documents that were removed or renamed away, preview the version before deletion and recover it as a new file. This is a bounded scan.',
+            ' to find Markdown/MDX documents that were removed or renamed away, preview the version before deletion and recover it as a new file. If the document was deleted earlier, load older commits one page at a time after the first scan; more history may exist.',
           [
             button('Scan recent commits', () => void scanDeleted(), {
               testid: 'history-scan-deleted-empty',
@@ -1580,10 +1609,10 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       );
       return;
     }
-    if (deletedState.phase === 'scanning') {
-      if (!deletedProgressText) {
-        deletedBodyHost.append(loadingState('Scanning recent commits…', 'history-deleted-scanning'));
-      }
+    if (deletedState.phase === 'scanning' && !deletedState.items.length) {
+      deletedBodyHost.append(
+        loadingState(deletedProgressText || 'Scanning recent commits…', 'history-deleted-scanning')
+      );
       return;
     }
     if (deletedState.phase === 'error') {
@@ -1592,22 +1621,21 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       );
       return;
     }
+    if (deletedState.error) {
+      deletedBodyHost.append(notice(deletedState.error, 'err', 'history-deleted-older-error'));
+    }
     if (!deletedState.items.length) {
+      const summary = summarizeDeletedScan({
+        scanned: deletedState.scanned,
+        failed: deletedState.failed,
+        found: 0,
+        hasMore: deletedState.hasMore,
+        branch: ctx.config.branch,
+      });
+      const actions = [button('Scan again', () => void scanDeleted(), { testid: 'history-scan-again' })];
+      if (deletedState.hasMore) actions.push(deletedOlderButton());
       deletedBodyHost.append(
-        emptyState(
-          'No deleted documents found',
-          'No deleted Markdown/MDX documents were found in the ' +
-            deletedState.scanned +
-            ' scanned commit' +
-            (deletedState.scanned === 1 ? '' : 's') +
-            '. The GitHub API does not expose a deleted-files index, so History only scans a bounded set of recent commits' +
-            (deletedState.failed
-              ? ' (' + deletedState.failed + ' commit' + (deletedState.failed === 1 ? '' : 's') + ' could not be inspected)'
-              : '') +
-            '. If the document was removed in an older commit, it lies outside this scan.',
-          [button('Scan again', () => void scanDeleted(), { testid: 'history-scan-again' })],
-          'history-deleted-empty'
-        )
+        emptyState(summary.emptyTitle, summary.emptyMessage, actions, 'history-deleted-empty')
       );
       return;
     }
@@ -1658,6 +1686,26 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     deletedBodyHost.append(
       el('div', { class: 'ad-studio-list', 'data-testid': 'history-deleted-list', role: 'list' }, ...rows)
     );
+    if (deletedState.hasMore) {
+      deletedBodyHost.append(
+        el(
+          'div',
+          { class: 'ad-studio-row', 'data-testid': 'history-deleted-older' },
+          deletedOlderButton(),
+          el('span', {
+            class: 'ad-studio-muted',
+            text:
+              deletedState.phase === 'scanning'
+                ? deletedProgressText || 'Loading older commits…'
+                : 'Searches the next ' +
+                  DELETED_SCAN_LIMIT +
+                  ' older commits on ' +
+                  ctx.config.branch +
+                  ' for deleted documents.',
+          })
+        )
+      );
+    }
 
     if (deletedState.selectedPath) {
       const detail = buildDeletedDetail();
@@ -1850,77 +1898,141 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
   }
 
   async function scanDeleted(): Promise<void> {
+    await loadDeletedPage(1, true);
+  }
+
+  async function loadOlderDeleted(): Promise<void> {
+    if (!deletedState.hasMore) return;
+    await loadDeletedPage(deletedState.nextPage, false);
+  }
+
+  async function loadDeletedPage(pageToLoad: number, reset: boolean): Promise<void> {
     if (deletedState.phase === 'scanning' || recoveryBusy) return;
     const seq = ++deletedScanSeq;
-    deletedPreviewSeq += 1;
-    deletedDetailsCache.clear();
-    deletedState = { phase: 'scanning', items: [], scanned: 0, failed: 0, error: '', selectedPath: null };
-    deletedPreview = null;
-    recoveryDraft = null;
-    recoveryFormKey = null;
-    recoveryUi = { kind: 'idle', message: '' };
-    deletedProgressText = 'Listing recent commits…';
+    const prior = deletedState;
+    const page = reset ? 1 : Math.max(1, pageToLoad);
+    deletedState = {
+      phase: 'scanning',
+      items: reset ? [] : prior.items,
+      scanned: reset ? 0 : prior.scanned,
+      failed: reset ? 0 : prior.failed,
+      error: '',
+      errorSource: null,
+      selectedPath: reset ? null : prior.selectedPath,
+      nextPage: page,
+      hasMore: reset ? false : prior.hasMore,
+      complete: reset ? false : prior.complete,
+    };
+    deletedProgressText = page === 1 ? 'Listing recent commits…' : 'Listing older commits (page ' + page + ')…';
     renderDeletedTab();
-    ctx.setStatus('idle', 'Scanning recent commits for deleted documents…');
+    ctx.setStatus(
+      'idle',
+      page === 1 ? 'Scanning recent commits for deleted documents…' : 'Loading older commits for deleted documents…'
+    );
     try {
-      const commits = await ctx.client.listCommits({ limit: DELETED_SCAN_LIMIT });
+      const commits = await ctx.client.listCommits({ limit: DELETED_SCAN_LIMIT, page });
       if (seq !== deletedScanSeq || !host.isConnected) return;
+      const seenBefore = reset ? new Set<string>() : deletedSeenCommitShas;
+      const seenThisPage = new Set<string>();
+      const uniqueCommits = commits.filter((commit) => {
+        if (typeof commit.sha !== 'string' || commit.sha === '') return false;
+        if (seenBefore.has(commit.sha) || seenThisPage.has(commit.sha)) return false;
+        seenThisPage.add(commit.sha);
+        return true;
+      });
       const details: CommitDetails[] = [];
-      let failed = 0;
+      const loadedShas: string[] = [];
+      let pageFailed = 0;
       let lastError = '';
-      for (let index = 0; index < commits.length; index += 1) {
-        deletedProgressText = 'Reading commit ' + (index + 1) + ' of ' + commits.length + '…';
+      for (let index = 0; index < uniqueCommits.length; index += 1) {
+        const sha = uniqueCommits[index].sha;
+        deletedProgressText =
+          (page > 1 ? 'Reading older commit ' : 'Reading commit ') +
+          (index + 1) +
+          ' of ' +
+          uniqueCommits.length +
+          (page > 1 ? ' (page ' + page + ')' : '') +
+          '…';
         renderDeletedStatus();
         try {
-          const detail = await ctx.client.getCommitDetails(commits[index].sha);
+          const detail = await ctx.client.getCommitDetails(sha);
           if (seq !== deletedScanSeq || !host.isConnected) return;
-          deletedDetailsCache.set(commits[index].sha, detail);
-          if (detail.sha) deletedDetailsCache.set(detail.sha, detail);
+          loadedShas.push(sha);
           details.push(detail);
         } catch (err) {
-          failed += 1;
-          lastError = studioErrorMessage(err, 'Reading commit ' + shortSha(commits[index].sha));
+          pageFailed += 1;
+          lastError = studioErrorMessage(err, 'Reading commit ' + shortSha(sha));
         }
       }
       if (seq !== deletedScanSeq || !host.isConnected) return;
-      if (commits.length > 0 && details.length === 0) {
+      if (commits.length > 0 && details.length === 0 && (uniqueCommits.length > 0 || page === 1)) {
+        throw new Error(lastError || 'GitHub did not return commit details for any scanned commit.');
+      }
+      if (reset) {
+        deletedPreviewSeq += 1;
+        deletedDetailsCache.clear();
+        deletedSeenCommitShas.clear();
+        deletedPreview = null;
+        recoveryDraft = null;
+        recoveryFormKey = null;
+        recoveryUi = { kind: 'idle', message: '' };
+      }
+      for (const sha of seenThisPage) deletedSeenCommitShas.add(sha);
+      for (let index = 0; index < details.length; index += 1) {
+        const sha = loadedShas[index];
+        const detail = details[index];
+        deletedDetailsCache.set(sha, detail);
+        if (detail.sha) deletedDetailsCache.set(detail.sha, detail);
+      }
+      const pageState = deletedScanPageState(page, DELETED_SCAN_LIMIT, commits.length);
+      const pageRemoved = extractRemovedFiles(details, ['.md', '.mdx']).filter((entry) =>
+        /\.(?:md|mdx)$/i.test(entry.path)
+      );
+      const items = mergeRemovedFiles(reset ? [] : prior.items, pageRemoved, ['.md', '.mdx']);
+      const keptSelection =
+        !reset && prior.selectedPath && items.some((entry) => entry.path === prior.selectedPath)
+          ? prior.selectedPath
+          : null;
+      deletedState = {
+        phase: 'done',
+        items,
+        scanned: (reset ? 0 : prior.scanned) + details.length,
+        failed: (reset ? 0 : prior.failed) + pageFailed,
+        error: '',
+        errorSource: null,
+        selectedPath: keptSelection,
+        nextPage: pageState.nextPage,
+        hasMore: pageState.hasMore,
+        complete: pageState.complete,
+      };
+      const summary = summarizeDeletedScan({
+        scanned: deletedState.scanned,
+        failed: deletedState.failed,
+        found: items.length,
+        hasMore: deletedState.hasMore,
+        branch: ctx.config.branch,
+      });
+      ctx.setStatus(summary.tone, summary.status);
+    } catch (err) {
+      if (seq !== deletedScanSeq || !host.isConnected) return;
+      const message = studioErrorMessage(err, reset ? 'Scanning recent commits' : 'Loading older commits');
+      if (!reset || prior.phase === 'done') {
+        deletedState = { ...prior, phase: 'done', error: message, errorSource: reset ? 'scan' : 'older' };
+      } else {
         deletedState = {
           phase: 'error',
           items: [],
           scanned: 0,
-          failed,
-          error: lastError || 'GitHub did not return commit details for any scanned commit.',
+          failed: 0,
+          error: message,
+          errorSource: 'scan',
           selectedPath: null,
+          nextPage: 2,
+          hasMore: false,
+          complete: false,
         };
-        ctx.setStatus('err', deletedState.error);
-      } else {
-        const removed = extractRemovedFiles(details, ['.md', '.mdx']).filter((entry) =>
-          /\.(?:md|mdx)$/i.test(entry.path)
-        );
-        deletedState = {
-          phase: 'done',
-          items: removed,
-          scanned: details.length,
-          failed,
-          error: '',
-          selectedPath: null,
-        };
-        ctx.setStatus(
-          'ok',
-          removed.length + ' deleted or renamed-away document' + (removed.length === 1 ? '' : 's') + ' found in ' + details.length + ' scanned commit' + (details.length === 1 ? '' : 's')
-        );
       }
-    } catch (err) {
-      if (seq !== deletedScanSeq || !host.isConnected) return;
-      deletedState = {
-        phase: 'error',
-        items: [],
-        scanned: 0,
-        failed: 0,
-        error: studioErrorMessage(err, 'Scanning recent commits'),
-        selectedPath: null,
-      };
-      ctx.setStatus('err', deletedState.error);
+      ctx.setStatus('err', message);
     }
     if (seq !== deletedScanSeq || !host.isConnected) return;
     deletedProgressText = '';

@@ -894,6 +894,154 @@ export function extractRemovedFiles(commitDetails: CommitDetailsInput[], extensi
   return removed;
 }
 
+/**
+ * Merge removed-file entries from consecutive history pages. Entries are
+ * deduped by path with the newest removal winning and sorted newest first;
+ * when dates tie, the existing (newer-page) entry wins.
+ */
+export function mergeRemovedFiles(
+  existing: RemovedFileEntry[],
+  incoming: RemovedFileEntry[],
+  extensions?: string[]
+): RemovedFileEntry[] {
+  const allowed = normalizeExtensions(extensions);
+  const entries: Array<{ entry: RemovedFileEntry; order: number }> = [];
+  let order = 0;
+  for (const list of [existing, incoming]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const path = typeof raw.path === 'string' ? raw.path.trim() : '';
+      if (!path || !hasExtension(path, allowed)) continue;
+      entries.push({ entry: { ...raw, path }, order: order++ });
+    }
+  }
+  entries.sort((x, y) => {
+    const tx = sortDateMs(x.entry.date);
+    const ty = sortDateMs(y.entry.date);
+    if (tx !== ty) return ty > tx ? 1 : -1;
+    return x.order - y.order;
+  });
+  const seen = new Set<string>();
+  const merged: RemovedFileEntry[] = [];
+  for (const { entry } of entries) {
+    if (seen.has(entry.path)) continue;
+    seen.add(entry.path);
+    merged.push(entry);
+  }
+  return merged;
+}
+
+export interface DeletedScanPageState {
+  nextPage: number;
+  hasMore: boolean;
+  complete: boolean;
+}
+
+/**
+ * Pagination decision for a deleted-document scan page. A full page may have
+ * older commits behind it; a short or empty page marks the search complete.
+ */
+export function deletedScanPageState(page: number, limit: number, returned: number): DeletedScanPageState {
+  const safePage = typeof page === 'number' && Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const safeLimit = typeof limit === 'number' && Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 25;
+  const safeReturned = typeof returned === 'number' && Number.isFinite(returned) && returned > 0 ? Math.floor(returned) : 0;
+  const complete = safeReturned < safeLimit;
+  return { nextPage: safePage + 1, hasMore: !complete, complete };
+}
+
+export interface DeletedScanSummaryInput {
+  scanned: number;
+  failed: number;
+  found: number;
+  hasMore: boolean;
+  branch: string;
+}
+
+export interface DeletedScanSummaryText {
+  complete: boolean;
+  tone: 'ok' | 'warn';
+  status: string;
+  emptyTitle: string;
+  emptyMessage: string;
+}
+
+/**
+ * Honest status/empty copy for the deleted-document scan. While more history
+ * may exist it never claims that no deleted documents exist; completion is
+ * only reported after a short/empty page.
+ */
+export function summarizeDeletedScan(input: DeletedScanSummaryInput): DeletedScanSummaryText {
+  const scanned = Math.max(0, Math.floor(Number.isFinite(input?.scanned) ? input.scanned : 0));
+  const failed = Math.max(0, Math.floor(Number.isFinite(input?.failed) ? input.failed : 0));
+  const found = Math.max(0, Math.floor(Number.isFinite(input?.found) ? input.found : 0));
+  const complete = input?.hasMore === false;
+  const branch = typeof input?.branch === 'string' && input.branch.trim() ? input.branch.trim() : 'the default branch';
+  const commitWord = scanned === 1 ? 'commit' : 'commits';
+  const docWord = found === 1 ? 'document' : 'documents';
+  const tone: 'ok' | 'warn' = failed > 0 ? 'warn' : 'ok';
+  const failedClause = failed
+    ? ' ' + failed + ' ' + (failed === 1 ? 'commit' : 'commits') + ' could not be read.'
+    : '';
+
+  if (complete && scanned === 0) {
+    return {
+      complete,
+      tone,
+      status: 'GitHub returned no commits on ' + branch + '; there is no commit history to scan.',
+      emptyTitle: 'No commit history returned',
+      emptyMessage:
+        'GitHub returned no commits for ' + branch + ', so there is no available history to search for deleted documents.',
+    };
+  }
+
+  const foundText =
+    found + ' deleted or renamed-away Markdown/MDX ' + docWord + ' found' + (complete ? '' : ' so far') + '.';
+  const status = complete
+    ? 'Search completed through available history: scanned ' +
+      scanned +
+      ' ' +
+      commitWord +
+      ' on ' +
+      branch +
+      '; ' +
+      foundText +
+      (failed ? failedClause : '')
+    : 'Scanned the newest ' +
+      scanned +
+      ' ' +
+      commitWord +
+      ' on ' +
+      branch +
+      ': ' +
+      foundText +
+      failedClause +
+      ' More history may exist.';
+  const inspected = failed ? ' that could be inspected' : '';
+  const emptyTitle = complete ? 'Search completed: no deleted documents found' : 'No deleted documents in recent history yet';
+  const emptyMessage = complete
+    ? 'No deleted Markdown/MDX documents were found in the ' +
+      scanned +
+      ' scanned ' +
+      commitWord +
+      inspected +
+      '. The search completed through all available GitHub history for ' +
+      branch +
+      '.' +
+      failedClause
+    : 'No deleted Markdown/MDX documents were found in the newest ' +
+      scanned +
+      ' scanned ' +
+      commitWord +
+      inspected +
+      '.' +
+      failedClause +
+      ' More history may exist on ' +
+      branch +
+      '; load older commits to continue searching.';
+  return { complete, tone, status, emptyTitle, emptyMessage };
+}
+
 export interface RecoveryPathSuggestion {
   path: string;
   collision: boolean;

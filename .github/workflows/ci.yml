@@ -30,6 +30,8 @@ jobs:
           cache: pnpm
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Validate workflows
+        run: node scripts/validate-workflows.mjs
       - name: Typecheck
         run: pnpm typecheck
       - name: Test
@@ -40,8 +42,6 @@ jobs:
   e2e:
     needs: test
     runs-on: ubuntu-latest
-    env:
-      E2E_BROWSER: /usr/bin/google-chrome
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -58,5 +58,15 @@ jobs:
           cache: pnpm
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Locate browser
+        # GitHub's ubuntu-latest image ships Chrome; fall back to any Chromium-family binary
+        # and fail early instead of relying on one hard-coded path.
+        run: |
+          browser="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$browser" ]; then
+            echo "::error::No Chromium-family browser found on the runner"
+            exit 1
+          fi
+          echo "E2E_BROWSER=$browser" >> "$GITHUB_ENV"
       - name: End-to-end test
         run: pnpm test:e2e

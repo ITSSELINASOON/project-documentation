@@ -10,17 +10,21 @@ import {
   buildSideBySideDiff,
   buildUnifiedDiff,
   compareFrontmatter,
+  deletedScanPageState,
   diffLines,
   diffWords,
   extractRemovedFiles,
+  mergeRemovedFiles,
   prepareAssetRestorePlan,
   prepareRecoveryPlan,
   prepareRestorePlan,
   suggestRecoveryPath,
+  summarizeDeletedScan,
 } from '../src/lib/cms/revisions.ts';
 import type {
   CommitDetailsInput,
   DiffRow,
+  RemovedFileEntry,
   SideBySideRow,
   UnifiedDiffLine,
   WordDiffToken,
@@ -1132,6 +1136,201 @@ test('extractRemovedFiles honors custom extensions and defensive input', () => {
   assert.deepEqual(extractRemovedFiles(noDetails).map((file) => [file.path, file.sha]), [
     ['y.mdx', 's2'],
   ]);
+});
+
+test('mergeRemovedFiles dedupes by path keeping the newest removal and newest-first order', () => {
+  const existing: RemovedFileEntry[] = [
+    {
+      path: 'src/content/docs/newest.md',
+      sha: 'sha-newest',
+      date: '2026-03-01T10:00:00Z',
+      message: 'delete newest',
+      authorName: 'Linus',
+      status: 'removed',
+    },
+    {
+      path: 'src/content/docs/shared.mdx',
+      sha: 'sha-shared-new',
+      date: '2026-02-15T10:00:00Z',
+      message: 'delete shared newer page',
+      authorName: 'Ada',
+      status: 'removed',
+    },
+  ];
+  const incoming: RemovedFileEntry[] = [
+    {
+      path: 'src/content/docs/shared.mdx',
+      sha: 'sha-shared-old',
+      date: '2025-01-01T10:00:00Z',
+      message: 'older delete of same path',
+      authorName: 'Old',
+      status: 'removed',
+    },
+    {
+      path: 'src/content/docs/oldest.md',
+      sha: 'sha-oldest',
+      date: '2025-06-01T10:00:00Z',
+      message: 'delete oldest',
+      authorName: 'Grace',
+      status: 'removed',
+    },
+    {
+      path: 'src/content/docs/older.mdx',
+      sha: 'sha-older',
+      date: '2026-02-20T10:00:00Z',
+      message: 'delete older but newer than oldest',
+      authorName: 'Grace',
+      status: 'renamed',
+      renamedTo: 'src/content/docs/older-new.mdx',
+    },
+    {
+      path: 'src/content/docs/asset.png',
+      sha: 'sha-asset',
+      date: '2026-04-01T10:00:00Z',
+      message: 'delete asset',
+      authorName: 'Linus',
+      status: 'removed',
+    },
+  ];
+  const merged = mergeRemovedFiles(existing, incoming, ['.md', '.mdx']);
+  assert.deepEqual(
+    merged.map((entry) => [entry.path, entry.sha]),
+    [
+      ['src/content/docs/newest.md', 'sha-newest'],
+      ['src/content/docs/older.mdx', 'sha-older'],
+      ['src/content/docs/shared.mdx', 'sha-shared-new'],
+      ['src/content/docs/oldest.md', 'sha-oldest'],
+    ]
+  );
+  assert.equal(merged.find((entry) => entry.path.endsWith('older.mdx'))?.renamedTo, 'src/content/docs/older-new.mdx');
+  assert.equal(merged.find((entry) => entry.path.endsWith('shared.mdx'))?.message, 'delete shared newer page');
+
+  // An incoming entry with a newer date wins and moves to the top.
+  const newerIncoming: RemovedFileEntry[] = [
+    {
+      path: 'src/content/docs/shared.mdx',
+      sha: 'sha-shared-newest',
+      date: '2026-04-01T10:00:00Z',
+      message: 'newest delete',
+      authorName: 'Linus',
+      status: 'removed',
+    },
+  ];
+  const mergedNewer = mergeRemovedFiles(existing, newerIncoming);
+  assert.equal(mergedNewer[0].path, 'src/content/docs/shared.mdx');
+  assert.equal(mergedNewer[0].sha, 'sha-shared-newest');
+  assert.equal(mergedNewer.length, existing.length);
+
+  // Equal dates keep the existing entry first (newer page wins ties).
+  const tied: RemovedFileEntry[] = [
+    {
+      path: 'src/content/docs/shared.mdx',
+      sha: 'sha-tie-incoming',
+      date: existing[1].date,
+      message: 'tie',
+      authorName: 'Tie',
+      status: 'removed',
+    },
+  ];
+  assert.equal(mergeRemovedFiles(existing, tied)[1].sha, 'sha-shared-new');
+
+  // Defensive input: empty lists, non-doc paths and blank paths are dropped/normalized.
+  assert.deepEqual(mergeRemovedFiles([], []), []);
+  assert.deepEqual(
+    mergeRemovedFiles([{ ...existing[0], path: '  ' }], [{ ...incoming[0], path: ' x.md ' }]).map((entry) => entry.path),
+    ['x.md']
+  );
+});
+
+test('deletedScanPageState treats full pages as having more and short/empty pages as complete', () => {
+  const limit = 25;
+  assert.deepEqual(deletedScanPageState(1, limit, limit), { nextPage: 2, hasMore: true, complete: false });
+  assert.deepEqual(deletedScanPageState(3, limit, 7), { nextPage: 4, hasMore: false, complete: true });
+  assert.deepEqual(deletedScanPageState(2, limit, 0), { nextPage: 3, hasMore: false, complete: true });
+  assert.deepEqual(deletedScanPageState(1, limit, limit - 1), { nextPage: 2, hasMore: false, complete: true });
+  assert.deepEqual(deletedScanPageState(1, 1, 1), { nextPage: 2, hasMore: true, complete: false });
+  assert.deepEqual(deletedScanPageState(0, limit, limit), { nextPage: 2, hasMore: true, complete: false });
+  assert.deepEqual(deletedScanPageState(1, limit, -5), { nextPage: 2, hasMore: false, complete: true });
+});
+
+test('summarizeDeletedScan is honest while more history may exist and reports completion only when done', () => {
+  const partial = summarizeDeletedScan({
+    scanned: 25,
+    failed: 0,
+    found: 0,
+    hasMore: true,
+    branch: 'main',
+  });
+  assert.equal(partial.complete, false);
+  assert.match(partial.status, /newest 25 commits/);
+  assert.match(partial.status, /More history may exist/);
+  assert.doesNotMatch(partial.status, /Search completed/i);
+  assert.match(partial.emptyTitle, /recent history/i);
+  assert.match(partial.emptyMessage, /More history may exist/);
+  assert.match(partial.emptyMessage, /load older commits/i);
+  // Never claims that no deleted docs exist/are impossible to find while more pages remain.
+  assert.doesNotMatch(
+    partial.emptyTitle + ' ' + partial.emptyMessage,
+    /lies outside|there are no deleted|none exist|no deleted documents exist/i
+  );
+  assert.doesNotMatch(partial.emptyMessage, /completed through all available/i);
+
+  const partialWithFailures = summarizeDeletedScan({
+    scanned: 25,
+    failed: 3,
+    found: 1,
+    hasMore: true,
+    branch: 'main',
+  });
+  assert.equal(partialWithFailures.tone, 'warn');
+  assert.match(partialWithFailures.status, /1 deleted or renamed-away Markdown\/MDX document found so far/);
+  assert.match(partialWithFailures.status, /3 commits could not be read/);
+  assert.match(partialWithFailures.emptyMessage, /3 commits could not be read/);
+
+  const complete = summarizeDeletedScan({
+    scanned: 42,
+    failed: 0,
+    found: 0,
+    hasMore: false,
+    branch: 'main',
+  });
+  assert.equal(complete.complete, true);
+  assert.equal(complete.tone, 'ok');
+  assert.match(complete.status, /Search completed through available history/);
+  assert.match(complete.status, /scanned 42 commits on main/);
+  assert.doesNotMatch(complete.status, /More history may exist/);
+  assert.match(complete.emptyMessage, /search completed through all available GitHub history/i);
+  assert.doesNotMatch(complete.emptyMessage, /More history may exist/);
+
+  const completeWithFailures = summarizeDeletedScan({
+    scanned: 1,
+    failed: 1,
+    found: 0,
+    hasMore: false,
+    branch: 'docs',
+  });
+  assert.equal(completeWithFailures.tone, 'warn');
+  assert.match(completeWithFailures.emptyMessage, /could be inspected/);
+  assert.match(completeWithFailures.emptyMessage, /1 commit could not be read/);
+
+  const foundPartial = summarizeDeletedScan({
+    scanned: 25,
+    failed: 0,
+    found: 2,
+    hasMore: true,
+    branch: 'main',
+  });
+  assert.match(foundPartial.status, /2 deleted or renamed-away Markdown\/MDX documents found so far/);
+
+  const emptyHistory = summarizeDeletedScan({
+    scanned: 0,
+    failed: 0,
+    found: 0,
+    hasMore: false,
+    branch: 'main',
+  });
+  assert.match(emptyHistory.status, /no commits on main/i);
+  assert.match(emptyHistory.emptyTitle, /No commit history/i);
 });
 
 test('suggestRecoveryPath returns the original path when free and -recovered variants on collision', () => {

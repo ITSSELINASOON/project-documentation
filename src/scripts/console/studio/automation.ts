@@ -54,8 +54,10 @@ import {
 } from './ui.ts';
 import {
   AUTOMATION_ACTIONS,
+  AUTOMATION_CATCHUP_WINDOW_MS,
   AUTOMATION_CHECKS,
   AUTOMATION_FALLBACK,
+  AUTOMATION_POLL_INTERVAL_MINUTES,
   AUTOMATION_RUNS_FALLBACK,
   AUTOMATION_SEVERITIES,
   AUTOMATION_SEVERITY_RANK,
@@ -346,7 +348,15 @@ function scheduleTextForRule(rule: AutomationRule, now: Date): string {
     const next = nextCronOccurrence(cron, now);
     if (!next) return 'Schedule: ' + cron + ' UTC · no occurrence within 366 days';
     return (
-      'Schedule: ' + cron + ' UTC · next ' + formatUtc(next.toISOString()) + ' (' + formatDate(next.toISOString()) + ' local)'
+      'Schedule: ' +
+      cron +
+      ' UTC · next occurrence ' +
+      formatUtc(next.toISOString()) +
+      ' (' +
+      formatDate(next.toISOString()) +
+      ' local) · evaluated by the ~' +
+      AUTOMATION_POLL_INTERVAL_MINUTES +
+      '-minute GitHub Actions poll (may be delayed; not exact-minute)'
     );
   } catch {
     return 'Schedule: ' + cron + ' UTC · next occurrence unavailable';
@@ -1062,7 +1072,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         ctx.config.branch +
         ' with input trigger=manual?',
       detail:
-        'GitHub Actions will run scripts/cms-automation-runner.mjs. All enabled rules whose conditions match are evaluated and execute their real actions: health/report summaries, signed notify-webhook HTTPS POSTs from the runner, or GitHub release notes; run history is committed to ' +
+        'GitHub Actions will run scripts/cms-automation-runner.mjs with input trigger=manual. Manual dispatch evaluates all enabled rules whose conditions match (regardless of the schedule due check) and executes their real actions: health/report summaries, signed notify-webhook HTTPS POSTs from the runner, or GitHub release notes; run history is committed to ' +
         CMS_PATHS.automationRuns +
         '. This request only triggers the workflow — GitHub Actions runs asynchronously and this console does not create a run record.',
       confirmLabel: 'Dispatch workflow',
@@ -1594,9 +1604,13 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           text:
             'Rules are evaluated and executed only by the GitHub Actions workflow ' +
             AUTOMATION_WORKFLOW_PATH +
-            ' (scripts/cms-automation-runner.mjs). It runs on its cron schedule (17 6 * * * UTC) and on workflow_dispatch with the input trigger=manual or schedule. For each enabled rule that matches the trigger and conditions, the runner executes the real action: health-check / health-commit and report / scheduled-reminder results from the deterministic health engine, signed notify-webhook HTTPS POSTs (x-cms-signature-256 using the CMS_WEBHOOK_SECRET repository secret), or release-notes from GitHub releases. It then commits run history to ' +
+            ' (scripts/cms-automation-runner.mjs). The workflow polls every ' +
+            AUTOMATION_POLL_INTERVAL_MINUTES +
+            ' minutes (*/15 * * * * UTC; GitHub Actions may delay runs, so cron minutes are approximate to the next poll, not exact-minute) and also runs on push to main, pull_request targeting main, completed CI workflow_run events, and workflow_dispatch with the input trigger=manual or schedule. Schedule rules fire only when their own UTC cron has a due occurrence within the ' +
+            AUTOMATION_CATCHUP_WINDOW_MS / 3600000 +
+            'h catch-up window and never before rule.createdAt; only the latest due occurrence fires once and occurrences already recorded as successful are skipped. Manual dispatch evaluates all enabled rules whose conditions match. For each matching rule the runner executes the real action: health-check / health-commit and report / scheduled-reminder results from the deterministic health engine, signed notify-webhook HTTPS POSTs (x-cms-signature-256 using the CMS_WEBHOOK_SECRET repository secret), or release-notes from GitHub releases. It commits run history and rule lastRunAt updates to ' +
             CMS_PATHS.automationRuns +
-            '. This browser console never sends webhook requests, never writes run records and never fakes execution.',
+            ' when a token allows it; pull_request runs skip the history commit because PR tokens may be read-only. This browser console never sends webhook requests, never writes run records and never fakes execution.',
         }),
         el('div', { class: 'ad-studio-row' }, dispatchBtn, actionsLink),
         workflowStatus,
@@ -1690,7 +1704,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       [
         el('p', {
           text:
-            'Local dry run only: runs the real deterministic health checks against the cached repository snapshot, maps broken-link → broken-links like the runner, and calls evaluateRule for each selected rule. Nothing is executed, no webhook is sent and no run history is written.',
+            'Local dry run only: runs the real deterministic health checks against the cached repository snapshot, maps broken-link → broken-links like the runner, and calls evaluateRule for each selected rule. The preview does not check per-rule cron due occurrences or persisted run-history duplicate suppression; the runner applies those when trigger=schedule. Nothing is executed, no webhook is sent and no run history is written.',
         }),
         el(
           'div',
@@ -1701,7 +1715,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           field(
             'Context event',
             eventInput,
-            'Compared case-insensitively with rule event conditions. In Actions this is GITHUB_EVENT_NAME (for example schedule or workflow_dispatch).'
+            'Compared case-insensitively with rule event conditions. In Actions this is the derived event label: schedule or workflow_dispatch, push, a pull_request action (e.g. opened), or a workflow_run conclusion (e.g. failure).'
           )
         ),
         el('div', { class: 'ad-studio-row' }, evaluateBtn),
@@ -1747,7 +1761,11 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const scheduleField = field(
       'Schedule (UTC cron)',
       scheduleInput,
-      'Five-field cron in UTC: minute hour day-of-month month day-of-week (GitHub Actions style).'
+      'Five-field cron in UTC: minute hour day-of-month month day-of-week (GitHub Actions style). GitHub Actions polls every ' +
+        AUTOMATION_POLL_INTERVAL_MINUTES +
+        ' minutes, so a schedule rule runs at the next poll (not the exact cron minute) and missed occurrences older than ' +
+        AUTOMATION_CATCHUP_WINDOW_MS / 3600000 +
+        'h are skipped.'
     );
     scheduleField.append(scheduleNext);
 
@@ -1810,7 +1828,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const webhookUrlField = field(
       'Webhook URL',
       webhookUrlInput,
-      'Required for notify-webhook. Absolute https URL; embedded credentials and token-like query parameters are rejected by validation.'
+      'Required for notify-webhook. Absolute https URL; embedded credentials, token-like query parameters and private/loopback/reserved destinations are rejected. The runner resolves DNS immediately before sending, refuses redirects, and only sends to public addresses (pin exact hosts with the optional CMS_WEBHOOK_ALLOWED_HOSTS repository variable).'
     );
     const secretRefInput = textInput({
       value: draft.secretRef,
@@ -1823,7 +1841,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const secretRefField = field(
       'Secret reference · config.secretRef (optional)',
       secretRefInput,
-      'Environment variable / repository secret name only (uppercase letters, digits, underscores). Never paste a secret value: the runner signs outgoing webhooks with the CMS_WEBHOOK_SECRET repository secret and only this reference name is stored in the rule.'
+      'Secret name in the CMS_WEBHOOK_SECRET namespace only (CMS_WEBHOOK_SECRET or CMS_WEBHOOK_SECRET_<NAME>, uppercase letters, digits, underscores). Never paste a secret value: the runner signs outgoing webhooks with this referenced secret, falling back to the CMS_WEBHOOK_SECRET repository secret, and only this reference name is stored in the rule.'
     );
     const messageInput = textArea({
       value: draft.message,
@@ -1860,7 +1878,13 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       }
       const next = nextCronOccurrence(expr, new Date());
       scheduleNext.textContent = next
-        ? 'Next run (UTC): ' + formatUtc(next.toISOString()) + ' · local: ' + formatDate(next.toISOString())
+        ? 'Next cron occurrence (UTC): ' +
+          formatUtc(next.toISOString()) +
+          ' · local: ' +
+          formatDate(next.toISOString()) +
+          ' · checked by the ~' +
+          AUTOMATION_POLL_INTERVAL_MINUTES +
+          '-minute poll (may run later)'
         : 'Valid cron, but no occurrence falls within the next 366 days.';
     }
 
@@ -2250,7 +2274,9 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
             CMS_PATHS.automation +
             ' are evaluated only when the GitHub Actions workflow ' +
             AUTOMATION_WORKFLOW_PATH +
-            ' runs. Saving, toggling, duplicating or deleting a rule commits the file and never executes it.',
+            ' runs: every ' +
+            AUTOMATION_POLL_INTERVAL_MINUTES +
+            ' minutes for due schedule-rule cron occurrences, plus push, pull_request, completed CI workflow_run and manual dispatch. Saving, toggling, duplicating or deleting a rule commits the file and never executes it.',
         }),
         el('div', { class: 'ad-studio-toolbar' }, searchInput, triggerFilter, actionFilter, enabledFilter, filterCount),
         listHost,
@@ -2302,6 +2328,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         { class: 'ad-studio-list-meta' },
         el('span', { text: 'ruleId: ' + run.ruleId }),
         el('span', { text: 'at: ' + formatDate(run.at) }),
+        run.occurrence ? el('span', { text: 'occurrence: ' + formatUtc(run.occurrence) }) : null,
         el('span', { text: 'durationMs: ' + (typeof run.durationMs === 'number' ? run.durationMs + ' ms' : '—') }),
         run.startedAt ? el('span', { text: 'startedAt: ' + formatDate(run.startedAt) }) : null,
         el('span', { text: 'run id: ' + run.id })
@@ -2358,7 +2385,9 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           'No workflow runs yet',
           'GitHub returned no runs for ' +
             AUTOMATION_WORKFLOW_PATH +
-            '. The workflow runs on its daily schedule and when dispatched from Rules & execution.',
+            '. The workflow polls every ' +
+            AUTOMATION_POLL_INTERVAL_MINUTES +
+            ' minutes for due schedule-rule occurrences and also runs on push, pull_request, completed CI workflow_run and manual dispatch from Rules & execution.',
           [],
           'automation-workflow-runs-empty'
         )
@@ -2494,7 +2523,9 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
               AUTOMATION_WORKFLOW_PATH +
               ' (scripts/cms-automation-runner.mjs), which commits each executed rule to ' +
               CMS_PATHS.automationRuns +
-              '. Dispatch the workflow from Rules & execution or wait for its daily schedule, then refresh.',
+              '. Dispatch the workflow from Rules & execution, wait for the ' +
+              AUTOMATION_POLL_INTERVAL_MINUTES +
+              '-minute poll or the next push/pull_request/CI workflow_run event, then refresh.',
             [],
             'automation-run-empty'
           )
@@ -2745,7 +2776,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         text:
           'notify-webhook rules are delivered only by scripts/cms-automation-runner.mjs inside ' +
           AUTOMATION_WORKFLOW_PATH +
-          ': the runner sends an HTTPS POST with a JSON body ({ event: "cms.automation", rule, trigger, repository, branch, generatedAt, summary, findings }) and signs the raw body with HMAC-SHA256 using the CMS_WEBHOOK_SECRET repository secret in the x-cms-signature-256 header (sha256=<hex>). config.secretRef only records the name of an environment variable or secret and is never a secret value; URL credentials and credential-looking config keys are rejected before a rule can be saved.',
+          ': the runner sends an HTTPS POST with a JSON body ({ event: "cms.automation", rule, trigger, repository, branch, generatedAt, summary, findings }) and signs the raw body with HMAC-SHA256 using the referenced secret (CMS_WEBHOOK_SECRET namespace only) in the x-cms-signature-256 header (sha256=<hex>). Before sending, the runner requires a public https destination (private/loopback/link-local/reserved addresses and internal hostnames are refused after DNS resolution) and refuses HTTP redirects; set the optional CMS_WEBHOOK_ALLOWED_HOSTS repository variable to an exact comma-separated host allowlist. config.secretRef only records the name of an environment variable or secret and is never a secret value; URL credentials and credential-looking config keys are rejected before a rule can be saved.',
       }),
       el(
         'p',

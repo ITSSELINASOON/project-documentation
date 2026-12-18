@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ANALYTICS_ALLOWED_ORIGINS_META,
+  ANALYTICS_DEFAULT_ORIGINS,
+  ANALYTICS_ORIGINS_ENV,
+  MAX_ANALYTICS_EXTRA_ORIGINS,
+  buildAnalyticsAllowedOrigins,
+  buildAnalyticsConnectSrc,
   buildContentPerformance,
   emptyAnalyticsSnapshot,
   fetchAnalytics,
+  normalizeAnalyticsOrigin,
+  parseAnalyticsOrigins,
   resolveDateRange,
   sanitizeAnalyticsMessage,
+  validateAnalyticsEndpoint,
 } from '../src/lib/cms/analytics.ts';
 import type {
   AnalyticsConfig,
@@ -20,6 +29,8 @@ interface FetchCall {
   method: string;
   headers: Record<string, string>;
   body: string | null;
+  redirect: RequestRedirect | undefined;
+  credentials: RequestCredentials | undefined;
 }
 
 function fakeFetch(
@@ -36,6 +47,8 @@ function fakeFetch(
       method: init?.method ?? 'GET',
       headers,
       body: typeof init?.body === 'string' ? init.body : null,
+      redirect: init?.redirect,
+      credentials: init?.credentials,
     };
     calls.push(call);
     const result = await handler(call, calls.length - 1);
@@ -173,10 +186,38 @@ test('unconfigured analytics never calls fetch and returns empty, honest snapsho
       provider: 'plausible',
     },
     {
-      name: 'non-http endpoint',
+      name: 'non-https endpoint',
       config: { provider: 'ga4', siteId: '123', endpoint: 'ftp://proxy.example.com' },
       credentials: { token: 'secret' },
-      message: /must start with http:\/\/ or https:\/\//,
+      message: /must use https:\/\//,
+      provider: 'ga4',
+    },
+    {
+      name: 'plain http endpoint',
+      config: { provider: 'umami', siteId: 'site-123', endpoint: 'http://umami.example.com' },
+      credentials: { token: 'secret' },
+      message: /must use https:\/\//,
+      provider: 'umami',
+    },
+    {
+      name: 'protocol-relative proxy path',
+      config: { provider: 'umami', siteId: 'site-123', endpoint: '//evil.example.com/analytics' },
+      credentials: { token: 'secret' },
+      message: /single \/ \(not \/\/\)/,
+      provider: 'umami',
+    },
+    {
+      name: 'relative proxy path with query',
+      config: { provider: 'umami', siteId: 'site-123', endpoint: '/analytics/umami?token=x' },
+      credentials: { token: 'secret' },
+      message: /without a query string or fragment/,
+      provider: 'umami',
+    },
+    {
+      name: 'endpoint with wildcard',
+      config: { provider: 'ga4', siteId: '123', endpoint: 'https://*.example.com' },
+      credentials: { token: 'secret' },
+      message: /must not contain wildcards/,
       provider: 'ga4',
     },
   ];
@@ -218,7 +259,7 @@ test('unconfigured analytics never calls fetch and returns empty, honest snapsho
   const snapshot = await fetchAnalytics(
     { provider: 'plausible', siteId: '', endpoint: 'https://ignored.example.com' },
     { token: 'secret', siteId: 'fallback.example.com' },
-    { ...RANGE, fetchImpl, endpoint: 'https://override.example.com/' }
+    { ...RANGE, fetchImpl, endpoint: 'https://override.example.com/', allowedOrigins: ['https://override.example.com'] }
   );
   assert.equal(snapshot.status, 'ok');
   assert.equal(calls.length, 6);
@@ -318,6 +359,7 @@ test('Plausible adapter calls the documented aggregate, breakdown and timeseries
   assert.ok(calls.every((call) => call.headers.Authorization === 'Bearer ' + token));
   assert.ok(calls.every((call) => call.headers.Accept === 'application/json'));
   assert.ok(calls.every((call) => call.body === null));
+  assert.ok(calls.every((call) => call.redirect === 'error'));
 
   const byPath = (suffix: string): FetchCall[] => calls.filter((call) => new URL(call.url).pathname === '/api/v2/stats/' + suffix);
   assert.equal(byPath('aggregate').length, 1);
@@ -400,7 +442,7 @@ test('Plausible adapter leaves missing metrics undefined and supports query-styl
   const snapshot = await fetchAnalytics(
     { provider: 'plausible', siteId: 'example.com', endpoint: 'https://plausible-proxy.example.com/analytics/' },
     { token: 't' },
-    { ...RANGE, fetchImpl }
+    { ...RANGE, fetchImpl, allowedOrigins: ['https://plausible-proxy.example.com'] }
   );
   assert.equal(snapshot.status, 'ok');
   assert.ok(calls.every((call) => call.url.startsWith('https://plausible-proxy.example.com/analytics/api/v2/stats/')));
@@ -464,7 +506,7 @@ test('Umami adapter calls stats and metrics routes with millisecond timestamps a
   const snapshot = await fetchAnalytics(
     { provider: 'umami', siteId: 'site-123', endpoint: 'https://umami.example.com/' },
     { token },
-    { ...RANGE, fetchImpl }
+    { ...RANGE, fetchImpl, allowedOrigins: ['https://umami.example.com'] }
   );
 
   assert.equal(calls.length, 5);
@@ -532,7 +574,7 @@ test('Umami adapter accepts legacy { value } stats wrappers, leaves missing fiel
   const snapshot = await fetchAnalytics(
     { provider: 'umami', siteId: 'site-legacy', endpoint: 'https://umami.example.com' },
     { token: 't' },
-    { ...RANGE, fetchImpl: legacy.fetchImpl }
+    { ...RANGE, fetchImpl: legacy.fetchImpl, allowedOrigins: ['https://umami.example.com'] }
   );
   assert.equal(snapshot.status, 'ok');
   assert.equal(snapshot.pageviews, 12);
@@ -546,7 +588,7 @@ test('Umami adapter accepts legacy { value } stats wrappers, leaves missing fiel
   const emptySnapshot = await fetchAnalytics(
     { provider: 'umami', siteId: 'site-123', endpoint: 'https://umami.example.com' },
     { token: 't' },
-    { ...RANGE, fetchImpl: empty.fetchImpl }
+    { ...RANGE, fetchImpl: empty.fetchImpl, allowedOrigins: ['https://umami.example.com'] }
   );
   assert.equal(emptySnapshot.status, 'ok');
   assert.equal(emptySnapshot.pageviews, 6);
@@ -612,6 +654,7 @@ test('GA4 adapter posts three runReport requests to the Data API and maps totals
     assert.equal(call.headers.Authorization, 'Bearer ' + token);
     assert.equal(call.headers.Accept, 'application/json');
     assert.equal(call.headers['Content-Type'], 'application/json');
+    assert.equal(call.redirect, 'error');
   }
   const bodies = calls.map((call) => JSON.parse(call.body ?? '{}') as Record<string, unknown>);
   const totalsBody = bodies.find((body) => body.dimensions === undefined)!;
@@ -660,7 +703,7 @@ test('GA4 adapter supports a configured proxy endpoint, and leaves absent rows u
   const empty = await fetchAnalytics(
     { provider: 'ga4', siteId: '123456', endpoint: 'https://proxy.example.com/ga4/' },
     { token: 'proxy-token' },
-    { ...RANGE, fetchImpl }
+    { ...RANGE, fetchImpl, allowedOrigins: ['https://proxy.example.com'] }
   );
   assert.equal(empty.status, 'ok');
   assert.equal(calls.length, 3);
@@ -682,7 +725,7 @@ test('GA4 adapter supports a configured proxy endpoint, and leaves absent rows u
   await fetchAnalytics(
     { provider: 'ga4', siteId: '987' },
     { token: 't', endpoint: 'https://proxy2.example.com/report' },
-    { ...RANGE, fetchImpl: prefixed.fetchImpl }
+    { ...RANGE, fetchImpl: prefixed.fetchImpl, allowedOrigins: ['https://proxy2.example.com'] }
   );
   assert.equal(prefixed.calls[0].url, 'https://proxy2.example.com/report?property=987');
 });
@@ -707,7 +750,7 @@ test('401 and 403 responses become sanitized permission snapshots and other HTTP
 
   // 403 on Umami → permission with access wording.
   const u403 = fakeFetch(() => deny(403, 'Forbidden'));
-  const umami403 = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: u403.fetchImpl });
+  const umami403 = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: u403.fetchImpl, allowedOrigins: ['https://umami.example.com'] });
   assert.equal(umami403.status, 'permission');
   assert.equal(umami403.configured, true);
   assert.match(umami403.message, /Umami denied access \(HTTP 403\)/);
@@ -738,7 +781,7 @@ test('401 and 403 responses become sanitized permission snapshots and other HTTP
 
   // Invalid JSON → error.
   const badJson = fakeFetch(() => new Response('<html>not json</html>', { status: 200 }));
-  const jsonError = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: badJson.fetchImpl });
+  const jsonError = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: badJson.fetchImpl, allowedOrigins: ['https://umami.example.com'] });
   assert.equal(jsonError.status, 'error');
   assert.match(jsonError.message, /Umami returned a response that was not valid JSON/);
   assert.ok(!JSON.stringify(jsonError).includes(token));
@@ -773,7 +816,7 @@ test('network failures are caught, sanitized and never leak credentials', async 
   const throwing = fakeFetch(() => {
     throw new Error('connect ECONNREFUSED while sending Bearer ' + token + ' (encoded ' + encodeURIComponent(token) + ')');
   });
-  const snapshot = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: throwing.fetchImpl });
+  const snapshot = await fetchAnalytics({ provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' }, { token }, { ...RANGE, fetchImpl: throwing.fetchImpl, allowedOrigins: ['https://umami.example.com'] });
   assert.equal(snapshot.status, 'error');
   assert.equal(snapshot.configured, true);
   assert.match(snapshot.message, /^Could not reach Umami: /);
@@ -820,6 +863,229 @@ test('invalid date ranges fail with status error and never call fetch', async ()
     assert.deepEqual(snapshot.topPages, []);
   }
   assert.equal(calls.length, 0);
+});
+
+/* -------------------------------------------------- CSP & trusted origins */
+
+test('CSP connect-src helper emits exact default origins and validated deduped extras', () => {
+  assert.equal(ANALYTICS_ORIGINS_ENV, 'CMS_ANALYTICS_ORIGINS');
+  assert.equal(ANALYTICS_ALLOWED_ORIGINS_META, 'cms-analytics-allowed-origins');
+  assert.deepEqual([...ANALYTICS_DEFAULT_ORIGINS], ['https://plausible.io', 'https://analyticsdata.googleapis.com']);
+  assert.deepEqual(buildAnalyticsAllowedOrigins(), ['https://plausible.io', 'https://analyticsdata.googleapis.com']);
+  const defaultSrc = "'self' https://api.github.com https://plausible.io https://analyticsdata.googleapis.com";
+  assert.equal(buildAnalyticsConnectSrc(), defaultSrc);
+  assert.equal(buildAnalyticsConnectSrc('   '), defaultSrc);
+  assert.equal(buildAnalyticsConnectSrc(null), defaultSrc);
+  assert.ok(!buildAnalyticsConnectSrc().includes('*'));
+
+  // Extra origins normalize (case, default port, trailing slash, dedupe); invalid entries are excluded.
+  const raw =
+    'https://umami.example.com, https://UMAMI.example.com:443/ https://plausible.io ' +
+    'https://proxy.example.com:8443/ https://*.example.com http://plain.example.com ' +
+    'https://user:pw@creds.example.com https://path.example.com/api https://q.example.com?x=1 ' +
+    'https://h.example.com#x ftp://ftp.example.com /relative/path';
+  const parsed = parseAnalyticsOrigins(raw);
+  assert.deepEqual(parsed.origins, ['https://umami.example.com', 'https://plausible.io', 'https://proxy.example.com:8443']);
+  assert.equal(parsed.rejected.length, 8);
+  assert.equal(
+    buildAnalyticsConnectSrc(raw),
+    defaultSrc + ' https://umami.example.com https://proxy.example.com:8443'
+  );
+  const allowed = buildAnalyticsAllowedOrigins(raw);
+  assert.deepEqual(allowed, [
+    'https://plausible.io',
+    'https://analyticsdata.googleapis.com',
+    'https://umami.example.com',
+    'https://proxy.example.com:8443',
+  ]);
+  // api.github.com is already in connect-src; an operator extra must not duplicate it.
+  assert.equal(
+    buildAnalyticsConnectSrc('https://api.github.com'),
+    defaultSrc
+  );
+
+  // Origin normalization is strict: no path, query, fragment, credentials, wildcard or plain http.
+  const okOrigin = normalizeAnalyticsOrigin('https://Example.com:443/');
+  assert.ok(okOrigin.ok && okOrigin.value === 'https://example.com');
+  for (const bad of [
+    '',
+    'http://example.com',
+    'https://*.example.com',
+    'https://user:pass@example.com',
+    'https://example.com/path',
+    'https://example.com?x=1',
+    'https://example.com#frag',
+    'https://example.com\\path',
+    'ftp://example.com',
+    'not a url',
+  ]) {
+    assert.equal(normalizeAnalyticsOrigin(bad).ok, false, bad);
+  }
+
+  // Bound the number of extra origins: at most MAX_ANALYTICS_EXTRA_ORIGINS are accepted.
+  const many = Array.from({ length: MAX_ANALYTICS_EXTRA_ORIGINS + 4 }, (_, index) => 'https://u' + index + '.example.com').join(',');
+  const bounded = parseAnalyticsOrigins(many);
+  assert.equal(bounded.origins.length, MAX_ANALYTICS_EXTRA_ORIGINS);
+  assert.equal(bounded.rejected.length, 4);
+  assert.equal(buildAnalyticsAllowedOrigins(many).length, ANALYTICS_DEFAULT_ORIGINS.length + MAX_ANALYTICS_EXTRA_ORIGINS);
+});
+
+test('validateAnalyticsEndpoint allows provider defaults, trusted HTTPS origins and same-origin proxy paths only', () => {
+  const plausible = validateAnalyticsEndpoint('https://plausible.io');
+  assert.ok(plausible.ok && plausible.value === 'https://plausible.io' && plausible.origin === 'https://plausible.io' && !plausible.relative);
+  const ga4 = validateAnalyticsEndpoint('https://analyticsdata.googleapis.com/v1beta/');
+  assert.ok(ga4.ok && ga4.value === 'https://analyticsdata.googleapis.com/v1beta');
+
+  // Custom absolute origins are rejected unless explicitly allowlisted.
+  const untrusted = validateAnalyticsEndpoint('https://umami.example.com');
+  assert.equal(untrusted.ok, false);
+  if (!untrusted.ok) {
+    assert.equal(untrusted.code, 'untrusted');
+    assert.match(untrusted.error, /not trusted/);
+    assert.match(untrusted.error, /CMS_ANALYTICS_ORIGINS/);
+  }
+  const allowed = validateAnalyticsEndpoint('https://umami.example.com/', { allowedOrigins: ['https://umami.example.com'] });
+  assert.ok(allowed.ok && allowed.value === 'https://umami.example.com' && allowed.origin === 'https://umami.example.com');
+  // Invalid allowlist entries never grant trust.
+  const invalidAllowlist = validateAnalyticsEndpoint('https://evil.example.com', {
+    allowedOrigins: ['https://*.example.com', 'http://evil.example.com', 'https://evil.example.com/path'],
+  });
+  assert.equal(invalidAllowlist.ok, false);
+  if (!invalidAllowlist.ok) assert.equal(invalidAllowlist.code, 'untrusted');
+
+  // Plain HTTP is rejected even if its origin is allowlisted.
+  const http = validateAnalyticsEndpoint('http://umami.example.com', { allowedOrigins: ['https://umami.example.com'] });
+  assert.equal(http.ok, false);
+  if (!http.ok) assert.equal(http.code, 'invalid');
+
+  // Root-relative same-origin proxy paths are allowed without an allowlist (covered by CSP 'self').
+  for (const [raw, expected] of [
+    ['/analytics/umami', '/analytics/umami'],
+    ['/analytics/umami/', '/analytics/umami'],
+    ['/analytics/ga4?x', ''],
+  ] as Array<[string, string]>) {
+    const checked = validateAnalyticsEndpoint(raw);
+    if (expected) {
+      assert.ok(checked.ok, raw);
+      if (checked.ok) {
+        assert.equal(checked.value, expected);
+        assert.equal(checked.origin, null);
+        assert.equal(checked.relative, true);
+      }
+    } else {
+      assert.equal(checked.ok, false, raw);
+    }
+  }
+  for (const bad of ['//evil.example.com/analytics', '/analytics/../secret', '/', '/\\evil', '/analytics with space']) {
+    assert.equal(validateAnalyticsEndpoint(bad).ok, false, bad);
+  }
+});
+
+test('fetchAnalytics rejects untrusted or plain-http custom endpoints before fetch or token send, and sends only to trusted origins with redirect error', async () => {
+  const secret = 'never-send-this-token-xyz';
+  const blockedFetch = () =>
+    fakeFetch(() => {
+      throw new Error('fetch must not be called for an untrusted endpoint');
+    });
+
+  // Custom Umami origin without allowlist → rejected before any fetch.
+  const noAllowlist = blockedFetch();
+  const blocked = await fetchAnalytics(
+    { provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' },
+    { token: secret },
+    { ...RANGE, fetchImpl: noAllowlist.fetchImpl }
+  );
+  assert.equal(noAllowlist.calls.length, 0);
+  assert.equal(blocked.status, 'error');
+  assert.equal(blocked.configured, true);
+  assert.match(blocked.message, /not trusted/);
+  assert.match(blocked.message, /CMS_ANALYTICS_ORIGINS/);
+  assert.ok(!JSON.stringify(blocked).includes(secret));
+  assert.deepEqual(blocked.topPages, []);
+
+  // Allowlist for a different origin, or wildcard entries, still blocks.
+  const wrongAllowlist = blockedFetch();
+  const wrong = await fetchAnalytics(
+    { provider: 'umami', siteId: 'site-1', endpoint: 'https://evil.example.com' },
+    { token: secret },
+    { ...RANGE, fetchImpl: wrongAllowlist.fetchImpl, allowedOrigins: ['https://umami.example.com', 'https://*.example.com'] }
+  );
+  assert.equal(wrongAllowlist.calls.length, 0);
+  assert.equal(wrong.status, 'error');
+  assert.ok(!JSON.stringify(wrong).includes(secret));
+
+  // Custom GA4 proxy on HTTPS requires the allowlist too.
+  const ga4Blocked = blockedFetch();
+  const ga4BlockedSnap = await fetchAnalytics(
+    { provider: 'ga4', siteId: '123', endpoint: 'https://proxy.example.com/ga4/' },
+    { token: secret },
+    { ...RANGE, fetchImpl: ga4Blocked.fetchImpl }
+  );
+  assert.equal(ga4Blocked.calls.length, 0);
+  assert.equal(ga4BlockedSnap.status, 'error');
+  assert.ok(!JSON.stringify(ga4BlockedSnap).includes(secret));
+
+  // Plain HTTP custom endpoint is rejected even when the HTTPS counterpart is allowlisted.
+  const httpFetch = blockedFetch();
+  const httpSnap = await fetchAnalytics(
+    { provider: 'umami', siteId: 'site-1', endpoint: 'http://umami.example.com' },
+    { token: secret },
+    { ...RANGE, fetchImpl: httpFetch.fetchImpl, allowedOrigins: ['https://umami.example.com'] }
+  );
+  assert.equal(httpFetch.calls.length, 0);
+  assert.equal(httpSnap.status, 'unconfigured');
+  assert.match(httpSnap.message, /must use https:\/\//);
+  assert.ok(!JSON.stringify(httpSnap).includes(secret));
+
+  // Allowlisted custom Umami origin succeeds; every call has redirect:'error' and the token.
+  const allowedToken = 'allowed-umami-token';
+  const allowed = fakeFetch((call) => {
+    if (call.url.includes('/stats?')) return { pageviews: 9, visitors: 4 };
+    return [];
+  });
+  const allowedSnap = await fetchAnalytics(
+    { provider: 'umami', siteId: 'site-1', endpoint: 'https://umami.example.com' },
+    { token: allowedToken },
+    { ...RANGE, fetchImpl: allowed.fetchImpl, allowedOrigins: ['https://umami.example.com'] }
+  );
+  assert.equal(allowedSnap.status, 'ok');
+  assert.equal(allowedSnap.pageviews, 9);
+  assert.equal(allowed.calls.length, 5);
+  assert.ok(allowed.calls.every((call) => call.url.startsWith('https://umami.example.com/api/websites/site-1/')));
+  assert.ok(allowed.calls.every((call) => call.headers.Authorization === 'Bearer ' + allowedToken));
+  assert.ok(allowed.calls.every((call) => call.redirect === 'error'));
+
+  // Allowlisted custom GA4 proxy succeeds and posts to {endpoint}?property=...
+  const ga4Token = 'allowed-ga4-proxy-token';
+  const ga4Allowed = fakeFetch(() => ({ rows: [] }));
+  const ga4Snap = await fetchAnalytics(
+    { provider: 'ga4', siteId: '123', endpoint: 'https://proxy.example.com/ga4/' },
+    { token: ga4Token },
+    { ...RANGE, fetchImpl: ga4Allowed.fetchImpl, allowedOrigins: ['https://proxy.example.com'] }
+  );
+  assert.equal(ga4Snap.status, 'ok');
+  assert.equal(ga4Allowed.calls.length, 3);
+  assert.ok(ga4Allowed.calls.every((call) => call.url === 'https://proxy.example.com/ga4?property=123'));
+  assert.ok(ga4Allowed.calls.every((call) => call.headers.Authorization === 'Bearer ' + ga4Token));
+  assert.ok(ga4Allowed.calls.every((call) => call.redirect === 'error'));
+
+  // Root-relative same-origin proxy path works without an allowlist and never hits another origin.
+  const relativeToken = 'relative-proxy-token';
+  const relative = fakeFetch((call) => {
+    if (call.url.includes('/stats?')) return { pageviews: 5 };
+    return [];
+  });
+  const relativeSnap = await fetchAnalytics(
+    { provider: 'umami', siteId: 'site-1', endpoint: '/analytics/umami' },
+    { token: relativeToken },
+    { ...RANGE, fetchImpl: relative.fetchImpl }
+  );
+  assert.equal(relativeSnap.status, 'ok');
+  assert.equal(relativeSnap.pageviews, 5);
+  assert.equal(relative.calls.length, 5);
+  assert.ok(relative.calls.every((call) => call.url.startsWith('/analytics/umami/api/websites/site-1/')));
+  assert.ok(relative.calls.every((call) => call.headers.Authorization === 'Bearer ' + relativeToken));
+  assert.ok(relative.calls.every((call) => call.redirect === 'error'));
 });
 
 /* --------------------------------------------------- content performance join */

@@ -1,8 +1,30 @@
 name: CMS automation
 
+# Polling precision: GitHub Actions runs this workflow every 15 minutes
+# (*/15 * * * * UTC). Per-rule cron expressions are evaluated in UTC by
+# scripts/cms-automation-runner.mjs at that polling precision (GitHub Actions
+# may delay scheduled runs further); exact-minute execution is not guaranteed.
+# Only the latest due occurrence within the runner's bounded 24h catch-up
+# window fires once; successful occurrences are deduplicated in
+# .docs-cms/automation-runs.json. Missed older occurrences are skipped.
 on:
   schedule:
-    - cron: '17 6 * * *'
+    - cron: '*/15 * * * *'
+  push:
+    branches: [main]
+    paths-ignore:
+      # Automation/maintenance commits only touch .docs-cms/**; ignoring them
+      # prevents self-trigger loops.
+      - '.docs-cms/**'
+  pull_request:
+    branches: [main]
+  workflow_run:
+    # Only CI. Never listen to "CMS automation", "Deploy site" or
+    # "Scheduled publish": those can be triggered by automation commits and
+    # would form a loop. The runner also ignores workflow_run events for
+    # "CMS automation" itself as a defence in depth.
+    workflows: [CI]
+    types: [completed]
   workflow_dispatch:
     inputs:
       trigger:
@@ -13,6 +35,9 @@ on:
           - schedule
         default: manual
 
+# Least privilege: contents: write is needed only for guarded run-history and
+# lastRunAt commits; no other scopes are requested. Pull request events skip
+# the history commit in the runner because PR tokens may be read-only.
 permissions:
   contents: write
 
@@ -22,6 +47,9 @@ concurrency:
 
 jobs:
   run:
+    # Recursion guards: ignore pushes made by the Actions bot (automation
+    # commits also hit paths-ignore above).
+    if: github.event_name != 'push' || github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -43,5 +71,9 @@ jobs:
         run: node scripts/cms-automation-runner.mjs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CMS_AUTOMATION_TRIGGER: ${{ inputs.trigger || 'schedule' }}
+          # Empty on non-dispatch events; the runner otherwise derives the
+          # trigger from GITHUB_EVENT_NAME and the event payload.
+          CMS_AUTOMATION_TRIGGER: ${{ inputs.trigger }}
           CMS_WEBHOOK_SECRET: ${{ secrets.CMS_WEBHOOK_SECRET }}
+          # Optional exact comma-separated host allowlist for webhook destinations.
+          CMS_WEBHOOK_ALLOWED_HOSTS: ${{ vars.CMS_WEBHOOK_ALLOWED_HOSTS }}

@@ -12,10 +12,13 @@
  * Safety rules:
  * - archives are validated (paths, duplicates, symlinks, encryption, entry
  *   count/size/ratio limits) before any entry is extracted;
- * - imports and restores only ever plan creates (expected blob SHA null) and
- *   never overwrite existing paths: collisions are reported and skipped.
+ * - imports and restored pages/assets only ever plan creates (expected blob
+ *   SHA null); restore merges CMS JSON and projects.json without replacing
+ *   existing entries, using the pinned existing blob SHA for updates and
+ *   skipping/reporting collisions.
  */
 import { parseDocument, stringify } from 'yaml';
+import { CMS_PATHS } from './models.ts';
 import type {
   BlocksData,
   CmsSnippet,
@@ -32,12 +35,15 @@ import {
   customTemplatesOnly,
   isRecord,
   validateBlocksData,
+  validateFolderMetadataPath,
   validateFoldersData,
   validateSnippetsData,
   validateTemplatesData,
 } from './content.ts';
+import { normalizeRedirectSource, validateRedirectRules, validateRedirectsData } from './redirects.ts';
 import { joinPage, parseFrontmatter, splitPage } from '../editor/frontmatter.ts';
 import { validateProjectSlug } from '../console/page-paths.ts';
+import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, hexColor } from '../project-meta.ts';
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8');
@@ -1790,6 +1796,15 @@ export interface BackupCounts {
   redirects: number;
 }
 
+/** Optional project registration metadata stored in the manifest for restore. */
+export interface BackupProject {
+  name: string;
+  description?: string;
+  accent?: string;
+  accentLight?: string;
+  order?: number;
+}
+
 export interface BackupManifest {
   format: typeof BACKUP_FORMAT;
   version: typeof BACKUP_VERSION;
@@ -1797,6 +1812,8 @@ export interface BackupManifest {
   exportedAt: string;
   projectSlug: string;
   contentRoot: string;
+  /** Optional; older archives omit it and restore derives safe defaults from projectSlug. */
+  project?: BackupProject;
   counts: BackupCounts;
   files: BackupFileEntry[];
 }
@@ -1809,6 +1826,8 @@ export interface BackupImage {
 
 export interface ExportInput {
   projectSlug: string;
+  /** Optional registration metadata written to the manifest for complete restore. */
+  project?: BackupProject;
   pages: ReadonlyArray<{ path: string; text: string }>;
   /** Repository content root. Defaults to `src/content/docs`. */
   contentRoot?: string;
@@ -1848,6 +1867,49 @@ function safeFileSlug(value: string): string {
   return cleaned || 'documents';
 }
 
+/** Validate optional project metadata; returns a clean copy or null after pushing errors. */
+function parseBackupProject(raw: unknown, label: string, errors: string[]): BackupProject | null {
+  if (!isRecord(raw)) {
+    errors.push(label + ' must be an object.');
+    return null;
+  }
+  const before = errors.length;
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!name) errors.push(label + '.name must be non-empty text.');
+  else if (name.length > 120) errors.push(label + '.name must be 120 characters or fewer.');
+  let description: string | undefined;
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string') errors.push(label + '.description must be text.');
+    else description = raw.description;
+  }
+  let accent: string | undefined;
+  if (raw.accent !== undefined) {
+    accent = hexColor(raw.accent);
+    if (!accent) errors.push(label + '.accent must be a six-digit hex colour such as #a8c0e8.');
+  }
+  let accentLight: string | undefined;
+  if (raw.accentLight !== undefined) {
+    accentLight = hexColor(raw.accentLight);
+    if (!accentLight) errors.push(label + '.accentLight must be a six-digit hex colour such as #3f5f8a.');
+  }
+  let order: number | undefined;
+  if (raw.order !== undefined) {
+    if (typeof raw.order !== 'number' || !Number.isInteger(raw.order) || raw.order < 0 || raw.order > 9999) {
+      errors.push(label + '.order must be a whole number between 0 and 9999.');
+    } else {
+      order = raw.order;
+    }
+  }
+  if (errors.length > before) return null;
+  return {
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(accent !== undefined ? { accent } : {}),
+    ...(accentLight !== undefined ? { accentLight } : {}),
+    ...(order !== undefined ? { order } : {}),
+  };
+}
+
 function projectRelativeAssetRel(path: string, contentRoot: string, projectSlug: string): string {
   const normalised = normaliseRepoPath(path);
   const projectPrefix = contentRoot + '/' + projectSlug + '/';
@@ -1874,6 +1936,7 @@ function buildBackupFromDrafts(input: {
   drafts: BackupEntryDraft[];
   counts: BackupCounts;
   filenameBase: string;
+  project?: BackupProject;
 }): ExportResult {
   const manifest: BackupManifest = {
     format: BACKUP_FORMAT,
@@ -1882,6 +1945,7 @@ function buildBackupFromDrafts(input: {
     exportedAt: input.exportedAt,
     projectSlug: input.projectSlug,
     contentRoot: input.contentRoot,
+    ...(input.project ? { project: input.project } : {}),
     counts: input.counts,
     files: input.drafts.map((draft) => ({
       path: draft.path,
@@ -1913,6 +1977,9 @@ export function exportProjectArchive(input: ExportInput): ExportResult {
   const slugCheck = validateProjectSlug(input.projectSlug);
   if (!slugCheck.ok) throw new Error(slugCheck.error);
   const projectSlug = slugCheck.rel;
+  const projectErrors: string[] = [];
+  const project = input.project === undefined ? undefined : parseBackupProject(input.project, 'Export project', projectErrors);
+  if (projectErrors.length) throw new Error(projectErrors[0]);
   const contentRoot = normaliseRepoPath(input.contentRoot ?? 'src/content/docs');
   if (!contentRoot || contentRoot.startsWith('/') || contentRoot.split('/').some((part) => part === '' || part === '.' || part === '..')) {
     throw new Error('Export contentRoot must be a safe repository-relative folder.');
@@ -1995,6 +2062,7 @@ export function exportProjectArchive(input: ExportInput): ExportResult {
     projectSlug,
     contentRoot,
     exportedAt,
+    ...(project ? { project } : {}),
     drafts,
     counts: {
       pages: pages.length,
@@ -2111,6 +2179,11 @@ function parseManifest(raw: unknown, errors: string[]): BackupManifest | null {
   if (typeof raw.exportedAt !== 'string' || !raw.exportedAt.trim()) errors.push('Backup manifest is missing exportedAt.');
   if (typeof raw.projectSlug !== 'string') errors.push('Backup manifest is missing projectSlug.');
   if (typeof raw.contentRoot !== 'string') errors.push('Backup manifest is missing contentRoot.');
+  let project: BackupProject | undefined;
+  if (raw.project !== undefined) {
+    const parsedProject = parseBackupProject(raw.project, 'Backup manifest project', errors);
+    if (parsedProject) project = parsedProject;
+  }
   const counts: Record<string, number> = {};
   let countsOk = true;
   if (!isRecord(raw.counts)) {
@@ -2165,6 +2238,7 @@ function parseManifest(raw: unknown, errors: string[]): BackupManifest | null {
     exportedAt: raw.exportedAt as string,
     projectSlug: raw.projectSlug as string,
     contentRoot: raw.contentRoot as string,
+    ...(project ? { project } : {}),
     counts: counts as unknown as BackupCounts,
     files,
   };
@@ -2289,14 +2363,8 @@ function inspectBackup(bytes: Uint8Array, zipOptions?: ZipReadOptions): BackupIn
   }
   if (entries.has('cms/redirects.json')) {
     cms.present.redirects = true;
-    const parsed = parseJsonEntry(entries, 'cms/redirects.json', errors);
-    if (parsed !== undefined) {
-      if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.redirects)) {
-        errors.push('cms/redirects.json is invalid: expected a version 1 redirects file.');
-      } else {
-        cms.redirects = { version: 1, redirects: parsed.redirects as RedirectRule[] };
-      }
-    }
+    const parsed = readCmsEntry(entries, 'cms/redirects.json', 'redirects', validateRedirectsData, errors);
+    if (parsed) cms.redirects = parsed;
   }
   if (entries.has('cms/settings.json')) {
     cms.present.settings = true;
@@ -2361,6 +2429,15 @@ export interface RestoreCms {
   folders: FolderMetadata[];
   redirects: RedirectRule[];
   settings: unknown | null;
+  /** Which CMS files were present in the archive. */
+  present: {
+    templates: boolean;
+    snippets: boolean;
+    blocks: boolean;
+    folders: boolean;
+    redirects: boolean;
+    settings: boolean;
+  };
 }
 
 export interface RestorePlan {
@@ -2368,6 +2445,10 @@ export interface RestorePlan {
   errors: string[];
   warnings: string[];
   projectSlug: string;
+  /** Original project slug from the backup manifest (used for fallback registration name). */
+  originalProjectSlug: string;
+  /** Optional project registration metadata from the backup manifest. */
+  project: BackupProject | null;
   contentRoot: string;
   files: RestorePlannedFile[];
   cms: RestoreCms;
@@ -2387,7 +2468,15 @@ export interface RestorePlan {
 export function restoreBackupPlan(bytes: Uint8Array, options: RestoreOptions): RestorePlan {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const emptyCms: RestoreCms = { templates: [], snippets: [], blocks: [], folders: [], redirects: [], settings: null };
+  const emptyCms: RestoreCms = {
+    templates: [],
+    snippets: [],
+    blocks: [],
+    folders: [],
+    redirects: [],
+    settings: null,
+    present: { templates: false, snippets: false, blocks: false, folders: false, redirects: false, settings: false },
+  };
   const emptySummary = { pages: 0, assets: 0, collisions: 0, templates: 0, snippets: 0, blocks: 0, folders: 0, redirects: 0 };
   const contentRootRaw = normaliseRepoPath(options?.contentRoot ?? 'src/content/docs');
   const slugCheck = validateProjectSlug(options?.targetProjectSlug);
@@ -2397,6 +2486,8 @@ export function restoreBackupPlan(bytes: Uint8Array, options: RestoreOptions): R
     errors,
     warnings,
     projectSlug: targetSlug,
+    originalProjectSlug: '',
+    project: null,
     contentRoot: contentRootRaw,
     files: [],
     cms: emptyCms,
@@ -2472,6 +2563,7 @@ export function restoreBackupPlan(bytes: Uint8Array, options: RestoreOptions): R
     folders: [],
     redirects: inspection.cms.redirects.redirects.slice(),
     settings: inspection.cms.settings,
+    present: { ...inspection.cms.present },
   };
   for (const folder of inspection.cms.folders.folders) {
     const normalised = normaliseRepoPath(folder.path);
@@ -2494,6 +2586,8 @@ export function restoreBackupPlan(bytes: Uint8Array, options: RestoreOptions): R
     errors,
     warnings,
     projectSlug: targetSlug,
+    originalProjectSlug: originalSlug,
+    project: manifest.project ?? null,
     contentRoot,
     files,
     cms,
@@ -2510,17 +2604,600 @@ export function restoreBackupPlan(bytes: Uint8Array, options: RestoreOptions): R
   };
 }
 
+/* ------------------------------------------------- restore merge planning */
+
+export interface RestoreExistingFile {
+  /** Existing file text at the pinned head, or null when the file does not exist. */
+  text: string | null;
+  /** Existing blob SHA at the pinned head, or null when the file does not exist. */
+  sha: string | null;
+}
+
+export interface RestoreExistingState {
+  templates?: RestoreExistingFile | null;
+  snippets?: RestoreExistingFile | null;
+  blocks?: RestoreExistingFile | null;
+  folders?: RestoreExistingFile | null;
+  redirects?: RestoreExistingFile | null;
+  settings?: RestoreExistingFile | null;
+  projects?: RestoreExistingFile | null;
+  /** Repository path of projects.json. Defaults to `src/data/projects.json`. */
+  projectsFile?: string;
+}
+
+export type RestoreMergeKind = 'template' | 'snippet' | 'block' | 'folder' | 'redirect' | 'settings' | 'project';
+
+export interface RestoreMergeChange {
+  kind: RestoreMergeKind;
+  /** Template/snippet/block/redirect id, folder path, settings path or project slug. */
+  key: string;
+  label: string;
+  reason?: string;
+}
+
+export interface RestoreMergedJsonFile {
+  path: string;
+  action: 'create' | 'update';
+  /** Current blob SHA at the pinned head for updates, null for creates. */
+  expectedSha: string | null;
+  content: string;
+  data: unknown;
+}
+
+export interface RestoreProjectRegistration {
+  slug: string;
+  name: string;
+  description: string;
+  accent: string;
+  accentLight: string;
+  order: number;
+  /** True when fields came from manifest.project; false when defaults were derived from the original slug. */
+  fromManifest: boolean;
+}
+
+export interface RestoreMergeResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  projectSlug: string;
+  contentRoot: string;
+  files: RestorePlannedFile[];
+  cms: RestoreCms;
+  /** Items added to existing/new CMS files and the projects registry. */
+  added: RestoreMergeChange[];
+  /** Archived items that were not written (collisions, preserved settings, invalid redirect rules). */
+  skipped: RestoreMergeChange[];
+  /** Skipped items that conflicted with an existing entry (or existing settings). */
+  collisions: RestoreMergeChange[];
+  /** JSON files to create or update; updates carry the pinned head blob SHA as expectedSha. */
+  jsonFiles: RestoreMergedJsonFile[];
+  registration: RestoreProjectRegistration | null;
+  counts: {
+    pages: number;
+    assets: number;
+    fileCollisions: number;
+    added: number;
+    skipped: number;
+    collisions: number;
+    jsonCreate: number;
+    jsonUpdate: number;
+  };
+}
+
+interface ExistingRead {
+  status: 'absent' | 'present' | 'invalid';
+  raw?: unknown;
+  sha?: string;
+}
+
+interface RestoreMergeCollector {
+  jsonFiles: RestoreMergedJsonFile[];
+  added: RestoreMergeChange[];
+  skipped: RestoreMergeChange[];
+  collisions: RestoreMergeChange[];
+  warnings: string[];
+}
+
+function readExistingFile(value: RestoreExistingFile | null | undefined, path: string, errors: string[]): ExistingRead {
+  if (value === null || value === undefined) return { status: 'absent' };
+  if (!isRecord(value)) {
+    errors.push(path + ': existing file state is invalid; restore refused.');
+    return { status: 'invalid' };
+  }
+  const text = value.text;
+  const sha = value.sha;
+  if (text !== null && typeof text !== 'string') {
+    errors.push(path + ': existing file state must include text or null; restore refused.');
+    return { status: 'invalid' };
+  }
+  if (sha !== null && typeof sha !== 'string') {
+    errors.push(path + ': existing file state must include a blob SHA or null; restore refused.');
+    return { status: 'invalid' };
+  }
+  if (text === null) {
+    if (typeof sha === 'string' && sha.trim()) {
+      errors.push(path + ': existing file state has a blob SHA but no text; restore refused.');
+      return { status: 'invalid' };
+    }
+    return { status: 'absent' };
+  }
+  const cleanSha = typeof sha === 'string' ? sha.trim() : '';
+  if (!cleanSha) {
+    errors.push(path + ' exists at the pinned head but its blob SHA was not supplied; restore refused.');
+    return { status: 'invalid' };
+  }
+  try {
+    return { status: 'present', raw: JSON.parse(text), sha: cleanSha };
+  } catch {
+    errors.push(path + ' is not valid JSON. Fix it before restoring; the existing file was not changed.');
+    return { status: 'invalid' };
+  }
+}
+
+function validateExistingSettings(raw: unknown): unknown {
+  if (!isRecord(raw)) throw new Error('Settings must be a JSON object.');
+  if (raw.version !== 1) throw new Error('Settings has an unsupported version (expected 1).');
+  return raw;
+}
+
+function validateExistingJson<T>(read: ExistingRead, path: string, label: string, validate: (value: unknown) => T, errors: string[]): T | null {
+  if (read.status !== 'present') return null;
+  try {
+    return validate(read.raw);
+  } catch (err) {
+    errors.push(path + ' is invalid (' + label + '): ' + (err instanceof Error ? err.message : String(err)) + ' Existing file was not changed.');
+    return null;
+  }
+}
+
+function safeRepoFilePath(path: string): boolean {
+  if (!path || path.startsWith('/') || /^[a-zA-Z]:/.test(path)) return false;
+  return !path.split('/').some((part) => part === '' || part === '.' || part === '..');
+}
+
+function prettifyProjectSlug(slug: string): string {
+  const words = String(slug ?? '')
+    .split(/[-_\s]+/)
+    .filter(Boolean);
+  if (!words.length) return 'Restored project';
+  return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+}
+
+function nextProjectOrder(projects: readonly unknown[]): number {
+  let max = 0;
+  for (const entry of projects) {
+    if (!isRecord(entry) || typeof entry.order !== 'number' || !Number.isFinite(entry.order)) continue;
+    if (entry.order > max) max = entry.order;
+  }
+  return Math.min(9999, Math.floor(max) + 1);
+}
+
+function recordMergeSkip(collector: RestoreMergeCollector, change: RestoreMergeChange, collision: boolean): void {
+  const reason = change.reason ?? 'Skipped.';
+  const entry = { ...change, reason };
+  collector.skipped.push(entry);
+  if (collision) collector.collisions.push(entry);
+  collector.warnings.push(reason);
+}
+
+function mergeIdCollection<T>(args: {
+  collector: RestoreMergeCollector;
+  kind: 'template' | 'snippet' | 'block';
+  path: string;
+  field: 'templates' | 'snippets' | 'blocks';
+  archive: readonly T[];
+  existingRead: ExistingRead;
+  existingRaw: Record<string, unknown> | null;
+  existingIds: readonly string[];
+  idOf: (item: T) => string;
+  labelOf: (item: T) => string;
+  noun: string;
+}): void {
+  const { collector, existingRead } = args;
+  if (existingRead.status === 'invalid') return;
+  const existingPresent = existingRead.status === 'present';
+  if (existingPresent && !args.existingRaw) return;
+  const existingIds = new Set(args.existingIds.map((id) => id.toLowerCase()));
+  const nextItems: unknown[] =
+    existingPresent && args.existingRaw && Array.isArray(args.existingRaw[args.field])
+      ? [...(args.existingRaw[args.field] as unknown[])]
+      : [];
+  let addedAny = false;
+  for (const item of args.archive) {
+    const id = args.idOf(item);
+    const key = id.toLowerCase();
+    const base: RestoreMergeChange = { kind: args.kind, key: id, label: args.labelOf(item) };
+    if (existingIds.has(key)) {
+      recordMergeSkip(
+        collector,
+        { ...base, reason: args.noun + ' "' + id + '" already exists in ' + args.path + '; the existing entry was kept.' },
+        true
+      );
+      continue;
+    }
+    existingIds.add(key);
+    nextItems.push(item);
+    addedAny = true;
+    collector.added.push(base);
+  }
+  if (!existingPresent) {
+    const data = { version: 1, [args.field]: nextItems };
+    collector.jsonFiles.push({
+      path: args.path,
+      action: 'create',
+      expectedSha: null,
+      content: JSON.stringify(data, null, 2) + '\n',
+      data,
+    });
+    return;
+  }
+  if (!addedAny) return;
+  const data = { ...(args.existingRaw as Record<string, unknown>), [args.field]: nextItems };
+  collector.jsonFiles.push({
+    path: args.path,
+    action: 'update',
+    expectedSha: existingRead.sha as string,
+    content: JSON.stringify(data, null, 2) + '\n',
+    data,
+  });
+}
+
+/**
+ * Merge a validated restore plan with existing repository state read at a pinned
+ * head. Existing CMS entries, unknown fields, settings and projects are never
+ * overwritten: id/path/source collisions are skipped and reported, corrupt
+ * existing JSON refuses the merge, and projects.json gets one appended entry.
+ */
+export function mergeBackupRestore(plan: RestorePlan, existing: RestoreExistingState = {}): RestoreMergeResult {
+  if (!plan || typeof plan !== 'object') throw new Error('A restore plan is required.');
+  const collector: RestoreMergeCollector = { jsonFiles: [], added: [], skipped: [], collisions: [], warnings: [] };
+  const errors: string[] = [];
+  const state = existing && typeof existing === 'object' ? existing : {};
+  const cms: RestoreCms =
+    plan.cms && plan.cms.present
+      ? plan.cms
+      : {
+          templates: [],
+          snippets: [],
+          blocks: [],
+          folders: [],
+          redirects: [],
+          settings: null,
+          present: { templates: false, snippets: false, blocks: false, folders: false, redirects: false, settings: false },
+        };
+  if (plan.valid !== true) {
+    const info = {
+      valid: false,
+      errors: plan.errors?.length ? plan.errors.slice() : ['Cannot merge an invalid restore plan.'],
+      warnings: plan.warnings ? plan.warnings.slice() : [],
+      projectSlug: plan.projectSlug ?? '',
+      contentRoot: plan.contentRoot ?? '',
+      files: [],
+      cms,
+      added: [],
+      skipped: [],
+      collisions: [],
+      jsonFiles: [],
+      registration: null,
+      counts: { pages: 0, assets: 0, fileCollisions: 0, added: 0, skipped: 0, collisions: 0, jsonCreate: 0, jsonUpdate: 0 },
+    };
+    return info;
+  }
+
+  // Parse and validate every existing CMS file supplied by the caller, even when
+  // the archive does not contain that file, so corrupt state is never ignored.
+  const templatesRead = readExistingFile(state.templates, CMS_PATHS.templates, errors);
+  const snippetsRead = readExistingFile(state.snippets, CMS_PATHS.snippets, errors);
+  const blocksRead = readExistingFile(state.blocks, CMS_PATHS.blocks, errors);
+  const foldersRead = readExistingFile(state.folders, CMS_PATHS.folders, errors);
+  const redirectsRead = readExistingFile(state.redirects, CMS_PATHS.redirects, errors);
+  const settingsRead = readExistingFile(state.settings, CMS_PATHS.settings, errors);
+  const templatesExisting = validateExistingJson(templatesRead, CMS_PATHS.templates, 'templates', validateTemplatesData, errors);
+  const snippetsExisting = validateExistingJson(snippetsRead, CMS_PATHS.snippets, 'snippets', validateSnippetsData, errors);
+  const blocksExisting = validateExistingJson(blocksRead, CMS_PATHS.blocks, 'blocks', validateBlocksData, errors);
+  const foldersExisting = validateExistingJson(foldersRead, CMS_PATHS.folders, 'folders', validateFoldersData, errors);
+  const redirectsExisting = validateExistingJson(redirectsRead, CMS_PATHS.redirects, 'redirects', validateRedirectsData, errors);
+  const settingsExisting = validateExistingJson(settingsRead, CMS_PATHS.settings, 'settings', validateExistingSettings, errors);
+
+  if (cms.present.templates) {
+    mergeIdCollection({
+      collector,
+      kind: 'template',
+      path: CMS_PATHS.templates,
+      field: 'templates',
+      archive: cms.templates,
+      existingRead: templatesRead,
+      existingRaw: templatesRead.status === 'present' ? (isRecord(templatesRead.raw) ? templatesRead.raw : null) : null,
+      existingIds: templatesExisting ? templatesExisting.templates.map((entry) => entry.id) : [],
+      idOf: (item) => item.id,
+      labelOf: (item) => item.name,
+      noun: 'Custom template',
+    });
+  }
+  if (cms.present.snippets) {
+    mergeIdCollection({
+      collector,
+      kind: 'snippet',
+      path: CMS_PATHS.snippets,
+      field: 'snippets',
+      archive: cms.snippets,
+      existingRead: snippetsRead,
+      existingRaw: snippetsRead.status === 'present' ? (isRecord(snippetsRead.raw) ? snippetsRead.raw : null) : null,
+      existingIds: snippetsExisting ? snippetsExisting.snippets.map((entry) => entry.id) : [],
+      idOf: (item) => item.id,
+      labelOf: (item) => item.name,
+      noun: 'Snippet',
+    });
+  }
+  if (cms.present.blocks) {
+    mergeIdCollection({
+      collector,
+      kind: 'block',
+      path: CMS_PATHS.blocks,
+      field: 'blocks',
+      archive: cms.blocks,
+      existingRead: blocksRead,
+      existingRaw: blocksRead.status === 'present' ? (isRecord(blocksRead.raw) ? blocksRead.raw : null) : null,
+      existingIds: blocksExisting ? blocksExisting.blocks.map((entry) => entry.id) : [],
+      idOf: (item) => item.id,
+      labelOf: (item) => item.name,
+      noun: 'Reusable block',
+    });
+  }
+  if (cms.present.folders && foldersRead.status !== 'invalid' && !(foldersRead.status === 'present' && !foldersExisting)) {
+    const existingPresent = foldersRead.status === 'present';
+    const rawExisting = existingPresent && isRecord(foldersRead.raw) ? foldersRead.raw : null;
+    if (!existingPresent || rawExisting) {
+      const existingPaths = new Set((foldersExisting?.folders ?? []).map((folder) => folder.path.toLowerCase()));
+      const nextItems: unknown[] =
+        existingPresent && rawExisting && Array.isArray(rawExisting.folders) ? [...(rawExisting.folders as unknown[])] : [];
+      let addedAny = false;
+      for (const folder of cms.folders) {
+        const pathCheck = validateFolderMetadataPath(folder.path, plan.contentRoot);
+        if (!pathCheck.ok) {
+          errors.push('Restored folder metadata path is invalid: ' + pathCheck.error);
+          continue;
+        }
+        const nextFolder: FolderMetadata = { ...folder, path: pathCheck.path };
+        const key = nextFolder.path.toLowerCase();
+        const base: RestoreMergeChange = { kind: 'folder', key: nextFolder.path, label: nextFolder.path };
+        if (existingPaths.has(key)) {
+          recordMergeSkip(collector, { ...base, reason: 'Folder metadata for "' + nextFolder.path + '" already exists in ' + CMS_PATHS.folders + '; the existing entry was kept.' }, true);
+          continue;
+        }
+        existingPaths.add(key);
+        nextItems.push(nextFolder);
+        addedAny = true;
+        collector.added.push(base);
+      }
+      if (!existingPresent) {
+        const data = { version: 1, folders: nextItems };
+        collector.jsonFiles.push({ path: CMS_PATHS.folders, action: 'create', expectedSha: null, content: JSON.stringify(data, null, 2) + '\n', data });
+      } else if (addedAny && rawExisting) {
+        const data = { ...rawExisting, folders: nextItems };
+        collector.jsonFiles.push({
+          path: CMS_PATHS.folders,
+          action: 'update',
+          expectedSha: foldersRead.sha as string,
+          content: JSON.stringify(data, null, 2) + '\n',
+          data,
+        });
+      }
+    }
+  }
+  if (cms.present.redirects && redirectsRead.status !== 'invalid' && !(redirectsRead.status === 'present' && !redirectsExisting)) {
+    const existingPresent = redirectsRead.status === 'present';
+    const rawExisting = existingPresent && isRecord(redirectsRead.raw) ? redirectsRead.raw : null;
+    if (!existingPresent || rawExisting) {
+      const nextItems: unknown[] =
+        existingPresent && rawExisting && Array.isArray(rawExisting.redirects) ? [...(rawExisting.redirects as unknown[])] : [];
+      const existingIds = new Set((redirectsExisting?.redirects ?? []).map((rule) => rule.id.trim()));
+      const existingSources = new Set<string>();
+      for (const rule of redirectsExisting?.redirects ?? []) {
+        const normalized = normalizeRedirectSource(rule.source);
+        existingSources.add((normalized.ok ? normalized.value : rule.source.trim()).toLowerCase());
+      }
+      const addedSources = new Set<string>();
+      let addedAny = false;
+      for (const rule of cms.redirects) {
+        const id = rule.id.trim();
+        const base: RestoreMergeChange = { kind: 'redirect', key: id, label: rule.source + ' → ' + rule.destination };
+        const check = validateRedirectRules([rule]);
+        if (check.errors.length) {
+          recordMergeSkip(
+            collector,
+            { ...base, reason: 'Redirect "' + id + '" skipped: ' + check.errors[0].message },
+            false
+          );
+          continue;
+        }
+        const normalized = normalizeRedirectSource(rule.source);
+        const sourceKey = (normalized.ok ? normalized.value : rule.source.trim()).toLowerCase();
+        if (existingIds.has(id)) {
+          recordMergeSkip(
+            collector,
+            { ...base, reason: 'Redirect id "' + id + '" already exists in ' + CMS_PATHS.redirects + '; the existing rule was kept.' },
+            true
+          );
+          continue;
+        }
+        if (existingSources.has(sourceKey) || addedSources.has(sourceKey)) {
+          recordMergeSkip(
+            collector,
+            {
+              ...base,
+              reason: 'Redirect source "' + rule.source + '" conflicts with an existing redirect in ' + CMS_PATHS.redirects + '; the existing rule was kept.',
+            },
+            true
+          );
+          continue;
+        }
+        existingIds.add(id);
+        addedSources.add(sourceKey);
+        nextItems.push(rule);
+        addedAny = true;
+        collector.added.push(base);
+      }
+      if (!existingPresent) {
+        const data = { version: 1, redirects: nextItems };
+        collector.jsonFiles.push({ path: CMS_PATHS.redirects, action: 'create', expectedSha: null, content: JSON.stringify(data, null, 2) + '\n', data });
+      } else if (addedAny && rawExisting) {
+        const data = { ...rawExisting, redirects: nextItems };
+        collector.jsonFiles.push({
+          path: CMS_PATHS.redirects,
+          action: 'update',
+          expectedSha: redirectsRead.sha as string,
+          content: JSON.stringify(data, null, 2) + '\n',
+          data,
+        });
+      }
+    }
+  }
+  if (cms.present.settings) {
+    if (settingsRead.status === 'absent') {
+      const data = cms.settings;
+      collector.jsonFiles.push({
+        path: CMS_PATHS.settings,
+        action: 'create',
+        expectedSha: null,
+        content: JSON.stringify(data, null, 2) + '\n',
+        data,
+      });
+      collector.added.push({ kind: 'settings', key: CMS_PATHS.settings, label: 'CMS settings' });
+    } else if (settingsRead.status === 'present' && settingsExisting) {
+      recordMergeSkip(
+        collector,
+        {
+          kind: 'settings',
+          key: CMS_PATHS.settings,
+          label: 'CMS settings',
+          reason: 'Existing CMS settings in ' + CMS_PATHS.settings + ' were preserved; settings are not merged.',
+        },
+        true
+      );
+    }
+  }
+
+  // Register the restored project in projects.json, preserving existing entries and unknown fields.
+  const projectsPathRaw = typeof state.projectsFile === 'string' ? state.projectsFile : 'src/data/projects.json';
+  const projectsPath = normaliseRepoPath(projectsPathRaw);
+  let registration: RestoreProjectRegistration | null = null;
+  if (!safeRepoFilePath(projectsPath)) {
+    errors.push('Restore projects file path "' + projectsPathRaw + '" is not a safe repository path; restore refused.');
+  } else {
+    const projectsRead = readExistingFile(state.projects, projectsPath, errors);
+    if (projectsRead.status !== 'invalid') {
+      const existingPresent = projectsRead.status === 'present';
+      let projectsList: unknown[] | null = existingPresent ? null : [];
+      if (existingPresent) {
+        if (!Array.isArray(projectsRead.raw)) {
+          errors.push(projectsPath + ' must be a JSON array to register a restored project; restore refused.');
+        } else {
+          let entriesOk = true;
+          projectsRead.raw.forEach((entry, index) => {
+            if (!isRecord(entry) || typeof entry.slug !== 'string' || !entry.slug.trim()) {
+              errors.push(projectsPath + ' entry ' + (index + 1) + ' is invalid (expected an object with a slug); restore refused.');
+              entriesOk = false;
+            }
+          });
+          if (entriesOk) projectsList = projectsRead.raw.slice();
+        }
+      }
+      if (projectsList) {
+        const taken = projectsList.some(
+          (entry) => isRecord(entry) && typeof entry.slug === 'string' && entry.slug.trim().toLowerCase() === plan.projectSlug.toLowerCase()
+        );
+        if (taken) {
+          const reason = 'Project "' + plan.projectSlug + '" is already registered in ' + projectsPath + '. Choose a new project slug so the restore cannot touch an existing project.';
+          errors.push(reason);
+          recordMergeSkip(collector, { kind: 'project', key: plan.projectSlug, label: plan.projectSlug, reason }, true);
+        } else {
+          const meta = plan.project;
+          const originalSlug = plan.originalProjectSlug || plan.projectSlug;
+          registration = {
+            slug: plan.projectSlug,
+            name: meta?.name ?? prettifyProjectSlug(originalSlug),
+            description: meta?.description ?? '',
+            accent: meta?.accent ?? FALLBACK_ACCENT,
+            accentLight: meta?.accentLight ?? FALLBACK_ACCENT_LIGHT,
+            order: meta?.order ?? nextProjectOrder(projectsList),
+            fromManifest: Boolean(meta),
+          };
+          const entry: Record<string, unknown> = {
+            slug: registration.slug,
+            name: registration.name,
+            description: registration.description,
+            accent: registration.accent,
+            accentLight: registration.accentLight,
+            order: registration.order,
+          };
+          const nextProjects = [...projectsList, entry];
+          const expectedSha = existingPresent ? (projectsRead.sha as string) : null;
+          collector.jsonFiles.push({
+            path: projectsPath,
+            action: existingPresent ? 'update' : 'create',
+            expectedSha,
+            content: JSON.stringify(nextProjects, null, 2) + '\n',
+            data: nextProjects,
+          });
+          collector.added.push({
+            kind: 'project',
+            key: registration.slug,
+            label: registration.name + ' (' + registration.slug + ')',
+          });
+        }
+      }
+    }
+  }
+
+  const counts = {
+    pages: plan.summary.pages,
+    assets: plan.summary.assets,
+    fileCollisions: plan.summary.collisions,
+    added: collector.added.length,
+    skipped: collector.skipped.length,
+    collisions: collector.collisions.length,
+    jsonCreate: collector.jsonFiles.filter((file) => file.action === 'create').length,
+    jsonUpdate: collector.jsonFiles.filter((file) => file.action === 'update').length,
+  };
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings: [...plan.warnings, ...collector.warnings],
+    projectSlug: plan.projectSlug,
+    contentRoot: plan.contentRoot,
+    files: plan.files,
+    cms,
+    added: collector.added,
+    skipped: collector.skipped,
+    collisions: collector.collisions,
+    jsonFiles: collector.jsonFiles,
+    registration,
+    counts,
+  };
+}
+
 export interface RestoreCommitPlan {
   message: string;
   files: ImportCommitFile[];
-  /** Always null: restored files are creates and never overwrite existing repository paths. */
+  /**
+   * Expected blob SHA per touched path: null for new pages/assets/CMS files and
+   * the current blob SHA at the pinned head for updated CMS/projects files.
+   */
   expectedShas: Record<string, string | null>;
   skipped: Array<{ archivePath: string; targetPath: string; reason: string }>;
   warnings: string[];
 }
 
-/** Turn a restore plan into create-only commit files; collisions are skipped, never overwritten. */
-export function buildRestoreCommit(plan: RestorePlan, options: { message?: string } = {}): RestoreCommitPlan {
+/**
+ * Turn a restore plan (and optionally a merge result) into one commit plan.
+ * Without `merge`, only create-only pages/assets are emitted (legacy behavior).
+ * With `merge`, merged CMS JSON updates carry their pinned existing blob SHA.
+ */
+export function buildRestoreCommit(
+  plan: RestorePlan,
+  options: { message?: string; merge?: RestoreMergeResult } = {}
+): RestoreCommitPlan {
   if (!plan || plan.valid !== true) {
     throw new Error('Cannot commit an invalid restore plan' + (plan?.errors?.length ? ': ' + plan.errors[0] : '.'));
   }
@@ -2543,6 +3220,35 @@ export function buildRestoreCommit(plan: RestorePlan, options: { message?: strin
     files.push(toCommitFile(file.targetPath, file.content));
     expectedShas[file.targetPath] = null;
   }
+  const merge = options.merge;
+  if (merge) {
+    if (merge.valid !== true) {
+      throw new Error('Cannot commit an invalid restore merge' + (merge.errors?.length ? ': ' + merge.errors[0] : '.'));
+    }
+    if (merge.projectSlug !== plan.projectSlug) {
+      throw new Error('Restore merge was planned for a different project slug.');
+    }
+    for (const jsonFile of merge.jsonFiles) {
+      if (jsonFile.action === 'update' && (typeof jsonFile.expectedSha !== 'string' || !jsonFile.expectedSha)) {
+        throw new Error('Merged file update ' + jsonFile.path + ' is missing its expected blob SHA.');
+      }
+      if (jsonFile.action === 'create' && jsonFile.expectedSha !== null) {
+        throw new Error('Merged file create ' + jsonFile.path + ' must have expectedSha null.');
+      }
+      const lower = jsonFile.path.toLowerCase();
+      if (seen.has(lower)) throw new Error('Restore plan contains more than one write for ' + jsonFile.path + '.');
+      seen.add(lower);
+      files.push({ path: jsonFile.path, content: jsonFile.content, encoding: 'utf-8' });
+      expectedShas[jsonFile.path] = jsonFile.action === 'update' ? (jsonFile.expectedSha as string) : null;
+    }
+    for (const change of merge.skipped) {
+      skipped.push({
+        archivePath: change.kind + ':' + change.key,
+        targetPath: '',
+        reason: change.reason ?? 'Skipped.',
+      });
+    }
+  }
   const defaultMessage =
     files.length === 1
       ? 'docs: restore ' + posixBasename(files[0].path) + ' into ' + plan.projectSlug
@@ -2552,6 +3258,6 @@ export function buildRestoreCommit(plan: RestorePlan, options: { message?: strin
     files,
     expectedShas,
     skipped,
-    warnings: plan.warnings.slice(),
+    warnings: merge ? merge.warnings.slice() : plan.warnings.slice(),
   };
 }

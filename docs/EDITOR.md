@@ -614,12 +614,16 @@ from a GitHub Pages-hosted static site without adding a backend.
   read`, `Administration`, `Pages` or workflow permissions; the console does not use
   them.
 - **Residual risk:** any script that manages to execute in the console origin can read
-  the token. The page therefore has a strict CSP (`default-src 'self'`; GitHub API only
-  in `connect-src`; images only from self, `data:`, `blob:` and
-  `raw.githubusercontent.com`; `object-src`/`base-uri`/`form-action` denied), the
-  preview runs in a sandboxed iframe with scripts disabled, repository strings are
-  escaped, and Markdown is never rendered into the console DOM. This reduces the attack
-  surface but cannot make a browser-stored token as safe as a server-side secret.
+  the token. The page therefore has a strict CSP (`default-src 'self'`; `connect-src`
+  allows `'self'`, GitHub API, the default Plausible and GA4 origins and any validated
+  HTTPS origins added at build time through `CMS_ANALYTICS_ORIGINS`; images only from
+  self, `data:`, `blob:` and `raw.githubusercontent.com`; `object-src`/`base-uri`/
+  `form-action` denied), analytics requests use `redirect: 'error'` and custom analytics
+  endpoints require a trusted origin (or a root-relative same-origin proxy) plus explicit
+  confirmation before a session token is sent, the preview runs in a sandboxed iframe with
+  scripts disabled, repository strings are escaped, and Markdown is never rendered into the
+  console DOM. This reduces the attack surface but cannot make a browser-stored token as
+  safe as a server-side secret.
 - A shared URL policy (`src/lib/editor/url-policy.ts`) governs links, images, editor
   dialogs, validation and preview: dangerous schemes (`javascript:`, `vbscript:`,
   `data:` links), protocol-relative URLs and backslash URLs are rejected, while the
@@ -786,7 +790,11 @@ comment and activity flows; guarded Markdown import, project export and full bac
 metadata save, repository audit, redirect manager/preview, sitemap expected routes and
 navigation checks; real documentation KPIs, analytics unconfigured state and report exports;
 and automation rule creation, evaluation preview, workflow dispatch, run history, schedule
-overview, local webhook signature verification/classification. It fails on browser
+overview, local webhook signature verification/classification. A browser-security step
+asserts the admin CSP `connect-src` policy, real browser CSP blocking of an untrusted
+origin (no request reaches the network), same-origin analytics proxy access, inline
+rejection of untrusted/plain-HTTP endpoints before any request, and explicit confirmation
+before a session token is sent to a custom endpoint. It fails on browser
 console/runtime errors. When a step fails the runner also prints captured page errors,
 console errors, status text and a workspace snapshot to make failures diagnosable.
 The pure CMS libraries have dedicated Node tests under `tests/cms-*.test.ts` (workspace,
@@ -798,12 +806,15 @@ Environment overrides:
 starting one), `E2E_SHOTS` (screenshot directory; defaults to `../_ref/e2e`).
 
 Both `.github/workflows/deploy.yml` and `.github/workflows/ci.yml` run
-`pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test` and `pnpm build` before
-deploy/publishing; a failed validation stops the workflow. `deploy.yml` publishes on
-`main`, while `ci.yml` runs on pull requests and manual dispatch and also has an `e2e`
-job that runs `pnpm test:e2e` on ubuntu-latest with the preinstalled Google Chrome
-(`E2E_BROWSER=/usr/bin/google-chrome`). The real-GitHub integration test is opt-in and
-is not run in CI because it requires a separate scratch repository and token secret.
+`pnpm install --frozen-lockfile`, workflow validation (`scripts/validate-workflows.mjs`),
+`pnpm typecheck`, `pnpm test` and `pnpm build`; a failed validation stops the workflow.
+`deploy.yml` runs on `main`, builds, runs an `e2e` job in parallel and publishes only after
+both succeed. `ci.yml` runs on pull requests and manual dispatch and has a dependent `e2e`
+job that locates an installed Chrome/Chromium binary and runs `pnpm test:e2e` with normal
+browser security (no `--disable-web-security` or `--allow-running-insecure-content`; those
+flags exist only as explicit opt-in for isolated harnesses). The real-GitHub integration
+test is opt-in and is not run in CI because it requires a separate scratch repository and
+token secret.
 
 ## Known limitations
 
@@ -894,7 +905,9 @@ is not run in CI because it requires a separate scratch repository and token sec
 - The dashboard shows a point-in-time snapshot and does not poll. Real workflow,
   deployment and Pages build status is available in Studio → Publishing only when the
   token can read Actions/Pages; traffic numbers in Studio → Insights require a configured
-  analytics provider and an external endpoint/CSP that permits the request. Development
+  analytics provider and a trusted endpoint that permits the request (default Plausible/GA4
+  origins are in the CSP; other HTTPS origins must be added at build time through
+  `CMS_ANALYTICS_ORIGINS`, or use a root-relative same-origin proxy). Development
   Studio capabilities, external infrastructure and honest static-site limits are
   described in [STUDIO.md](STUDIO.md).
 - Only one page is open in the workspace at a time (no document tabs); local drafts are

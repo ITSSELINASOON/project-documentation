@@ -5,9 +5,12 @@
  * headless, talk to it over the CDP websocket, and optionally fulfil
  * api.github.com requests from an in-memory fake repository. Node 24 provides
  * fetch and WebSocket. Set E2E_BROWSER to override the executable path.
+ *
+ * Browser web security (CORS, mixed content) stays enabled by default; the
+ * relaxed flags are opt-in via disableWebSecurity for isolated tests only.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -29,46 +32,82 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function launchBrowser(options = {}) {
-  const port = options.port || 9333 + Math.floor(Math.random() * 300);
-  const userDataDir = mkdtempSync(join(tmpdir(), 'vw-e2e-'));
-  const executable = options.executable || BROWSER_PATHS.find((candidate) => existsSync(candidate));
-  if (!executable) {
-    throw new Error(
-      'No Chromium-family browser was found. Install Edge or Chrome, or set E2E_BROWSER to the executable path.'
-    );
-  }
+/**
+ * Build Chromium launch flags. Normal browser security stays enabled by default.
+ * `disableWebSecurity: true` is opt-in for isolated test harnesses only: it turns
+ * off same-origin/CORS and mixed-content checks and must never be used to hide a
+ * missing CORS header, CSP rule or iframe sandbox in the app.
+ */
+export function browserArgs(options = {}) {
   const args = [
     '--headless=new',
     '--disable-gpu',
     '--hide-scrollbars',
     '--no-first-run',
     '--no-default-browser-check',
-    '--disable-web-security',
-    '--allow-running-insecure-content',
-    '--user-data-dir=' + userDataDir,
-    '--remote-debugging-port=' + port,
-    '--window-size=' + (options.width || 1440) + ',' + (options.height || 1000),
-    'about:blank',
   ];
+  if (options.disableWebSecurity === true) {
+    // Opt-in for isolated tests only; never enable this in normal E2E runs.
+    args.push('--disable-web-security', '--allow-running-insecure-content');
+  }
+  args.push(
+    '--user-data-dir=' + options.userDataDir,
+    '--remote-debugging-port=' + options.port,
+    '--window-size=' + (options.width || 1440) + ',' + (options.height || 1000),
+    'about:blank'
+  );
+  return args;
+}
+
+function removeProfile(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {}
+}
+
+export async function launchBrowser(options = {}) {
+  const port = options.port || 9333 + Math.floor(Math.random() * 300);
+  const userDataDir = mkdtempSync(join(tmpdir(), 'vw-e2e-'));
+  const executable = options.executable || BROWSER_PATHS.find((candidate) => existsSync(candidate));
+  if (!executable) {
+    removeProfile(userDataDir);
+    throw new Error(
+      'No Chromium-family browser was found. Install Edge or Chrome, or set E2E_BROWSER to the executable path.'
+    );
+  }
+  const args = browserArgs({
+    userDataDir,
+    port,
+    width: options.width,
+    height: options.height,
+    disableWebSecurity: options.disableWebSecurity === true,
+  });
   const child = spawn(executable, args, { stdio: 'ignore' });
   let target = null;
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    try {
-      const list = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
-      target = list.find((entry) => entry.type === 'page');
-      if (target) break;
-    } catch {}
-    await sleep(150);
-  }
-  if (!target) throw new Error('The browser did not expose a page target');
-  const cdp = await connectCdp(target.webSocketDebuggerUrl);
-  cdp.port = port;
-  cdp.close = async () => {
+  try {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      try {
+        const list = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+        target = list.find((entry) => entry.type === 'page');
+        if (target) break;
+      } catch {}
+      await sleep(150);
+    }
+    if (!target) throw new Error('The browser did not expose a page target');
+    const cdp = await connectCdp(target.webSocketDebuggerUrl);
+    cdp.port = port;
+    cdp.args = args;
+    cdp.close = async () => {
+      try { child.kill(); } catch {}
+      try { cdp.ws.close(); } catch {}
+      removeProfile(userDataDir);
+    };
+    return cdp;
+  } catch (error) {
     try { child.kill(); } catch {}
-    cdp.ws.close();
-  };
-  return cdp;
+    removeProfile(userDataDir);
+    throw error;
+  }
 }
 
 async function connectCdp(url) {

@@ -31,6 +31,8 @@ jobs:
           cache: pnpm
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Validate workflows
+        run: node scripts/validate-workflows.mjs
       - name: Build preview artifact
         run: pnpm build
       - name: Upload preview artifact

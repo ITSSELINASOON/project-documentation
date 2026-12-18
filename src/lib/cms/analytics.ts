@@ -20,8 +20,15 @@
  *
  * - Umami: self-hosted style routes GET {endpoint}/api/websites/{siteId}/stats
  *   and /metrics with millisecond `startAt`/`endAt` timestamps. The endpoint
- *   must be configured (an Umami origin or a CORS-enabled proxy that serves
- *   those paths); there is no default. Token: API key / login token as Bearer.
+ *   must be configured (an HTTPS origin explicitly trusted via allowedOrigins
+ *   or a root-relative same-origin proxy path that serves those paths); there
+ *   is no default. Token: API key / login token as Bearer.
+ *
+ * Endpoint trust: default Plausible/GA4 origins are always trusted; every
+ * custom absolute endpoint must be HTTPS on an explicitly allowed origin (no
+ * wildcards, credentials, query or fragment), while root-relative same-origin
+ * proxy paths are covered by CSP 'self'. Analytics fetches use
+ * `redirect: 'error'` so credentials cannot follow a redirect to another origin.
  *   Pages use `type=path` (current API; older releases used `type=url`), then
  *   `type=referrer`, `type=device`, `type=country`. The stats response may be
  *   the current flat numbers or the older `{ value }` wrappers. No trend or
@@ -50,6 +57,102 @@ export const ANALYTICS_CAPABILITIES: ReadonlyArray<string> = ['totals', 'topPage
 
 const PLAUSIBLE_DEFAULT_ENDPOINT = 'https://plausible.io';
 const GA4_DEFAULT_ENDPOINT = 'https://analyticsdata.googleapis.com';
+
+/* ------------------------------------------------- trusted origins & CSP */
+
+/** Build-time env var holding extra trusted analytics origins (comma or space separated). */
+export const ANALYTICS_ORIGINS_ENV = 'CMS_ANALYTICS_ORIGINS';
+/** Meta tag the admin page emits with the effective trusted analytics origins. */
+export const ANALYTICS_ALLOWED_ORIGINS_META = 'cms-analytics-allowed-origins';
+/** Provider origins trusted without extra configuration. */
+export const ANALYTICS_DEFAULT_ORIGINS: ReadonlyArray<string> = [PLAUSIBLE_DEFAULT_ENDPOINT, GA4_DEFAULT_ENDPOINT];
+/** GitHub API origin the admin console always needs in connect-src. */
+export const ANALYTICS_GITHUB_ORIGIN = 'https://api.github.com';
+export const MAX_ANALYTICS_EXTRA_ORIGINS = 16;
+export const MAX_ANALYTICS_ALLOWED_ORIGINS = ANALYTICS_DEFAULT_ORIGINS.length + MAX_ANALYTICS_EXTRA_ORIGINS;
+
+export type AnalyticsOriginResult = { ok: true; value: string } | { ok: false; error: string };
+
+/** Strictly validate one HTTPS origin: no wildcards, credentials, path, query, fragment or controls. */
+export function normalizeAnalyticsOrigin(raw: string): AnalyticsOriginResult {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return { ok: false, error: 'Missing origin.' };
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return { ok: false, error: 'The origin cannot contain spaces or control characters.' };
+  if (value.includes('*')) return { ok: false, error: 'The origin must not contain wildcards.' };
+  if (!/^https:\/\//i.test(value)) return { ok: false, error: 'The origin must start with https://.' };
+  if (value.includes('?') || value.includes('#')) return { ok: false, error: 'The origin must not have a query string or fragment.' };
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { ok: false, error: 'The origin is not a valid URL.' };
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) return { ok: false, error: 'The origin must be an https:// origin with a host name.' };
+  if (parsed.username || parsed.password) return { ok: false, error: 'The origin must not embed usernames or passwords.' };
+  if (parsed.pathname !== '/' && parsed.pathname !== '') return { ok: false, error: 'The origin must not include a path.' };
+  const authority = value.slice('https://'.length).replace(/\/+$/, '');
+  if (!authority || authority.includes('/') || authority.includes('\\')) {
+    return { ok: false, error: 'The origin must not include a path.' };
+  }
+  return { ok: true, value: parsed.origin };
+}
+
+/** Parse a raw origin list into normalized, deduped HTTPS origins up to `limit`. */
+export function parseAnalyticsOrigins(
+  raw: string | ReadonlyArray<string> | null | undefined,
+  limit: number = MAX_ANALYTICS_EXTRA_ORIGINS
+): { origins: string[]; rejected: string[] } {
+  const tokens: string[] = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === 'string')
+    : typeof raw === 'string'
+      ? raw.split(/[\s,]+/)
+      : [];
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+  const origins: string[] = [];
+  const rejected: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    const text = token.trim();
+    if (!text) continue;
+    const check = normalizeAnalyticsOrigin(text);
+    if (!check.ok) {
+      rejected.push(text);
+      continue;
+    }
+    if (seen.has(check.value)) continue;
+    if (origins.length >= max) {
+      rejected.push(text);
+      continue;
+    }
+    seen.add(check.value);
+    origins.push(check.value);
+  }
+  return { origins, rejected };
+}
+
+/** Effective analytics origins the browser may send tokens to: provider defaults + trusted extras. */
+export function buildAnalyticsAllowedOrigins(extraRaw?: string | ReadonlyArray<string> | null): string[] {
+  const allowed = [...ANALYTICS_DEFAULT_ORIGINS];
+  const seen = new Set<string>(allowed);
+  for (const origin of parseAnalyticsOrigins(extraRaw, MAX_ANALYTICS_EXTRA_ORIGINS).origins) {
+    if (seen.has(origin)) continue;
+    seen.add(origin);
+    allowed.push(origin);
+  }
+  return allowed;
+}
+
+/** Exact connect-src source expression for the admin page CSP (no wildcard origins). */
+export function buildAnalyticsConnectSrc(extraRaw?: string | ReadonlyArray<string> | null): string {
+  const origins = ["'self'", ANALYTICS_GITHUB_ORIGIN];
+  const seen = new Set<string>([ANALYTICS_GITHUB_ORIGIN]);
+  for (const origin of buildAnalyticsAllowedOrigins(extraRaw)) {
+    if (seen.has(origin)) continue;
+    seen.add(origin);
+    origins.push(origin);
+  }
+  return origins.join(' ');
+}
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DAY_MS = 86400000;
 
@@ -210,7 +313,7 @@ async function requestJson(
 ): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetchImpl(url, init);
+    response = await fetchImpl(url, { ...init, redirect: 'error' });
   } catch (err) {
     const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
     throw new AnalyticsRequestError('error', 'Could not reach ' + label + (detail ? ': ' + detail : '.'));
@@ -244,30 +347,103 @@ async function requestJson(
 
 /* --------------------------------------------------------- configuration */
 
-type EndpointResult = { ok: true; value: string } | { ok: false; error: string };
+type EndpointSyntax =
+  | { ok: true; value: string; origin: string | null; relative: boolean }
+  | { ok: false; error: string };
 
-function normalizeEndpoint(raw: string): EndpointResult {
+export type AnalyticsEndpointValidation =
+  | { ok: true; value: string; origin: string | null; relative: boolean }
+  | { ok: false; code: 'invalid' | 'untrusted'; error: string };
+
+export interface AnalyticsEndpointOptions {
+  /** Extra trusted HTTPS origins (for example operator-configured origins from the page meta tag). */
+  allowedOrigins?: ReadonlyArray<string> | null;
+}
+
+function normalizeEndpointSyntax(raw: string): EndpointSyntax {
   const value = raw.trim();
   if (!value) return { ok: false, error: 'Missing API endpoint.' };
-  if (/[\s\u0000-\u001f\u007f]/.test(value)) return { ok: false, error: 'The API endpoint cannot contain spaces or control characters.' };
-  if (!/^https?:\/\//i.test(value)) return { ok: false, error: 'The API endpoint must start with http:// or https://.' };
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) {
+    return { ok: false, error: 'The API endpoint cannot contain spaces or control characters.' };
+  }
+  if (value.startsWith('/')) {
+    if (value.startsWith('//')) return { ok: false, error: 'The API proxy path must start with a single / (not //).' };
+    if (value.includes('\\')) return { ok: false, error: 'The API proxy path must not contain backslashes.' };
+    if (value.includes('?') || value.includes('#')) {
+      return { ok: false, error: 'The API endpoint must be a base URL without a query string or fragment.' };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(value, 'https://analytics-proxy.invalid');
+    } catch {
+      return { ok: false, error: 'The API endpoint is not a valid URL.' };
+    }
+    if (parsed.origin !== 'https://analytics-proxy.invalid') {
+      return { ok: false, error: 'The API proxy path must be a root-relative same-origin path.' };
+    }
+    const rawSegments = value.split('/');
+    if (rawSegments.some((segment) => segment === '.' || segment === '..' || /^%2e{1,2}$/i.test(segment))) {
+      return { ok: false, error: 'The API proxy path must not contain dot segments.' };
+    }
+    const path = parsed.pathname.replace(/\/+$/, '');
+    if (!path || path === '/') {
+      return { ok: false, error: 'The API proxy path must include a prefix such as /analytics/umami.' };
+    }
+    return { ok: true, value: path, origin: null, relative: true };
+  }
+  if (value.includes('*')) return { ok: false, error: 'The API endpoint must not contain wildcards.' };
+  if (!/^https:\/\//i.test(value)) {
+    return {
+      ok: false,
+      error: 'The API endpoint must use https:// or be a root-relative same-origin path such as /analytics/umami.',
+    };
+  }
+  if (value.includes('\\')) return { ok: false, error: 'The API endpoint must not contain backslashes.' };
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
     return { ok: false, error: 'The API endpoint is not a valid URL.' };
   }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
-    return { ok: false, error: 'The API endpoint must be an http(s) URL with a host name.' };
+  if (parsed.protocol !== 'https:' || !parsed.hostname) {
+    return { ok: false, error: 'The API endpoint must be an https:// URL with a host name.' };
   }
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'The API endpoint must not embed usernames or passwords; tokens are sent separately.' };
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.search || parsed.hash || value.includes('?') || value.includes('#')) {
     return { ok: false, error: 'The API endpoint must be a base URL without a query string or fragment.' };
   }
   const path = parsed.pathname.replace(/\/+$/, '');
-  return { ok: true, value: parsed.origin + (path === '/' ? '' : path) };
+  const normalizedPath = path === '/' || path === '' ? '' : path;
+  return { ok: true, value: parsed.origin + normalizedPath, origin: parsed.origin, relative: false };
+}
+
+/**
+ * Validate an endpoint and enforce the trusted-origin policy: provider default
+ * origins are always allowed, custom absolute endpoints must be HTTPS and on an
+ * explicitly allowed origin, and root-relative same-origin proxy paths are
+ * allowed because CSP 'self' covers them.
+ */
+export function validateAnalyticsEndpoint(raw: string, options: AnalyticsEndpointOptions = {}): AnalyticsEndpointValidation {
+  const syntax = normalizeEndpointSyntax(raw);
+  if (!syntax.ok) return { ok: false, code: 'invalid', error: syntax.error };
+  if (syntax.relative) return syntax;
+  const trusted = new Set<string>(ANALYTICS_DEFAULT_ORIGINS);
+  for (const origin of parseAnalyticsOrigins(options.allowedOrigins ?? [], MAX_ANALYTICS_ALLOWED_ORIGINS).origins) {
+    trusted.add(origin);
+  }
+  if (!trusted.has(syntax.origin as string)) {
+    return {
+      ok: false,
+      code: 'untrusted',
+      error:
+        'The analytics endpoint origin ' +
+        syntax.origin +
+        ' is not trusted by this deployment. Use a root-relative same-origin proxy path such as /analytics/umami, or add the HTTPS origin to CMS_ANALYTICS_ORIGINS at build time (CSP connect-src).',
+    };
+  }
+  return syntax;
 }
 
 function firstNonEmpty(...values: Array<string | undefined | null>): string {
@@ -665,6 +841,8 @@ export interface AnalyticsFetchOptions {
   fetchImpl: typeof fetch;
   /** Optional API base override; takes precedence over config.endpoint and credentials.endpoint. */
   endpoint?: string;
+  /** Explicit trusted custom endpoint origins; required for any custom absolute endpoint outside provider defaults. */
+  allowedOrigins?: ReadonlyArray<string>;
 }
 
 /**
@@ -719,8 +897,11 @@ export async function fetchAnalytics(
   }
   const endpointRaw =
     configuredEndpoint || (provider === 'plausible' ? PLAUSIBLE_DEFAULT_ENDPOINT : GA4_DEFAULT_ENDPOINT);
-  const endpointCheck = normalizeEndpoint(endpointRaw);
+  const endpointCheck = validateAnalyticsEndpoint(endpointRaw, { allowedOrigins: options?.allowedOrigins });
   if (!endpointCheck.ok) {
+    if (endpointCheck.code === 'untrusted') {
+      return emptyAnalyticsSnapshot(provider, config, rawRange, 'error', endpointCheck.error, fetchedAt);
+    }
     return emptyAnalyticsSnapshot(
       provider,
       config,

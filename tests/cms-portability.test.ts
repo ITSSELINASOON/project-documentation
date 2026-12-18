@@ -15,16 +15,28 @@ import {
   exportDocumentsArchive,
   exportProjectArchive,
   inspectImport,
+  mergeBackupRestore,
   planImport,
   readZip,
   readZipAsync,
   restoreBackupPlan,
   validateBackupArchive,
 } from '../src/lib/cms/portability.ts';
-import type { ExportResult, ImportInputFile, ImportPlan, ZipReadOptions } from '../src/lib/cms/portability.ts';
+import type {
+  ExportResult,
+  ImportInputFile,
+  ImportPlan,
+  RestoreExistingState,
+  ZipReadOptions,
+} from '../src/lib/cms/portability.ts';
 import { BUILTIN_TEMPLATES } from '../src/lib/cms/content.ts';
+import { CMS_PATHS } from '../src/lib/cms/models.ts';
 import type { CmsSnippet, CmsTemplate, FolderMetadata, RedirectRule, ReusableBlock } from '../src/lib/cms/models.ts';
 import { parsePage } from '../src/lib/editor/page.ts';
+import { GitHubClient, GitHubError } from '../src/lib/editor/github.ts';
+import { commitPrepared } from '../src/lib/cms/store.ts';
+import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT } from '../src/lib/project-meta.ts';
+import { createFakeGitHub } from '../scripts/e2e/fake-github.mjs';
 
 /* ================================================================== helpers */
 
@@ -1376,4 +1388,587 @@ test('import plans stay JSON-serialisable for UI previews', () => {
   assert.equal(json.files.length, 2);
   assert.ok(Array.isArray(json.missingAssets));
   assert.ok(Array.isArray(json.brokenLinks));
+});
+
+/* ================================================= complete restore merge */
+
+test('backup manifest project metadata is optional, validated and old archives stay valid', () => {
+  const withProject = exportProjectArchive({
+    projectSlug: 'voxelworld',
+    project: { name: ' Voxel World ', description: 'Desc', accent: '#A8C0E8', accentLight: '#3F5F8A', order: 2 },
+    pages: [{ path: 'src/content/docs/voxelworld/index.mdx', text: indexPageText }],
+    exportedAt: EXPORTED_AT,
+  });
+  const expectedProject = { name: 'Voxel World', description: 'Desc', accent: '#a8c0e8', accentLight: '#3f5f8a', order: 2 };
+  assert.deepEqual(withProject.manifest.project, expectedProject);
+  const validation = validateBackupArchive(withProject.bytes);
+  assert.equal(validation.valid, true);
+  assert.deepEqual(validation.manifest?.project, expectedProject);
+
+  // Old archives without manifest.project still validate and restore.
+  const old = sampleExport();
+  assert.equal(old.manifest.project, undefined);
+  assert.equal(validateBackupArchive(old.bytes).valid, true);
+
+  for (const [project, pattern] of [
+    [{ name: '' }, /project\.name/i],
+    [{ name: 'X', description: 5 }, /project\.description/i],
+    [{ name: 'X', accent: 'red' }, /project\.accent/i],
+    [{ name: 'X', accentLight: '#fff' }, /project\.accentLight/i],
+    [{ name: 'X', order: 1.5 }, /project\.order/i],
+    [{ name: 'X', order: 10000 }, /project\.order/i],
+  ] as const) {
+    assert.throws(() => exportProjectArchive({ projectSlug: 'voxelworld', pages: [], project: project as never }), pattern);
+  }
+  assert.throws(() => exportProjectArchive({ projectSlug: 'voxelworld', pages: [], project: [] as never }), /must be an object/i);
+
+  // Tampered manifest project metadata is rejected.
+  const entries: Array<{ path: string; data: Uint8Array | string }> = readZip(old.bytes).map((entry) => ({ path: entry.path, data: entry.data }));
+  const manifest = JSON.parse(decoder.decode(entries[0].data as Uint8Array));
+  manifest.project = { name: 'Bad', accent: 'not-a-colour' };
+  entries[0] = { path: 'manifest.json', data: JSON.stringify(manifest) };
+  const badProject = validateBackupArchive(createZip(entries));
+  assert.equal(badProject.valid, false);
+  assert.ok(badProject.errors.some((error) => /manifest project\.accent/i.test(error)));
+
+  // Corrupt redirect rule shape in the archive is rejected by redirect validation.
+  const redirectEntries: Array<{ path: string; data: Uint8Array | string }> = readZip(sampleExport().bytes).map((entry) => ({ path: entry.path, data: entry.data }));
+  const redirectIndex = redirectEntries.findIndex((entry) => entry.path === 'cms/redirects.json');
+  redirectEntries[redirectIndex] = {
+    path: 'cms/redirects.json',
+    data: JSON.stringify({ version: 1, redirects: [{ id: 'missing-enabled', source: '/a', destination: '/b', status: 301 }] }),
+  };
+  const badRedirects = validateBackupArchive(createZip(redirectEntries));
+  assert.equal(badRedirects.valid, false);
+  assert.ok(badRedirects.errors.some((error) => /cms\/redirects\.json is invalid/i.test(error)));
+});
+
+test('mergeBackupRestore completes an old archive: pages, assets, all CMS files, settings and projects.json registration', () => {
+  const backup = sampleExport(); // old-style archive: no manifest.project
+  const plan = restoreBackupPlan(backup.bytes, { targetProjectSlug: 'restored' });
+  const existing: RestoreExistingState = {
+    templates: { text: null, sha: null },
+    snippets: { text: null, sha: null },
+    blocks: { text: null, sha: null },
+    folders: { text: null, sha: null },
+    redirects: { text: null, sha: null },
+    settings: { text: null, sha: null },
+    projects: { text: null, sha: null },
+    projectsFile: 'src/data/projects.json',
+  };
+  const merge = mergeBackupRestore(plan, existing);
+  assert.equal(merge.valid, true, merge.errors.join('; '));
+  assert.deepEqual(merge.errors, []);
+  assert.deepEqual(merge.collisions, []);
+  assert.deepEqual(merge.skipped, []);
+  assert.deepEqual(merge.warnings, []);
+  assert.deepEqual(
+    merge.added.map((entry) => entry.kind + ':' + entry.key),
+    [
+      'template:team-guide',
+      'snippet:note-snippet',
+      'block:shared-warning',
+      'folder:src/content/docs/restored/guides',
+      'redirect:old-guide',
+      'settings:.docs-cms/settings.json',
+      'project:restored',
+    ]
+  );
+  assert.deepEqual(merge.counts, {
+    pages: 2,
+    assets: 1,
+    fileCollisions: 0,
+    added: 7,
+    skipped: 0,
+    collisions: 0,
+    jsonCreate: 7,
+    jsonUpdate: 0,
+  });
+
+  // Fallback registration defaults derive from the original slug.
+  assert.deepEqual(merge.registration, {
+    slug: 'restored',
+    name: 'Voxelworld',
+    description: '',
+    accent: FALLBACK_ACCENT,
+    accentLight: FALLBACK_ACCENT_LIGHT,
+    order: 1,
+    fromManifest: false,
+  });
+  assert.deepEqual(
+    merge.jsonFiles.map((file) => [file.path, file.action, file.expectedSha]),
+    [
+      [CMS_PATHS.templates, 'create', null],
+      [CMS_PATHS.snippets, 'create', null],
+      [CMS_PATHS.blocks, 'create', null],
+      [CMS_PATHS.folders, 'create', null],
+      [CMS_PATHS.redirects, 'create', null],
+      [CMS_PATHS.settings, 'create', null],
+      ['src/data/projects.json', 'create', null],
+    ]
+  );
+  const jsonByPath = new Map(merge.jsonFiles.map((file) => [file.path, file]));
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.templates)!.content), { version: 1, templates: [{ ...customTemplate, builtin: false }] });
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.snippets)!.content), { version: 1, snippets: sampleSnippets });
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.blocks)!.content), { version: 1, blocks: sampleBlocks });
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.folders)!.content).folders.map((folder: FolderMetadata) => folder.path), [CONTENT_ROOT + '/restored/guides']);
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.redirects)!.content), { version: 1, redirects: sampleRedirects });
+  assert.deepEqual(JSON.parse(jsonByPath.get(CMS_PATHS.settings)!.content), sampleSettings);
+  const projectsFile = jsonByPath.get('src/data/projects.json')!;
+  assert.ok(projectsFile.content.endsWith('\n'));
+  assert.deepEqual(JSON.parse(projectsFile.content), [
+    { slug: 'restored', name: 'Voxelworld', description: '', accent: FALLBACK_ACCENT, accentLight: FALLBACK_ACCENT_LIGHT, order: 1 },
+  ]);
+
+  // The single commit plan contains every page, asset and JSON file with pinned expectations.
+  const commit = buildRestoreCommit(plan, { message: 'chore(cms): restore backup into restored', merge });
+  assert.equal(commit.files.length, 10);
+  assert.equal(Object.keys(commit.expectedShas).length, 10);
+  for (const path of Object.keys(commit.expectedShas)) assert.equal(commit.expectedShas[path], null);
+  assert.equal(commit.skipped.length, 0);
+  assert.deepEqual(commit.warnings, []);
+  assert.equal(commit.message, 'chore(cms): restore backup into restored');
+  assert.deepEqual(
+    commit.files.map((file) => file.path).sort(),
+    [
+      CONTENT_ROOT + '/restored/guides/saving.mdx',
+      CONTENT_ROOT + '/restored/images/shot.png',
+      CONTENT_ROOT + '/restored/index.mdx',
+      CMS_PATHS.blocks,
+      CMS_PATHS.folders,
+      CMS_PATHS.redirects,
+      CMS_PATHS.snippets,
+      CMS_PATHS.settings,
+      CMS_PATHS.templates,
+      'src/data/projects.json',
+    ].sort()
+  );
+  // Legacy buildRestoreCommit(plan) remains page/asset-only.
+  assert.equal(buildRestoreCommit(plan).files.length, 3);
+  assert.throws(() => buildRestoreCommit(plan, { merge: { ...merge, valid: false, errors: ['bad merge'] } }), /invalid restore merge/i);
+});
+
+test('mergeBackupRestore preserves existing projects/CMS entries and unknown fields while skipping collisions', () => {
+  const newTemplate: CmsTemplate = { ...customTemplate, id: 'new-template', name: 'New Template' };
+  const newBlock: ReusableBlock = { ...sampleBlocks[0], id: 'new-block', name: 'New block' };
+  const archiveRedirects: RedirectRule[] = [
+    { id: 'old-guide', source: '/voxelworld/old-guide/', destination: '/voxelworld/guides/', status: 301, enabled: true },
+    { id: 'legacy-source', source: '/legacy/old/', destination: '/new/', status: 302, enabled: true },
+    { id: 'fresh-rule', source: '/fresh-rule/', destination: '/voxelworld/guides/', status: 301, enabled: true },
+    { id: 'bad-source', source: 'not-a-path', destination: '/x/', status: 301, enabled: true },
+  ];
+  const backup = exportProjectArchive({
+    projectSlug: 'voxelworld',
+    project: { name: 'Restored Project', description: 'From backup', accent: '#ABCDEF', accentLight: '#123456', order: 2 },
+    pages: [{ path: 'src/content/docs/voxelworld/index.mdx', text: indexPageText }],
+    images: [{ path: 'src/content/docs/voxelworld/images/shot.png', base64: bytesToBase64(IMAGE_BYTES) }],
+    templates: [customTemplate, newTemplate],
+    snippets: sampleSnippets,
+    blocks: [sampleBlocks[0], newBlock],
+    folders: sampleFolders,
+    redirects: archiveRedirects,
+    settings: sampleSettings,
+    exportedAt: EXPORTED_AT,
+  });
+
+  const existingTemplates = {
+    version: 1,
+    templates: [{ ...customTemplate, builtin: false, description: 'Existing kept', customTemplateField: 'keep' }],
+    templateNote: 'keep',
+  };
+  const existingSnippet: CmsSnippet = {
+    id: 'existing-snippet',
+    name: 'Existing snippet',
+    description: '',
+    category: 'General',
+    language: 'text',
+    content: 'existing',
+    tags: [],
+  };
+  const existingSnippets = { version: 1, snippets: [existingSnippet], snippetNote: 'keep' };
+  const existingBlock = { ...sampleBlocks[0], name: 'Existing block', customBlockField: 'keep' };
+  const existingBlocks = {
+    version: 1,
+    blocks: [existingBlock],
+    references: { 'src/content/docs/voxelworld/index.mdx': ['shared-warning'] },
+    blockNote: 'keep',
+  };
+  const existingFolders = {
+    version: 1,
+    folders: [
+      { path: CONTENT_ROOT + '/restored/guides', description: 'Existing folder metadata', updatedAt: '2025-01-01T00:00:00.000Z', customFolderField: 'keep' },
+      { path: CONTENT_ROOT + '/voxelworld/guides', description: 'Unrelated folder', updatedAt: '2025-01-01T00:00:00.000Z' },
+    ],
+    folderNote: 'keep',
+  };
+  const existingRedirects = {
+    version: 1,
+    redirects: [
+      { id: 'old-guide', source: '/different-source/', destination: '/x/', status: 301, enabled: true, customRedirectField: 'keep' },
+      { id: 'other-id', source: '/legacy/old/', destination: '/y/', status: 301, enabled: true },
+    ],
+    redirectNote: 'keep',
+  };
+  const existingSettings = {
+    version: 1,
+    analytics: { provider: 'plausible', siteId: 'site' },
+    workspace: { defaultProject: 'other' },
+    customSetting: 'keep',
+  };
+  const existingProjects = [
+    {
+      slug: 'voxelworld',
+      name: 'Voxel World',
+      description: 'Existing',
+      accent: '#111111',
+      accentLight: '#222222',
+      order: 1,
+      customProjectField: 'keep',
+    },
+    { slug: 'other', name: 'Other', extra: { nested: true }, order: 5 },
+  ];
+  const existingState: RestoreExistingState = {
+    templates: { text: JSON.stringify(existingTemplates, null, 2) + '\n', sha: 'sha-templates' },
+    snippets: { text: JSON.stringify(existingSnippets, null, 2) + '\n', sha: 'sha-snippets' },
+    blocks: { text: JSON.stringify(existingBlocks, null, 2) + '\n', sha: 'sha-blocks' },
+    folders: { text: JSON.stringify(existingFolders, null, 2) + '\n', sha: 'sha-folders' },
+    redirects: { text: JSON.stringify(existingRedirects, null, 2) + '\n', sha: 'sha-redirects' },
+    settings: { text: JSON.stringify(existingSettings, null, 2) + '\n', sha: 'sha-settings' },
+    projects: { text: JSON.stringify(existingProjects, null, 2) + '\n', sha: 'sha-projects' },
+    projectsFile: 'src/data/projects.json',
+  };
+
+  const plan = restoreBackupPlan(backup.bytes, { targetProjectSlug: 'restored' });
+  assert.equal(plan.valid, true, plan.errors.join('; '));
+  const merge = mergeBackupRestore(plan, existingState);
+  assert.equal(merge.valid, true, merge.errors.join('; '));
+  assert.deepEqual(merge.errors, []);
+  assert.deepEqual(merge.registration, {
+    slug: 'restored',
+    name: 'Restored Project',
+    description: 'From backup',
+    accent: '#abcdef',
+    accentLight: '#123456',
+    order: 2,
+    fromManifest: true,
+  });
+  assert.deepEqual(
+    merge.added.map((entry) => entry.kind + ':' + entry.key),
+    ['template:new-template', 'snippet:note-snippet', 'block:new-block', 'redirect:fresh-rule', 'project:restored']
+  );
+  assert.deepEqual(
+    merge.collisions.map((entry) => entry.kind + ':' + entry.key),
+    [
+      'template:team-guide',
+      'block:shared-warning',
+      'folder:' + CONTENT_ROOT + '/restored/guides',
+      'redirect:old-guide',
+      'redirect:legacy-source',
+      'settings:' + CMS_PATHS.settings,
+    ]
+  );
+  assert.deepEqual(
+    merge.skipped.map((entry) => entry.kind + ':' + entry.key),
+    [
+      'template:team-guide',
+      'block:shared-warning',
+      'folder:' + CONTENT_ROOT + '/restored/guides',
+      'redirect:old-guide',
+      'redirect:legacy-source',
+      'redirect:bad-source',
+      'settings:' + CMS_PATHS.settings,
+    ]
+  );
+  assert.ok(merge.skipped.every((entry) => typeof entry.reason === 'string' && entry.reason.length > 0));
+  assert.ok(merge.warnings.some((warning) => /Redirect "bad-source" skipped/.test(warning)));
+  assert.ok(merge.warnings.some((warning) => /already exists/.test(warning)));
+  assert.deepEqual(merge.counts, {
+    pages: 1,
+    assets: 1,
+    fileCollisions: 0,
+    added: 5,
+    skipped: 7,
+    collisions: 6,
+    jsonCreate: 0,
+    jsonUpdate: 5,
+  });
+
+  assert.deepEqual(
+    merge.jsonFiles.map((file) => [file.path, file.action, file.expectedSha]),
+    [
+      [CMS_PATHS.templates, 'update', 'sha-templates'],
+      [CMS_PATHS.snippets, 'update', 'sha-snippets'],
+      [CMS_PATHS.blocks, 'update', 'sha-blocks'],
+      [CMS_PATHS.redirects, 'update', 'sha-redirects'],
+      ['src/data/projects.json', 'update', 'sha-projects'],
+    ]
+  );
+  const byPath = new Map(merge.jsonFiles.map((file) => [file.path, file]));
+  assert.equal(byPath.has(CMS_PATHS.folders), false, 'all-colliding folders file is not rewritten');
+  assert.equal(byPath.has(CMS_PATHS.settings), false, 'existing settings are preserved');
+
+  const templatesNext = JSON.parse(byPath.get(CMS_PATHS.templates)!.content);
+  assert.equal(templatesNext.templateNote, 'keep');
+  assert.deepEqual(templatesNext.templates[0], existingTemplates.templates[0]);
+  assert.equal(templatesNext.templates[1].id, 'new-template');
+  assert.equal(templatesNext.templates.length, 2);
+
+  const snippetsNext = JSON.parse(byPath.get(CMS_PATHS.snippets)!.content);
+  assert.equal(snippetsNext.snippetNote, 'keep');
+  assert.deepEqual(snippetsNext.snippets[0], existingSnippet);
+  assert.deepEqual(snippetsNext.snippets[1], sampleSnippets[0]);
+
+  const blocksNext = JSON.parse(byPath.get(CMS_PATHS.blocks)!.content);
+  assert.equal(blocksNext.blockNote, 'keep');
+  assert.deepEqual(blocksNext.references, existingBlocks.references);
+  assert.deepEqual(blocksNext.blocks[0], existingBlock);
+  assert.equal(blocksNext.blocks[1].id, 'new-block');
+
+  const redirectsNext = JSON.parse(byPath.get(CMS_PATHS.redirects)!.content);
+  assert.equal(redirectsNext.redirectNote, 'keep');
+  assert.deepEqual(redirectsNext.redirects[0], existingRedirects.redirects[0]);
+  assert.deepEqual(redirectsNext.redirects[1], existingRedirects.redirects[1]);
+  assert.equal(redirectsNext.redirects.length, 3);
+  assert.equal(redirectsNext.redirects[2].id, 'fresh-rule');
+
+  const projectsNext = JSON.parse(byPath.get('src/data/projects.json')!.content);
+  assert.deepEqual(projectsNext, [
+    ...existingProjects,
+    {
+      slug: 'restored',
+      name: 'Restored Project',
+      description: 'From backup',
+      accent: '#abcdef',
+      accentLight: '#123456',
+      order: 2,
+    },
+  ]);
+  assert.equal(
+    byPath.get('src/data/projects.json')!.content,
+    JSON.stringify(projectsNext, null, 2) + '\n'
+  );
+
+  // The commit updates existing JSON with their pinned SHAs and creates pages/assets only.
+  const commit = buildRestoreCommit(plan, { message: 'chore(cms): restore backup into restored', merge });
+  assert.deepEqual(commit.files.map((file) => file.path).sort(), [
+    CONTENT_ROOT + '/restored/images/shot.png',
+    CONTENT_ROOT + '/restored/index.mdx',
+    CMS_PATHS.blocks,
+    'src/data/projects.json',
+    CMS_PATHS.redirects,
+    CMS_PATHS.snippets,
+    CMS_PATHS.templates,
+  ].sort());
+  for (const [path, sha] of [
+    [CONTENT_ROOT + '/restored/index.mdx', null],
+    [CONTENT_ROOT + '/restored/images/shot.png', null],
+    [CMS_PATHS.templates, 'sha-templates'],
+    [CMS_PATHS.snippets, 'sha-snippets'],
+    [CMS_PATHS.blocks, 'sha-blocks'],
+    [CMS_PATHS.redirects, 'sha-redirects'],
+    ['src/data/projects.json', 'sha-projects'],
+  ] as const) {
+    assert.equal(commit.expectedShas[path], sha, path);
+  }
+  assert.equal(commit.skipped.length, merge.skipped.length);
+  assert.deepEqual(commit.warnings, merge.warnings);
+});
+
+test('mergeBackupRestore refuses corrupt existing JSON, missing SHAs and already-registered slugs', () => {
+  const plan = restoreBackupPlan(sampleExport().bytes, { targetProjectSlug: 'restored' });
+  const base: RestoreExistingState = { projects: { text: null, sha: null }, projectsFile: 'src/data/projects.json' };
+
+  const corruptTemplates = mergeBackupRestore(plan, { ...base, templates: { text: '{oops', sha: 'sha-t' } });
+  assert.equal(corruptTemplates.valid, false);
+  assert.ok(corruptTemplates.errors.some((error) => /\.docs-cms\/templates\.json is not valid JSON/.test(error)));
+
+  const missingSha = mergeBackupRestore(plan, {
+    ...base,
+    templates: { text: JSON.stringify({ version: 1, templates: [] }), sha: null },
+  });
+  assert.equal(missingSha.valid, false);
+  assert.ok(missingSha.errors.some((error) => /blob SHA/.test(error)));
+
+  const invalidTemplatesShape = mergeBackupRestore(plan, {
+    ...base,
+    templates: { text: JSON.stringify({ version: 1, templates: 'bad' }), sha: 'sha-t' },
+  });
+  assert.equal(invalidTemplatesShape.valid, false);
+  assert.ok(invalidTemplatesShape.errors.some((error) => /templates\.json is invalid/.test(error)));
+
+  const invalidSettings = mergeBackupRestore(plan, {
+    ...base,
+    settings: { text: JSON.stringify({ version: 2 }), sha: 'sha-s' },
+  });
+  assert.equal(invalidSettings.valid, false);
+  assert.ok(invalidSettings.errors.some((error) => /settings\.json is invalid/.test(error)));
+
+  const invalidRedirects = mergeBackupRestore(plan, {
+    ...base,
+    redirects: {
+      text: JSON.stringify({ version: 1, redirects: [{ id: 'dup', source: '/a', destination: '/b', status: 301, enabled: true }, { id: 'dup', source: '/c', destination: '/d', status: 301, enabled: true }] }),
+      sha: 'sha-r',
+    },
+  });
+  assert.equal(invalidRedirects.valid, false);
+  assert.ok(invalidRedirects.errors.some((error) => /redirects\.json is invalid/.test(error)));
+
+  const invalidFolders = mergeBackupRestore(plan, {
+    ...base,
+    folders: { text: JSON.stringify({ version: 1, folders: [{ path: '../escape', description: '', updatedAt: '' }] }), sha: 'sha-f' },
+  });
+  assert.equal(invalidFolders.valid, false);
+  assert.ok(invalidFolders.errors.some((error) => /folders\.json is invalid/.test(error)));
+
+  const corruptProjects = mergeBackupRestore(plan, { projects: { text: '[oops', sha: 'sha-p' }, projectsFile: 'src/data/projects.json' });
+  assert.equal(corruptProjects.valid, false);
+  assert.ok(corruptProjects.errors.some((error) => /src\/data\/projects\.json is not valid JSON/.test(error)));
+
+  const nonArrayProjects = mergeBackupRestore(plan, {
+    projects: { text: JSON.stringify({ projects: [] }), sha: 'sha-p' },
+    projectsFile: 'src/data/projects.json',
+  });
+  assert.equal(nonArrayProjects.valid, false);
+  assert.ok(nonArrayProjects.errors.some((error) => /must be a JSON array/.test(error)));
+
+  const invalidEntryProjects = mergeBackupRestore(plan, {
+    projects: { text: JSON.stringify([{ name: 'No slug' }]), sha: 'sha-p' },
+    projectsFile: 'src/data/projects.json',
+  });
+  assert.equal(invalidEntryProjects.valid, false);
+  assert.ok(invalidEntryProjects.errors.some((error) => /entry 1 is invalid/.test(error)));
+
+  const registered = mergeBackupRestore(plan, {
+    ...base,
+    projects: { text: JSON.stringify([{ slug: 'restored', name: 'Already there', unknown: true }]), sha: 'sha-p' },
+  });
+  assert.equal(registered.valid, false);
+  assert.equal(registered.registration, null);
+  assert.ok(registered.errors.some((error) => /already registered/.test(error)));
+  assert.ok(registered.collisions.some((entry) => entry.kind === 'project' && entry.key === 'restored'));
+  assert.equal(registered.jsonFiles.some((file) => file.path === 'src/data/projects.json'), false);
+
+  const unsafeProjectsPath = mergeBackupRestore(plan, { projects: { text: null, sha: null }, projectsFile: '../projects.json' });
+  assert.equal(unsafeProjectsPath.valid, false);
+  assert.ok(unsafeProjectsPath.errors.some((error) => /not a safe repository path/.test(error)));
+});
+
+test('guarded complete restore commit is atomic and rejects stale head or expectedSha mismatch', async () => {
+  const REPO = 'ITSSELINASOON/project-documentation';
+  const files = new Map<string, { content: string; encoding: string }>();
+  const existingTemplate: CmsTemplate = { ...customTemplate, id: 'existing-template', name: 'Existing Template', builtin: false };
+  files.set(CMS_PATHS.templates, {
+    content: JSON.stringify({ version: 1, templates: [existingTemplate] }, null, 2) + '\n',
+    encoding: 'utf8',
+  });
+  files.set('src/data/projects.json', {
+    content: JSON.stringify([{ slug: 'voxelworld', name: 'Voxel World', description: '', accent: FALLBACK_ACCENT, accentLight: FALLBACK_ACCENT_LIGHT, order: 1 }], null, 2) + '\n',
+    encoding: 'utf8',
+  });
+  const fake = createFakeGitHub({ repo: REPO, branch: 'main', files });
+  const client = new GitHubClient({
+    repo: REPO,
+    branch: 'main',
+    token: 'test-token',
+    fetchImpl: async (url, init) => {
+      const result = await fake.handle(init?.method || 'GET', url, init?.body ? String(init.body) : '');
+      return new Response(result.body, { status: result.status, headers: result.headers });
+    },
+  });
+  const backup = exportProjectArchive({
+    projectSlug: 'voxelworld',
+    project: { name: 'Restored Project', description: 'From backup', accent: '#abcdef', accentLight: '#123456', order: 2 },
+    pages: [{ path: 'src/content/docs/voxelworld/index.mdx', text: indexPageText }],
+    templates: [customTemplate],
+    snippets: sampleSnippets,
+    blocks: sampleBlocks,
+    folders: sampleFolders,
+    redirects: sampleRedirects,
+    settings: sampleSettings,
+    exportedAt: EXPORTED_AT,
+  });
+
+  async function previewAt(slug: string) {
+    const head = await client.resolveHead();
+    const read = async (path: string) => {
+      const file = await client.readTextAt(path, head);
+      return { text: file?.text ?? null, sha: file?.sha ?? null };
+    };
+    const state: RestoreExistingState = {
+      templates: await read(CMS_PATHS.templates),
+      snippets: await read(CMS_PATHS.snippets),
+      blocks: await read(CMS_PATHS.blocks),
+      folders: await read(CMS_PATHS.folders),
+      redirects: await read(CMS_PATHS.redirects),
+      settings: await read(CMS_PATHS.settings),
+      projects: await read('src/data/projects.json'),
+      projectsFile: 'src/data/projects.json',
+    };
+    const plan = restoreBackupPlan(backup.bytes, { targetProjectSlug: slug, contentRoot: CONTENT_ROOT });
+    const merge = mergeBackupRestore(plan, state);
+    assert.equal(merge.valid, true, merge.errors.join('; '));
+    const commit = buildRestoreCommit(plan, { message: 'chore(cms): restore backup into ' + slug, merge });
+    return { head, plan, merge, commit };
+  }
+
+  const stale = await previewAt('restored');
+  // A concurrent commit moves the branch head; the stale preview must not commit.
+  await client.commitFiles({ message: 'docs: concurrent change', files: [{ path: 'notes.txt', content: 'changed\n' }] });
+  const commitsBefore = fake.commits.length;
+  await assert.rejects(
+    () =>
+      commitPrepared(client, {
+        message: stale.commit.message,
+        files: stale.commit.files.map((file) => ({ path: file.path, content: file.content, encoding: file.encoding })),
+        expectedShas: stale.commit.expectedShas,
+        expectedHeadSha: stale.head,
+      }),
+    (err: unknown) => err instanceof GitHubError && err.kind === 'conflict'
+  );
+  assert.equal(fake.commits.length, commitsBefore);
+  assert.equal(fake.getFile(CONTENT_ROOT + '/restored/index.mdx'), null);
+
+  const fresh = await previewAt('restored');
+  assert.notEqual(fresh.head, stale.head);
+  // Same head, but a touched existing file's expected blob SHA does not match.
+  const wrongShas = { ...fresh.commit.expectedShas, [CMS_PATHS.templates]: '0000000000000000000000000000000000000000' };
+  await assert.rejects(
+    () =>
+      commitPrepared(client, {
+        message: fresh.commit.message,
+        files: fresh.commit.files.map((file) => ({ path: file.path, content: file.content, encoding: file.encoding })),
+        expectedShas: wrongShas,
+        expectedHeadSha: fresh.head,
+      }),
+    (err: unknown) => err instanceof GitHubError && err.kind === 'conflict'
+  );
+  assert.equal(fake.commits.length, commitsBefore);
+  assert.equal(fake.getFile(CONTENT_ROOT + '/restored/index.mdx'), null);
+
+  const result = await commitPrepared(client, {
+    message: fresh.commit.message,
+    files: fresh.commit.files.map((file) => ({ path: file.path, content: file.content, encoding: file.encoding })),
+    expectedShas: fresh.commit.expectedShas,
+    expectedHeadSha: fresh.head,
+  });
+  assert.ok(result.commitSha);
+  assert.equal(fake.commits.length, commitsBefore + 1, 'one atomic commit wrote all restored files');
+  assert.equal(fake.getFile(CONTENT_ROOT + '/restored/index.mdx')?.text, indexPageText);
+  assert.equal(fake.getFile('notes.txt')?.text, 'changed\n', 'unrelated concurrent file is preserved');
+  const projectsNext = JSON.parse(fake.getFile('src/data/projects.json')?.text ?? '[]');
+  assert.equal(projectsNext.length, 2);
+  assert.deepEqual(projectsNext[0].slug, 'voxelworld');
+  assert.deepEqual(projectsNext[1], {
+    slug: 'restored',
+    name: 'Restored Project',
+    description: 'From backup',
+    accent: '#abcdef',
+    accentLight: '#123456',
+    order: 2,
+  });
+  const templatesNext = JSON.parse(fake.getFile(CMS_PATHS.templates)?.text ?? '{}');
+  assert.deepEqual(templatesNext.templates.map((template: CmsTemplate) => template.id), ['existing-template', 'team-guide']);
+  assert.deepEqual(JSON.parse(fake.getFile(CMS_PATHS.snippets)?.text ?? '{}').snippets, sampleSnippets);
+  assert.ok(fake.getFile(CMS_PATHS.folders)?.text.includes(CONTENT_ROOT + '/restored/guides'));
+  assert.deepEqual(JSON.parse(fake.getFile(CMS_PATHS.settings)?.text ?? 'null'), sampleSettings);
 });

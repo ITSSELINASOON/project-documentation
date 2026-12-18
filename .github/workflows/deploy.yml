@@ -7,8 +7,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -35,6 +33,8 @@ jobs:
           cache: pnpm
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Validate workflows
+        run: node scripts/validate-workflows.mjs
       - name: Typecheck
         run: pnpm typecheck
       - name: Test
@@ -46,9 +46,44 @@ jobs:
         with:
           path: dist
 
-  deploy:
-    needs: build
+  e2e:
     runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Locate browser
+        # GitHub's ubuntu-latest image ships Chrome; fall back to any Chromium-family binary
+        # and fail early instead of relying on one hard-coded path.
+        run: |
+          browser="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$browser" ]; then
+            echo "::error::No Chromium-family browser found on the runner"
+            exit 1
+          fi
+          echo "E2E_BROWSER=$browser" >> "$GITHUB_ENV"
+      - name: End-to-end test
+        run: pnpm test:e2e
+
+  deploy:
+    needs: [build, e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

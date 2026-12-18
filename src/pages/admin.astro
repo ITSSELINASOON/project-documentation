@@ -4,9 +4,23 @@ import '../styles/admin.css';
 import '../styles/editor.css';
 import '../styles/studio.css';
 import { REPO } from '../../site.config.mjs';
+import {
+  ANALYTICS_ALLOWED_ORIGINS_META,
+  ANALYTICS_ORIGINS_ENV,
+  buildAnalyticsAllowedOrigins,
+  buildAnalyticsConnectSrc,
+} from '../lib/cms/analytics.ts';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '') + '/';
-const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://raw.githubusercontent.com; connect-src https://api.github.com; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+const analyticsOriginsExtra =
+  (typeof process !== 'undefined' && process.env?.[ANALYTICS_ORIGINS_ENV]) ||
+  import.meta.env.CMS_ANALYTICS_ORIGINS ||
+  '';
+const ANALYTICS_ALLOWED_ORIGINS = buildAnalyticsAllowedOrigins(analyticsOriginsExtra);
+const CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://raw.githubusercontent.com; connect-src " +
+  buildAnalyticsConnectSrc(analyticsOriginsExtra) +
+  "; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..700&family=Inter:wght@400..600&family=JetBrains+Mono:wght@400;500&display=swap";
 ---
 
@@ -18,6 +32,7 @@ const FONTS = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz
     <meta name="robots" content="noindex, nofollow" />
     <meta name="referrer" content="no-referrer" />
     <meta http-equiv="content-security-policy" content={CSP} />
+    <meta name={ANALYTICS_ALLOWED_ORIGINS_META} content={ANALYTICS_ALLOWED_ORIGINS.join(', ')} />
     <title>Console · Documentation</title>
     <link rel="icon" href={base + 'favicon.svg'} />
     <link rel="preconnect" href="https://fonts.googleapis.com" />

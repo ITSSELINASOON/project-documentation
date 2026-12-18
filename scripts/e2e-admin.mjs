@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchBrowser, sleep } from './e2e/cdp.mjs';
 import { createFakeGitHub, loadRepository } from './e2e/fake-github.mjs';
@@ -91,6 +91,10 @@ async function startServer() {
 }
 
 const fake = createFakeGitHub({ repo: REPO, branch: BRANCH, files: loadRepository(root) });
+const analyticsProbe = {
+  proxyRequests: [],
+  unexpectedRequests: [],
+};
 let server = null;
 let browser = null;
 const failures = [];
@@ -110,24 +114,128 @@ function headerEntries(headers) {
   return Object.entries(headers).map(([name, value]) => ({ name, value }));
 }
 
-async function installFakeGitHub(page) {
-  await page.send('Fetch.enable', { patterns: [{ urlPattern: 'https://api.github.com/*' }] });
+function requestHeader(headers, name) {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers || {})) {
+    if (key.toLowerCase() === wanted) return String(value);
+  }
+  return '';
+}
+
+async function installFakeGitHub(page, pageOrigin) {
+  const proxyPrefix = pageOrigin + '/analytics/';
+  const probePrefixes = ['https://evil.example/', 'https://untrusted.example/', 'http://untrusted.example/'];
+  await page.send('Fetch.enable', {
+    patterns: [
+      { urlPattern: 'https://api.github.com/*' },
+      { urlPattern: proxyPrefix + '*' },
+      ...probePrefixes.map((prefix) => ({ urlPattern: prefix + '*' })),
+    ],
+  });
   page.onFetch(async (params, { send }) => {
-    if (params.request.method === 'OPTIONS') {
+    const requestUrl = params.request.url;
+    const method = params.request.method;
+    const requestHeaders = params.request.headers || {};
+
+    if (requestUrl.startsWith(proxyPrefix)) {
+      analyticsProbe.proxyRequests.push({ method, url: requestUrl, headers: requestHeaders });
+      const corsHeaders = [
+        { name: 'access-control-allow-origin', value: pageOrigin },
+        { name: 'access-control-allow-methods', value: 'GET,OPTIONS' },
+        {
+          name: 'access-control-allow-headers',
+          value: requestHeader(requestHeaders, 'access-control-request-headers') || 'authorization, accept',
+        },
+      ];
+      if (method === 'OPTIONS') {
+        await send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: 204,
+          responseHeaders: corsHeaders,
+          body: '',
+        });
+        return;
+      }
+      let payload = { ok: true };
+      if (requestUrl.includes('/api/websites/site-1/stats')) {
+        payload = { pageviews: 1234, visitors: 321, visits: 400, bounces: 80, totaltime: 3600 };
+      } else if (requestUrl.includes('/metrics?')) {
+        const type = new URL(requestUrl).searchParams.get('type');
+        if (type === 'path') payload = [{ x: '/voxelworld/', y: 900 }, { x: '/voxelworld/guides/rendering/', y: 334 }];
+        else if (type === 'referrer') payload = [{ x: 'github.com', y: 42 }];
+        else if (type === 'device') payload = [{ x: 'desktop', y: 300 }];
+        else if (type === 'country') payload = [{ x: 'US', y: 200 }];
+        else payload = [];
+      } else if (requestUrl.includes('/csp-self-probe')) {
+        payload = { ok: true, probe: 'self' };
+      }
+      await send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [
+          { name: 'content-type', value: 'application/json; charset=utf-8' },
+          { name: 'cache-control', value: 'no-store' },
+          ...corsHeaders,
+        ],
+        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+      });
+      return;
+    }
+
+    if (probePrefixes.some((prefix) => requestUrl.startsWith(prefix))) {
+      // If CSP or provider validation regresses, record the request and answer
+      // it locally so the test fails deterministically without real network I/O.
+      analyticsProbe.unexpectedRequests.push({ method, url: requestUrl, headers: requestHeaders });
+      if (method === 'OPTIONS') {
+        await send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: 204,
+          responseHeaders: [
+            { name: 'access-control-allow-origin', value: '*' },
+            { name: 'access-control-allow-methods', value: 'GET,OPTIONS' },
+            {
+              name: 'access-control-allow-headers',
+              value: requestHeader(requestHeaders, 'access-control-request-headers') || 'authorization, accept',
+            },
+          ],
+          body: '',
+        });
+        return;
+      }
+      await send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [
+          { name: 'content-type', value: 'application/json; charset=utf-8' },
+          { name: 'access-control-allow-origin', value: '*' },
+        ],
+        body: Buffer.from(JSON.stringify({ ok: true })).toString('base64'),
+      });
+      return;
+    }
+
+    if (method === 'OPTIONS') {
+      // The console sends Authorization, Content-Type and X-GitHub-Api-Version.
+      // Echo the browser's requested headers so normal CORS preflight succeeds.
+      const requestedHeaders = requestHeader(requestHeaders, 'access-control-request-headers');
       await send('Fetch.fulfillRequest', {
         requestId: params.requestId,
         responseCode: 204,
         responseHeaders: [
           { name: 'access-control-allow-origin', value: '*' },
           { name: 'access-control-allow-methods', value: 'GET,PUT,POST,PATCH,DELETE,OPTIONS' },
-          { name: 'access-control-allow-headers', value: 'authorization, content-type' },
+          {
+            name: 'access-control-allow-headers',
+            value: requestedHeaders || 'authorization, content-type, x-github-api-version',
+          },
+          { name: 'access-control-max-age', value: '600' },
         ],
         body: '',
       });
       return;
     }
     try {
-      const response = await fake.handle(params.request.method, params.request.url, params.request.postData || '');
+      const response = await fake.handle(method, requestUrl, params.request.postData || '');
       const headers = headerEntries(response.headers);
       headers.push({ name: 'access-control-allow-origin', value: '*' });
       await send('Fetch.fulfillRequest', {
@@ -140,7 +248,10 @@ async function installFakeGitHub(page) {
       await send('Fetch.fulfillRequest', {
         requestId: params.requestId,
         responseCode: 500,
-        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        responseHeaders: [
+          { name: 'content-type', value: 'application/json' },
+          { name: 'access-control-allow-origin', value: '*' },
+        ],
         body: Buffer.from(JSON.stringify({ message: String(err) })).toString('base64'),
       });
     }
@@ -162,8 +273,13 @@ async function main() {
     log('Started the dev server at ' + origin);
   }
   browser = await launchBrowser({ width: 1600, height: 1100 });
+  assert.ok(
+    !browser.args.includes('--disable-web-security') &&
+      !browser.args.includes('--allow-running-insecure-content'),
+    'E2E must run with normal browser security checks enabled'
+  );
   await browser.enable();
-  await installFakeGitHub(browser);
+  await installFakeGitHub(browser, origin);
 
   const key = async (keyName, code, vk, modifiers = 0) => {
     await browser.send('Input.dispatchKeyEvent', {
@@ -2405,7 +2521,7 @@ async function main() {
       const file = fake.getFile('.docs-cms/collaboration.json');
       return Boolean(file && /E2E review of blocks guide/.test(file.text));
     }, 'review request committed');
-    await browser.waitFor("!!document.querySelector('[data-testid=review-detail]')", 'review detail shown', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=review-note]')", 'created review detail shown', 30000);
     await browser.fill('[data-testid=review-note]', 'Looks good in e2e.');
     await browser.click('[data-testid=review-submit-decision]');
     await waitUntil(() => {
@@ -2417,6 +2533,11 @@ async function main() {
         return false;
       }
     }, 'review approval committed');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=review-decisions]')?.innerText.includes('Looks good in e2e.')",
+      'review decision rendered',
+      30000
+    );
 
     await browser.click('[data-testid=collab-tab-comments]');
     await browser.waitFor("!!document.querySelector('[data-testid=comment-new-body]')", 'comment form loaded', 30000);
@@ -2599,6 +2720,220 @@ async function main() {
     await browser.screenshot(join(shots, '33-studio-insights.png'));
   });
 
+  await step('browser security: analytics CSP, same-origin proxy and provider endpoint confirmation', async () => {
+    // 1. CSP meta policy emitted on the real admin page.
+    const csp = await browser.evaluate(
+      "document.querySelector('meta[http-equiv=\"content-security-policy\"]')?.getAttribute('content') || ''"
+    );
+    assert.ok(csp, 'admin page must declare a Content-Security-Policy meta tag');
+    const directives = new Map();
+    for (const part of csp.split(';')) {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length) directives.set(tokens[0].toLowerCase(), tokens.slice(1));
+    }
+    const connectSrc = directives.get('connect-src') || [];
+    for (const allowedOrigin of [
+      "'self'",
+      'https://api.github.com',
+      'https://plausible.io',
+      'https://analyticsdata.googleapis.com',
+    ]) {
+      assert.ok(
+        connectSrc.includes(allowedOrigin),
+        'CSP connect-src must include ' + allowedOrigin + ' (got: ' + connectSrc.join(' ') + ')'
+      );
+    }
+    assert.equal(
+      connectSrc.some((token) => token.includes('evil.example') || token.includes('untrusted.example')),
+      false,
+      'CSP connect-src must not allow untrusted origins'
+    );
+    assert.equal(
+      connectSrc.some((token) => token === '*' || token.includes('*')),
+      false,
+      'CSP connect-src must not use wildcard origins'
+    );
+    assert.ok(directives.get('default-src')?.includes("'self'"), 'CSP default-src stays self');
+    assert.ok(directives.get('frame-src')?.includes("'self'"), 'CSP frame-src stays self');
+    assert.equal(directives.get('object-src')?.includes("'none'"), true, 'CSP object-src stays none');
+
+    const allowedMeta = await browser.evaluate(
+      "document.querySelector('meta[name=\"cms-analytics-allowed-origins\"]')?.getAttribute('content') || ''"
+    );
+    const allowedOrigins = allowedMeta
+      .split(',')
+      .map((value) => value.trim())
+      .filter(Boolean);
+    for (const allowedOrigin of ['https://plausible.io', 'https://analyticsdata.googleapis.com']) {
+      assert.ok(allowedOrigins.includes(allowedOrigin), 'analytics allowlist meta must include ' + allowedOrigin);
+    }
+    assert.equal(
+      allowedOrigins.some((value) => value.includes('evil.example') || value.includes('untrusted.example')),
+      false,
+      'analytics allowlist meta must not include untrusted origins'
+    );
+
+    // 2. Real browser CSP enforcement: an untrusted origin is blocked before any network request.
+    await browser.evaluate(
+      "(() => { window.__cspViolations = []; document.addEventListener('securitypolicyviolation', (event) => { window.__cspViolations.push({ blockedURI: event.blockedURI, violatedDirective: event.violatedDirective, effectiveDirective: event.effectiveDirective }); }); return true; })()"
+    );
+    const blockedProbe = await browser.evaluate(
+      "(async () => { try { const response = await fetch('https://evil.example/csp-probe'); return { blocked: false, status: response.status }; } catch (error) { return { blocked: true, name: error?.name || '', message: String(error?.message || error) }; } })()"
+    );
+    assert.equal(blockedProbe.blocked, true, 'fetch to an origin outside connect-src must be rejected');
+    const violation = await browser.waitFor(
+      "window.__cspViolations.find((entry) => entry.blockedURI.includes('evil.example')) || null",
+      'securitypolicyviolation for evil.example'
+    );
+    assert.match(violation.effectiveDirective || violation.violatedDirective, /connect-src/i);
+    assert.equal(
+      analyticsProbe.unexpectedRequests.some((request) => request.url.startsWith('https://evil.example/')),
+      false,
+      'CSP-blocked fetch must never reach the network or fake server'
+    );
+
+    // Same-origin proxy path stays reachable through connect-src 'self'.
+    const selfProbe = await browser.evaluate(
+      "(async () => { const response = await fetch('/analytics/umami/csp-self-probe'); return { ok: response.ok, status: response.status, body: await response.json() }; })()"
+    );
+    assert.deepEqual(selfProbe, { ok: true, status: 200, body: { ok: true, probe: 'self' } });
+    await browser.waitFor(
+      "!window.__cspViolations.some((entry) => entry.blockedURI.includes('/analytics/umami/'))",
+      'same-origin analytics proxy allowed by CSP'
+    );
+
+    // 3. Studio insights UI: provider endpoint validation, confirmation and token handling.
+    await browser.click('[data-testid=insights-tab-analytics]');
+    await browser.waitFor("!!document.querySelector('[data-testid=analytics-settings]')", 'analytics settings loaded for security test', 30000);
+    await setSelect('[data-testid=analytics-provider]', 'umami');
+    await browser.fill('[data-testid=analytics-site-id]', 'site-1');
+    await browser.fill('[data-testid=analytics-token]', 'e2e-umami-session-token');
+
+    // Plain http:// custom endpoint is rejected inline; no request or confirmation happens.
+    await browser.fill('[data-testid=analytics-endpoint]', 'http://untrusted.example/analytics');
+    await browser.waitFor("!!document.querySelector('[data-testid=analytics-endpoint-blocked]')", 'plain HTTP endpoint blocked inline');
+    const httpError = await browser.evaluate("document.querySelector('[data-testid=analytics-endpoint-blocked]').innerText");
+    assert.match(httpError, /https:\/\/|root-relative/i);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=analytics-fetch]').disabled"),
+      true,
+      'fetch button disabled for http:// endpoint'
+    );
+    await browser.evaluate("document.querySelector('[data-testid=analytics-fetch]').click()");
+    await sleep(250);
+    assert.equal(
+      await browser.evaluate("!!document.querySelector('[data-testid=dialog-confirm]')"),
+      false,
+      'no confirmation dialog for invalid endpoint'
+    );
+    assert.equal(analyticsProbe.unexpectedRequests.length, 0, 'no network request sent for http:// untrusted endpoint');
+
+    // https:// endpoint outside the allowlist is rejected before the session token is sent.
+    await browser.fill('[data-testid=analytics-endpoint]', 'https://untrusted.example/analytics');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=analytics-endpoint-blocked]')?.innerText.includes('https://untrusted.example')",
+      'untrusted HTTPS endpoint rejected inline'
+    );
+    const untrustedError = await browser.evaluate("document.querySelector('[data-testid=analytics-endpoint-blocked]').innerText");
+    assert.match(untrustedError, /not trusted/i);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=analytics-fetch]').disabled"),
+      true,
+      'fetch button disabled for untrusted origin'
+    );
+    await browser.evaluate("document.querySelector('[data-testid=analytics-fetch]').click()");
+    await sleep(250);
+    assert.equal(
+      await browser.evaluate("!!document.querySelector('[data-testid=dialog-confirm]')"),
+      false,
+      'no confirmation dialog for untrusted endpoint'
+    );
+    assert.equal(analyticsProbe.unexpectedRequests.length, 0, 'untrusted endpoint must receive no request at all');
+    assert.equal(
+      await browser.evaluate(
+        "document.querySelector('[data-testid=analytics-endpoint-error-host]').innerText.includes('e2e-umami-session-token')"
+      ),
+      false,
+      'token must not be echoed in the endpoint error'
+    );
+
+    // Trusted same-origin proxy path reaches the confirmation dialog first.
+    await browser.fill('[data-testid=analytics-endpoint]', '/analytics/umami');
+    await browser.waitFor(
+      "!document.querySelector('[data-testid=analytics-endpoint-blocked]')",
+      'same-origin proxy endpoint accepted'
+    );
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=analytics-fetch]').disabled"),
+      false,
+      'fetch button enabled for trusted same-origin proxy'
+    );
+    const proxyBeforeConfirm = analyticsProbe.proxyRequests.length;
+    const snapshotBeforeCancel = await browser.evaluate("document.querySelector('[data-testid=analytics-snapshot]')?.innerText || ''");
+    await browser.click('[data-testid=analytics-fetch]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'custom endpoint confirmation dialog');
+    const endpointDialog = await browser.evaluate("document.querySelector('.ad-dialog')?.innerText || ''");
+    assert.match(endpointDialog, /custom endpoint|session token/i);
+    assert.ok(endpointDialog.includes('/analytics/umami'), 'confirmation must show the custom endpoint path');
+    assert.ok(endpointDialog.includes(origin), 'confirmation must show the endpoint origin ' + origin);
+    assert.match(endpointDialog, /origin/i);
+    assert.equal(endpointDialog.includes('e2e-umami-session-token'), false, 'confirmation dialog must not echo the token');
+    assert.equal(analyticsProbe.proxyRequests.length, proxyBeforeConfirm, 'no proxy request may be sent before confirmation');
+
+    // Cancelling sends no token and no request.
+    await browser.click('[data-testid=dialog-cancel]');
+    await browser.waitFor("!document.querySelector('[data-testid=dialog-confirm]')", 'confirmation dialog closed after cancel');
+    await sleep(250);
+    assert.equal(analyticsProbe.proxyRequests.length, proxyBeforeConfirm, 'cancelled confirmation must not send any request');
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=analytics-snapshot]')?.innerText || ''"),
+      snapshotBeforeCancel,
+      'cancelled confirmation must not change the analytics snapshot'
+    );
+
+    // Confirming sends the token only to the same-origin proxy and renders the fake provider response.
+    await browser.click('[data-testid=analytics-fetch]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'second custom endpoint confirmation dialog');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(
+      () => analyticsProbe.proxyRequests.length >= proxyBeforeConfirm + 5,
+      'same-origin analytics proxy requests sent after confirmation'
+    );
+    await browser.waitFor(
+      "(document.querySelector('[data-testid=analytics-snapshot-content]')?.innerText || '').toLowerCase().includes('status: ok')",
+      'analytics proxy snapshot rendered',
+      30000
+    );
+    await browser.waitFor(
+      "document.querySelector('[data-testid=analytics-stat-pageviews]')?.innerText.includes('1,234')",
+      'analytics proxy totals rendered',
+      30000
+    );
+    const proxySnapshotText = await browser.evaluate("document.querySelector('[data-testid=analytics-snapshot-content]').innerText");
+    assert.match(proxySnapshotText, /1,234/);
+    assert.match(proxySnapshotText, /321/);
+    assert.match(proxySnapshotText, /\/voxelworld\//);
+    const confirmedRequests = analyticsProbe.proxyRequests.slice(proxyBeforeConfirm);
+    assert.ok(confirmedRequests.length >= 5, 'Umami adapter must request stats and four metric breakdowns');
+    assert.ok(
+      confirmedRequests.every((request) => request.url.startsWith(origin + '/analytics/umami/api/websites/site-1/')),
+      'analytics requests must stay on the same-origin proxy path'
+    );
+    assert.ok(
+      confirmedRequests.some((request) =>
+        requestHeader(request.headers, 'authorization').includes('Bearer e2e-umami-session-token')
+      ),
+      'session token is sent as a Bearer header only after confirmation'
+    );
+    assert.equal(analyticsProbe.unexpectedRequests.length, 0, 'no request may reach untrusted origins during the security flow');
+    assert.equal(
+      await browser.evaluate("window.__cspViolations.every((entry) => entry.blockedURI.includes('evil.example'))"),
+      true,
+      'only the deliberate evil.example CSP probe may be blocked'
+    );
+    await browser.screenshot(join(shots, '33b-analytics-csp.png'));
+  });
+
   await step('studio automation: rule create, evaluation preview, workflow dispatch, run history, schedule overview and webhook helpers', async () => {
     const seededRun = {
       version: 1,
@@ -2637,7 +2972,10 @@ async function main() {
     await browser.fill('[data-testid=automation-rule-description]', 'Created by the end-to-end test.');
     await setSelect('[data-testid=automation-rule-trigger]', 'schedule');
     await browser.fill('[data-testid=automation-rule-schedule]', '0 6 * * *');
-    await browser.waitFor("document.querySelector('[data-testid=automation-rule-schedule-next]')?.innerText.includes('Next run')", 'cron next-run hint computed');
+    await browser.waitFor(
+      "(() => { const text = document.querySelector('[data-testid=automation-rule-schedule-next]')?.innerText || ''; return /Next (run|cron occurrence)/i.test(text) && text.includes('06:00'); })()",
+      'cron next-run hint computed'
+    );
     await setSelect('[data-testid=automation-rule-action]', 'report');
     await browser.click('[data-testid=automation-rule-validate]');
     await browser.waitFor("!!document.querySelector('[data-testid=automation-rule-valid]')", 'rule validation preview passes');
@@ -2716,7 +3054,10 @@ async function main() {
   });
 
   await step('report no browser runtime errors', async () => {
-    const relevant = browser.pageErrors.concat(browser.consoleErrors).filter((text) => !text.includes('[vite]'));
+    // The deliberate CSP probe above is expected to log one refusal for its exact URL.
+    const relevant = browser.pageErrors
+      .concat(browser.consoleErrors)
+      .filter((text) => !text.includes('[vite]') && !(text.includes('evil.example/csp-probe') && /content security policy|csp/i.test(text)));
     assert.deepEqual(relevant, []);
   });
 }
@@ -2751,8 +3092,23 @@ try {
     } catch {}
   }
   if (server) {
-    try {
-      server.kill();
-    } catch {}
+    const child = server;
+    server = null;
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      try {
+        child.kill();
+      } catch {}
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 5000);
+      await Promise.race([exited, sleep(8000)]);
+      clearTimeout(timer);
+    }
   }
+  try {
+    rmSync(uploadPath, { force: true });
+  } catch {}
 }

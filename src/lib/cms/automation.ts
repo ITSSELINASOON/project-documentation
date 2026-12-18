@@ -131,6 +131,8 @@ export interface AutomationContext {
   workflowName?: string;
   issues?: AutomationIssue[];
   deploymentState?: string;
+  /** Canonical ISO UTC scheduled occurrence when trigger is "schedule". */
+  occurrence?: string;
   now?: string;
 }
 
@@ -165,6 +167,8 @@ export interface AutomationRun {
   details?: string;
   /** Completion timestamp (ISO). */
   at: string;
+  /** Canonical ISO UTC identifier of the scheduled occurrence this run executed. */
+  occurrence?: string;
   startedAt?: string;
   durationMs?: number;
 }
@@ -193,7 +197,10 @@ const RECORD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const EVENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 const CONFIG_KEY = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
-const SECRET_REF = /^[A-Z][A-Z0-9_]{2,63}$/;
+// Only the CMS_WEBHOOK_SECRET namespace may be referenced, so a rule can never
+// point the runner at unrelated workflow secrets such as GITHUB_TOKEN.
+const SECRET_REF = /^CMS_WEBHOOK_SECRET(?:_[A-Z0-9]+)*$/;
+const SECRET_REF_MAX = 64;
 const FORBIDDEN_CONFIG_KEY = /token|secret|password|key/i;
 const URLISH_CONFIG_KEY = /url|uri|endpoint/i;
 const SENSITIVE_QUERY_PARAM =
@@ -422,6 +429,20 @@ export function validateCronExpression(expr: string): string | null {
   return 'error' in compiled ? compiled.error : null;
 }
 
+function cronDayMatches(cron: CompiledCron, dayStart: number): boolean {
+  const day = new Date(dayStart);
+  if (!cron.months.has(day.getUTCMonth() + 1)) return false;
+  const domMatch = cron.dom.has(day.getUTCDate());
+  const dowMatch = cron.dow.has(day.getUTCDay());
+  return cron.domRestricted && cron.dowRestricted
+    ? domMatch || dowMatch
+    : cron.domRestricted
+      ? domMatch
+      : cron.dowRestricted
+        ? dowMatch
+        : true;
+}
+
 /**
  * Next occurrence strictly after `from`, evaluated in UTC. Day-of-month and
  * day-of-week follow standard cron semantics (OR when both are restricted).
@@ -441,19 +462,7 @@ export function nextCronOccurrence(expr: string, from: Date): Date | null {
   for (let offset = 0; offset <= 366; offset += 1) {
     const dayStart = firstDayStart + offset * 86400000;
     if (dayStart > horizonMs) break;
-    const day = new Date(dayStart);
-    if (!cron.months.has(day.getUTCMonth() + 1)) continue;
-    const domMatch = cron.dom.has(day.getUTCDate());
-    const dowMatch = cron.dow.has(day.getUTCDay());
-    const dayMatches =
-      cron.domRestricted && cron.dowRestricted
-        ? domMatch || dowMatch
-        : cron.domRestricted
-          ? domMatch
-          : cron.dowRestricted
-            ? dowMatch
-            : true;
-    if (!dayMatches) continue;
+    if (!cronDayMatches(cron, dayStart)) continue;
 
     for (const hour of cron.hours) {
       for (const minute of cron.minutes) {
@@ -465,6 +474,146 @@ export function nextCronOccurrence(expr: string, from: Date): Date | null {
     }
   }
   return null;
+}
+
+/**
+ * Most recent occurrence at or before `now`, evaluated in UTC. The backward
+ * search is bounded to 366 days (same horizon as nextCronOccurrence) so
+ * schedules that never match or rare leap-day schedules outside the horizon
+ * return null.
+ */
+export function latestCronOccurrence(expr: string, now: Date): Date | null {
+  const compiled = compileCron(expr);
+  if ('error' in compiled) return null;
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) return null;
+  const cron = compiled.cron;
+  const lastMinuteMs = Math.floor(now.getTime() / 60000) * 60000;
+  const day = new Date(lastMinuteMs);
+  const lastDayStart = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate());
+
+  for (let offset = 0; offset <= 366; offset += 1) {
+    const dayStart = lastDayStart - offset * 86400000;
+    if (!cronDayMatches(cron, dayStart)) continue;
+    for (let hi = cron.hours.length - 1; hi >= 0; hi -= 1) {
+      const hourMs = dayStart + cron.hours[hi] * 3600000;
+      if (hourMs > lastMinuteMs) continue;
+      for (let mi = cron.minutes.length - 1; mi >= 0; mi -= 1) {
+        const at = hourMs + cron.minutes[mi] * 60000;
+        if (at > lastMinuteMs) continue;
+        return new Date(at);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * GitHub Actions polls the automation workflow every 15 minutes. Per-rule cron
+ * expressions are evaluated at this polling precision (plus any GitHub Actions
+ * scheduling delay); exact-minute execution is not promised.
+ */
+export const AUTOMATION_POLL_INTERVAL_MINUTES = 15;
+
+/**
+ * Bounded catch-up window: a scheduled rule fires at most the latest cron
+ * occurrence within this window. Older missed occurrences are skipped instead
+ * of being replayed unboundedly.
+ */
+export const AUTOMATION_CATCHUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Most recent cron occurrence at or before `now` (UTC) that is still inside the
+ * bounded catch-up window. Returns null when the expression is invalid or the
+ * latest occurrence is older than `catchUpWindowMs` (default 24h).
+ */
+export function latestDueCronOccurrence(
+  expr: string,
+  now: Date,
+  catchUpWindowMs: number = AUTOMATION_CATCHUP_WINDOW_MS
+): Date | null {
+  const latest = latestCronOccurrence(expr, now);
+  if (!latest) return null;
+  const windowMs = validWindowMs(catchUpWindowMs);
+  if (now.getTime() - latest.getTime() > windowMs) return null;
+  return latest;
+}
+
+function validWindowMs(value: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : AUTOMATION_CATCHUP_WINDOW_MS;
+}
+
+function describeWindowMs(ms: number): string {
+  if (ms > 0 && ms % 3600000 === 0) return ms / 3600000 + 'h';
+  if (ms > 0 && ms % 60000 === 0) return ms / 60000 + 'm';
+  return ms + 'ms';
+}
+
+/** Canonical ISO UTC identifier for a scheduled occurrence. */
+export function scheduledOccurrenceId(occurrence: Date | string): string {
+  const date = typeof occurrence === 'string' ? new Date(occurrence) : occurrence;
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new Error('A valid occurrence date is required.');
+  }
+  return date.toISOString();
+}
+
+export interface ScheduledRuleDue {
+  due: boolean;
+  /** Canonical ISO UTC occurrence identifier when due. */
+  occurrence?: string;
+  reason?: string;
+}
+
+/**
+ * Decide whether a schedule rule has a due occurrence at `now`. The latest
+ * occurrence at or before `now` is used; it must not predate `rule.createdAt`
+ * and must be within the bounded catch-up window.
+ */
+export function scheduleDueForRule(
+  rule: Pick<AutomationRule, 'trigger' | 'schedule' | 'createdAt'>,
+  now: Date | string,
+  options: { catchUpWindowMs?: number } = {}
+): ScheduledRuleDue {
+  if (!rule || rule.trigger !== 'schedule') {
+    return { due: false, reason: 'Rule trigger is not "schedule".' };
+  }
+  const cron = cronForRule(rule);
+  if (!cron) return { due: false, reason: 'Schedule rule has an invalid or missing cron expression.' };
+  const { iso } = nowInfo(now);
+  const nowDate = new Date(iso);
+  const windowMs = validWindowMs(options.catchUpWindowMs ?? AUTOMATION_CATCHUP_WINDOW_MS);
+  const latest = latestCronOccurrence(cron, nowDate);
+  if (!latest) {
+    return { due: false, reason: 'Cron expression "' + cron + '" has no occurrence within the last 366 days.' };
+  }
+  const occurrence = latest.toISOString();
+  const createdAtMs = typeof rule.createdAt === 'string' ? Date.parse(rule.createdAt) : Number.NaN;
+  if (!Number.isFinite(createdAtMs)) {
+    return { due: false, reason: 'Rule createdAt is missing or invalid; scheduled occurrence ' + occurrence + ' was not fired.' };
+  }
+  if (latest.getTime() < createdAtMs) {
+    return {
+      due: false,
+      reason:
+        'Latest occurrence ' +
+        occurrence +
+        ' is before rule createdAt ' +
+        new Date(createdAtMs).toISOString() +
+        '; skipped.',
+    };
+  }
+  if (nowDate.getTime() - latest.getTime() > windowMs) {
+    return {
+      due: false,
+      reason:
+        'Latest occurrence ' +
+        occurrence +
+        ' is outside the ' +
+        describeWindowMs(windowMs) +
+        ' catch-up window; missed occurrences are not replayed.',
+    };
+  }
+  return { due: true, occurrence };
 }
 
 /** Returns the normalized cron expression when a schedule rule has a valid one. */
@@ -543,9 +692,9 @@ function validateConfig(config: unknown, action: string, errors: string[]): void
     }
     const trimmedValue = value.trim();
     if (key === 'secretRef') {
-      if (!SECRET_REF.test(trimmedValue)) {
+      if (trimmedValue.length > SECRET_REF_MAX || !SECRET_REF.test(trimmedValue)) {
         errors.push(
-          'config.secretRef must be the name of an environment variable or repository secret (uppercase letters, digits and underscores, e.g. CMS_WEBHOOK_SECRET).'
+          'config.secretRef must be CMS_WEBHOOK_SECRET or CMS_WEBHOOK_SECRET_<NAME> (uppercase letters, digits and underscores, maximum 64 characters).'
         );
       }
       continue;
@@ -1074,6 +1223,7 @@ function sanitizeRun(raw: unknown): AutomationRun | null {
     const details = cleanDetails(raw.details, 4000);
     if (details) run.details = details;
   }
+  if (isIsoTimestamp(raw.occurrence)) run.occurrence = new Date(raw.occurrence).toISOString();
   if (isIsoTimestamp(raw.startedAt)) run.startedAt = new Date(raw.startedAt).toISOString();
   if (typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0) {
     run.durationMs = Math.round(raw.durationMs);
@@ -1104,7 +1254,7 @@ export function validateAutomationRunsData(value: unknown): AutomationRunsData {
 
 export function createAutomationRun(
   rule: Pick<AutomationRule, 'id' | 'name' | 'action'>,
-  context: Pick<AutomationContext, 'trigger'>,
+  context: Pick<AutomationContext, 'trigger' | 'occurrence'>,
   execution: AutomationRunExecution,
   now: Date | string = new Date(),
   id?: string
@@ -1152,6 +1302,10 @@ export function createAutomationRun(
     const details = cleanDetails(execution.details, 4000);
     if (details) run.details = details;
   }
+  if (context.occurrence !== undefined && context.occurrence !== null) {
+    if (!isIsoTimestamp(context.occurrence)) throw new Error('Automation run occurrence must be an ISO timestamp.');
+    run.occurrence = new Date(context.occurrence).toISOString();
+  }
   if (isIsoTimestamp(execution.startedAt)) run.startedAt = new Date(execution.startedAt).toISOString();
   if (typeof execution.durationMs === 'number' && Number.isFinite(execution.durationMs) && execution.durationMs >= 0) {
     run.durationMs = Math.round(execution.durationMs);
@@ -1173,39 +1327,171 @@ export function appendAutomationRun(
   return { version: 1, runs: [clean, ...rest].slice(0, limit) };
 }
 
+/** Return a copy of `data` with `lastRunAt` raised to the newest matching run completion time. */
+export function updateRulesLastRunAt(data: AutomationData, runs: readonly AutomationRun[]): AutomationData {
+  const latest = new Map<string, string>();
+  for (const run of Array.isArray(runs) ? runs : []) {
+    if (!run || typeof run.ruleId !== 'string' || !isIsoTimestamp(run.at)) continue;
+    const at = new Date(run.at).toISOString();
+    const previous = latest.get(run.ruleId);
+    if (!previous || Date.parse(at) > Date.parse(previous)) latest.set(run.ruleId, at);
+  }
+  const rules = ruleList(data);
+  let changed = false;
+  const next = rules.map((rule) => {
+    const at = latest.get(rule.id);
+    if (!at) return rule;
+    if (rule.lastRunAt && Date.parse(rule.lastRunAt) >= Date.parse(at)) return rule;
+    changed = true;
+    return { ...rule, lastRunAt: at };
+  });
+  return changed ? { version: 1, rules: next } : data;
+}
+
 export interface AutomationBatchResult {
   runs: AutomationRun[];
   /** Ids of rules that were disabled or did not match the context, in rule order. */
   skipped: string[];
+  /** Human-readable skip reason per skipped rule id (omitted when nothing was skipped). */
+  skippedReasons?: Record<string, string>;
+}
+
+export interface AutomationRunOptions {
+  /** Persisted run history used to skip scheduled occurrences that already succeeded. */
+  runs?: readonly AutomationRun[];
+  /** Bounded catch-up window for scheduled rules (default AUTOMATION_CATCHUP_WINDOW_MS). */
+  catchUpWindowMs?: number;
+}
+
+/** True when `runs` already contains a successful scheduled run for `ruleId` + `occurrence`. */
+export function hasSuccessfulOccurrence(
+  runs: readonly AutomationRun[],
+  ruleId: string,
+  occurrence: string
+): boolean {
+  if (!Array.isArray(runs) || typeof ruleId !== 'string' || !ruleId.trim() || !isIsoTimestamp(occurrence)) return false;
+  const ruleKey = ruleId.trim();
+  const occurrenceId = new Date(occurrence).toISOString();
+  return runs.some(
+    (run) =>
+      run &&
+      run.ruleId === ruleKey &&
+      run.status === 'success' &&
+      typeof run.occurrence === 'string' &&
+      isIsoTimestamp(run.occurrence) &&
+      new Date(run.occurrence).toISOString() === occurrenceId
+  );
+}
+
+export interface AutomationRunMergeResult {
+  data: AutomationRunsData;
+  added: AutomationRun[];
+  skipped: Array<{ run: AutomationRun; reason: string }>;
+}
+
+/**
+ * Merge freshly produced runs into the newest persisted history. A scheduled
+ * occurrence that is already recorded as successful in the fresh history is
+ * skipped so concurrent runners cannot duplicate it; failed runs do not block
+ * appending a retry or a later success for the same occurrence.
+ */
+export function mergeAutomationRuns(
+  history: AutomationRunsData,
+  incoming: readonly AutomationRun[],
+  max: number = MAX_AUTOMATION_RUNS
+): AutomationRunMergeResult {
+  if (!history || !Array.isArray(history.runs)) throw new Error('Automation runs data must include a runs array.');
+  let data: AutomationRunsData = { version: 1, runs: history.runs.slice() };
+  const added: AutomationRun[] = [];
+  const skipped: Array<{ run: AutomationRun; reason: string }> = [];
+  for (const raw of Array.isArray(incoming) ? incoming : []) {
+    const run = sanitizeRun(raw);
+    if (!run) throw new Error('Cannot append an invalid automation run.');
+    if (run.occurrence && hasSuccessfulOccurrence(data.runs, run.ruleId, run.occurrence)) {
+      skipped.push({
+        run,
+        reason: 'Scheduled occurrence ' + run.occurrence + ' is already recorded as successful; duplicate skipped.',
+      });
+      continue;
+    }
+    data = appendAutomationRun(data, run, max);
+    added.push(run);
+  }
+  return { data, added, skipped };
 }
 
 /**
  * Execute every enabled, matching rule sequentially and capture a run record
  * for each. Executor failures are recorded as failed runs; the batch never
  * throws because of one rule.
+ *
+ * When `context.trigger === "schedule"`, each schedule rule is checked against
+ * its own UTC cron expression first: only the latest occurrence within the
+ * bounded catch-up window (and not before `rule.createdAt`) fires, and an
+ * occurrence with a successful run in `options.runs` is skipped. Manual
+ * dispatch keeps the existing evaluateRule bypass behaviour.
  */
 export async function runAutomationRules(
   rules: readonly AutomationRule[],
   context: AutomationContext,
   executor: AutomationExecutor,
-  now: Date | string = new Date()
+  now: Date | string = new Date(),
+  options: AutomationRunOptions = {}
 ): Promise<AutomationBatchResult> {
   const { iso } = nowInfo(now);
+  const nowDate = new Date(iso);
   const runs: AutomationRun[] = [];
   const skipped: string[] = [];
+  const skippedReasons: Record<string, string> = {};
   const list = Array.isArray(rules) ? rules : [];
+  const history = Array.isArray(options?.runs) ? options.runs : [];
+  const skip = (ruleId: string, reason: string): void => {
+    skipped.push(ruleId);
+    skippedReasons[ruleId] = reason;
+  };
 
   for (const rule of list) {
     if (!rule || typeof rule !== 'object') continue;
-    const evaluation = evaluateRule(rule, context);
+    let ruleContext = context;
+    let occurrence: string | undefined;
+
+    if (context.trigger === 'schedule') {
+      if (rule.enabled !== true) {
+        skip(rule.id, 'Rule is disabled.');
+        continue;
+      }
+      if (rule.trigger !== 'schedule') {
+        const mismatch = evaluateRule(rule, context);
+        skip(rule.id, mismatch.reason);
+        continue;
+      }
+      const due = scheduleDueForRule(rule, nowDate, {
+        ...(options.catchUpWindowMs !== undefined ? { catchUpWindowMs: options.catchUpWindowMs } : {}),
+      });
+      if (!due.due || !due.occurrence) {
+        skip(rule.id, due.reason ?? 'No due cron occurrence within the catch-up window.');
+        continue;
+      }
+      if (hasSuccessfulOccurrence(history, rule.id, due.occurrence)) {
+        skip(
+          rule.id,
+          'Scheduled occurrence ' + due.occurrence + ' already completed successfully for this rule; duplicate skipped.'
+        );
+        continue;
+      }
+      occurrence = due.occurrence;
+      ruleContext = { ...context, occurrence };
+    }
+
+    const evaluation = evaluateRule(rule, ruleContext);
     if (!evaluation.matched) {
-      skipped.push(rule.id);
+      skip(rule.id, evaluation.reason);
       continue;
     }
 
     let execution: AutomationRunExecution;
     try {
-      const result = await executor(rule, context);
+      const result = await executor(rule, ruleContext);
       if (!result || (result.status !== 'success' && result.status !== 'failure')) {
         execution = { status: 'failure', summary: 'Automation executor returned an invalid status.' };
       } else {
@@ -1221,7 +1507,14 @@ export async function runAutomationRules(
     }
 
     try {
-      runs.push(createAutomationRun(rule, { trigger: context.trigger }, execution, iso));
+      runs.push(
+        createAutomationRun(
+          rule,
+          { trigger: context.trigger, ...(occurrence ? { occurrence } : {}) },
+          execution,
+          iso
+        )
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       runs.push({
@@ -1237,5 +1530,7 @@ export async function runAutomationRules(
     }
   }
 
-  return { runs, skipped };
+  const result: AutomationBatchResult = { runs, skipped };
+  if (skipped.length > 0) result.skippedReasons = skippedReasons;
+  return result;
 }

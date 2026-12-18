@@ -16,9 +16,16 @@ import {
   cronForRule,
   duplicateAutomationRule,
   evaluateRule,
+  hasSuccessfulOccurrence,
+  latestCronOccurrence,
+  latestDueCronOccurrence,
+  mergeAutomationRuns,
   nextCronOccurrence,
   removeAutomationRule,
   runAutomationRules,
+  scheduleDueForRule,
+  scheduledOccurrenceId,
+  updateRulesLastRunAt,
   upsertAutomationRule,
   validateAutomationData,
   validateAutomationRule,
@@ -196,6 +203,61 @@ test('nextCronOccurrence returns the next UTC match strictly after the given ins
   assert.equal(cronForRule({ trigger: 'push', schedule: '0 6 * * *' }), null);
 });
 
+test('latestDueCronOccurrence and scheduleDueForRule handle UTC boundaries and bounded catch-up', () => {
+  const iso = (value: Date | null): string | null => (value ? value.toISOString() : null);
+
+  // Minute and hour boundaries (<= now, unlike nextCronOccurrence which is strictly after).
+  assert.equal(iso(latestDueCronOccurrence('*/15 * * * *', new Date('2026-12-18T10:07:30.000Z'))), '2026-12-18T10:00:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('*/15 * * * *', new Date('2026-12-18T10:15:00.000Z'))), '2026-12-18T10:15:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('7 6 * * *', new Date('2026-12-18T06:07:00.000Z'))), '2026-12-18T06:07:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('7 6 * * *', new Date('2026-12-18T06:06:59.000Z'))), '2026-12-17T06:07:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('59 23 * * *', new Date('2026-12-18T00:15:00.000Z'))), '2026-12-17T23:59:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('5/20 * * * *', new Date('2026-12-18T10:06:00.000Z'))), '2026-12-18T10:05:00.000Z');
+
+  // Day, month, year and leap transitions.
+  assert.equal(iso(latestDueCronOccurrence('0 0 * * *', new Date('2024-03-01T00:30:00.000Z'))), '2024-03-01T00:00:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('0 0 1 * *', new Date('2026-01-01T12:00:00.000Z'))), '2026-01-01T00:00:00.000Z');
+  assert.equal(iso(latestDueCronOccurrence('0 0 1 1 *', new Date('2026-01-01T00:00:00.000Z'))), '2026-01-01T00:00:00.000Z');
+  assert.equal(
+    iso(latestDueCronOccurrence('15 10 31 12 *', new Date('2026-01-01T00:00:00.000Z'), 10 * 86400000)),
+    '2025-12-31T10:15:00.000Z'
+  );
+  assert.equal(iso(latestDueCronOccurrence('0 0 29 2 *', new Date('2024-02-29T12:00:00.000Z'))), '2024-02-29T00:00:00.000Z');
+  assert.equal(latestDueCronOccurrence('0 0 29 2 *', new Date('2024-03-01T00:30:00.000Z')), null, '24h30m old is outside the 24h window');
+  assert.equal(
+    iso(latestDueCronOccurrence('0 0 29 2 *', new Date('2024-03-01T00:30:00.000Z'), 48 * 3600000)),
+    '2024-02-29T00:00:00.000Z'
+  );
+  assert.equal(latestDueCronOccurrence('0 0 29 2 *', new Date('2026-03-01T00:00:00.000Z'), 400 * 86400000), null, 'beyond the 366-day horizon');
+  assert.equal(latestCronOccurrence('* * * * *', new Date('2026-12-18T10:07:30.000Z'))?.toISOString(), '2026-12-18T10:07:00.000Z');
+  assert.equal(iso(latestCronOccurrence('0 0 13 * 5', new Date('2026-01-02T12:00:00.000Z'))), '2026-01-02T00:00:00.000Z', 'day-of-month OR day-of-week');
+  assert.equal(latestDueCronOccurrence('0 6 * * *', new Date('2026-12-18T08:00:00.000Z'), 3600000), null);
+  assert.equal(latestDueCronOccurrence('bad cron', new Date('2026-12-18T08:00:00.000Z')), null);
+  assert.equal(latestDueCronOccurrence('* * * * *', new Date('not a date')), null);
+  assert.equal(latestCronOccurrence('bad cron', new Date('2026-12-18T08:00:00.000Z')), null);
+
+  assert.equal(scheduledOccurrenceId('2026-12-18T06:00:00.000Z'), '2026-12-18T06:00:00.000Z');
+  assert.equal(scheduledOccurrenceId(new Date('2026-12-18T08:00:00+02:00')), '2026-12-18T06:00:00.000Z');
+  expectThrow(() => scheduledOccurrenceId('not-a-date'), /valid occurrence/);
+
+  const sched = makeRule('r_sched_due', { trigger: 'schedule', schedule: '0 6 * * *' }, '2026-01-01T00:00:00.000Z');
+  assert.deepEqual(scheduleDueForRule(sched, '2026-01-02T06:14:00.000Z'), { due: true, occurrence: '2026-01-02T06:00:00.000Z' });
+  assert.deepEqual(scheduleDueForRule(sched, '2026-01-02T23:00:00.000Z'), { due: true, occurrence: '2026-01-02T06:00:00.000Z' });
+
+  const createdAfter = makeRule('r_after', { trigger: 'schedule', schedule: '0 6 * * *' }, '2026-01-02T06:30:00.000Z');
+  const beforeCreation = scheduleDueForRule(createdAfter, '2026-01-02T08:00:00.000Z');
+  assert.equal(beforeCreation.due, false);
+  assert.match(beforeCreation.reason ?? '', /before rule createdAt/);
+  assert.deepEqual(scheduleDueForRule(createdAfter, '2026-01-03T06:00:00.000Z'), { due: true, occurrence: '2026-01-03T06:00:00.000Z' });
+
+  const stale = scheduleDueForRule(sched, '2026-01-04T08:00:00.000Z', { catchUpWindowMs: 3600000 });
+  assert.equal(stale.due, false);
+  assert.match(stale.reason ?? '', /outside the 1h catch-up window/);
+  assert.match(scheduleDueForRule({ trigger: 'push', createdAt: NOW } as never, NOW).reason ?? '', /not "schedule"/);
+  assert.match(scheduleDueForRule({ ...sched, schedule: 'bad' }, NOW).reason ?? '', /invalid or missing cron/);
+  assert.match(scheduleDueForRule({ ...sched, createdAt: 'nope' }, NOW).reason ?? '', /createdAt is missing or invalid/);
+});
+
 /* ------------------------------------------------------------- validation */
 
 test('trigger/action constants and webhook URL policy', () => {
@@ -305,6 +367,11 @@ test('validateAutomationRule reports every category of invalid rule and accepts 
     [{ ...rule, config: { url: WEBHOOK_URL, monkey: 'abc' } }, /looks like a credential/],
     [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'lowercase-name' } }, /secretRef/],
     [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'A' } }, /secretRef/],
+    [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'GITHUB_TOKEN' } }, /CMS_WEBHOOK_SECRET/],
+    [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'E2E_WEBHOOK_SECRET' } }, /CMS_WEBHOOK_SECRET/],
+    [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'CMS_WEBHOOK_SECRET_' } }, /CMS_WEBHOOK_SECRET/],
+    [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'CMS_WEBHOOK_SECRET__ALT' } }, /CMS_WEBHOOK_SECRET/],
+    [{ ...rule, config: { url: WEBHOOK_URL, secretRef: 'CMS_WEBHOOK_SECRET_' + 'A'.repeat(50) } }, /secretRef/],
     [{ ...rule, config: { url: WEBHOOK_URL, message: 'x'.repeat(2049) } }, /2048/],
     [{ ...rule, config: { url: WEBHOOK_URL, message: 'bad\u0000' } }, /control characters/],
     [{ ...rule, config: { secretRef: 'CMS_WEBHOOK_SECRET' } }, /require config.url/],
@@ -334,6 +401,7 @@ test('validateAutomationRule reports every category of invalid rule and accepts 
     []
   );
   assert.deepEqual(validateAutomationRule({ ...rule, config: { url: WEBHOOK_URL, secretRef: 'CMS_WEBHOOK_SECRET', message: 'ok' } }), []);
+  assert.deepEqual(validateAutomationRule({ ...rule, config: { url: WEBHOOK_URL, secretRef: 'CMS_WEBHOOK_SECRET_ALT' } }), []);
   assert.deepEqual(validateAutomationRule({ ...rule, lastRunAt: null }), []);
 });
 
@@ -748,6 +816,102 @@ test('validateAutomationRunsData and appendAutomationRun cap, sanitize and dedup
   expectThrow(() => appendAutomationRun({ version: 1, runs: null as never }, r3), /runs array/);
 });
 
+test('automation runs validate, sanitize and append optional scheduled occurrence ids', () => {
+  const rule = baseData().rules[0];
+  const run = createAutomationRun(
+    rule,
+    { trigger: 'schedule', occurrence: '2026-12-18T06:00:00.000Z' },
+    { status: 'success', summary: 'ok' },
+    LATER,
+    'run_occ'
+  );
+  assert.equal(run.occurrence, '2026-12-18T06:00:00.000Z');
+  const offset = createAutomationRun(
+    rule,
+    { trigger: 'schedule', occurrence: '2026-12-18T08:00:00+02:00' },
+    { status: 'success', summary: 'ok' },
+    LATER
+  );
+  assert.equal(offset.occurrence, '2026-12-18T06:00:00.000Z');
+  expectThrow(
+    () => createAutomationRun(rule, { trigger: 'schedule', occurrence: 'not-a-date' }, { status: 'success', summary: 'ok' }, LATER),
+    /occurrence/
+  );
+
+  const validated = validateAutomationRunsData({
+    version: 1,
+    runs: [
+      sampleRun({ id: 'run_occ_ok', occurrence: '2026-12-18T06:00:00.000Z' }),
+      sampleRun({ id: 'run_occ_offset', occurrence: '2026-12-18T08:00:00+02:00' }),
+      sampleRun({ id: 'run_occ_bad', occurrence: 'yesterday' }),
+    ],
+  });
+  assert.equal(validated.runs[0].occurrence, '2026-12-18T06:00:00.000Z');
+  assert.equal(validated.runs[1].occurrence, '2026-12-18T06:00:00.000Z');
+  assert.equal('occurrence' in validated.runs[2], false, 'invalid optional occurrence is dropped');
+  const appended = appendAutomationRun(
+    AUTOMATION_RUNS_FALLBACK,
+    sampleRun({ id: 'run_occ_append', occurrence: '2026-12-18T06:00:00.000Z' })
+  );
+  assert.equal(appended.runs[0].occurrence, '2026-12-18T06:00:00.000Z');
+
+  const success = sampleRun({ id: 'run_s', ruleId: 'r1', status: 'success', occurrence: '2026-12-18T06:00:00.000Z' });
+  const failure = sampleRun({ id: 'run_f', ruleId: 'r1', status: 'failure', occurrence: '2026-12-18T06:00:00.000Z' });
+  assert.equal(hasSuccessfulOccurrence([success], 'r1', '2026-12-18T06:00:00.000Z'), true);
+  assert.equal(hasSuccessfulOccurrence([failure], 'r1', '2026-12-18T06:00:00.000Z'), false);
+  assert.equal(hasSuccessfulOccurrence([success], 'r2', '2026-12-18T06:00:00.000Z'), false);
+  assert.equal(hasSuccessfulOccurrence([success], 'r1', '2026-12-19T06:00:00.000Z'), false);
+  assert.equal(hasSuccessfulOccurrence([success], 'r1', 'bad'), false);
+});
+
+test('mergeAutomationRuns dedupes successful occurrences against fresh history under concurrency', () => {
+  const first = sampleRun({ id: 'run_a', ruleId: 'r1', status: 'success', occurrence: '2026-12-18T06:00:00.000Z' });
+  const duplicate = sampleRun({ id: 'run_b', ruleId: 'r1', status: 'success', occurrence: '2026-12-18T06:00:00.000Z' });
+  const failedRetry = sampleRun({ id: 'run_c', ruleId: 'r1', status: 'failure', occurrence: '2026-12-18T06:00:00.000Z' });
+  const other = sampleRun({ id: 'run_d', ruleId: 'r2', status: 'success', occurrence: '2026-12-18T06:00:00.000Z' });
+
+  const mergeOne = mergeAutomationRuns(AUTOMATION_RUNS_FALLBACK, [first, other]);
+  assert.deepEqual(mergeOne.added.map((run) => run.id), ['run_a', 'run_d']);
+  assert.equal(mergeOne.skipped.length, 0);
+
+  // A concurrent runner computed the same occurrence against stale history.
+  const mergeTwo = mergeAutomationRuns(mergeOne.data, [duplicate, failedRetry]);
+  assert.equal(mergeTwo.added.length, 0);
+  assert.equal(mergeTwo.skipped.length, 2);
+  assert.match(mergeTwo.skipped[0].reason, /already recorded as successful/);
+  assert.equal(mergeTwo.data.runs.length, 2);
+
+  // A failed run alone does not block appending a retry / later success for that occurrence.
+  const retry = mergeAutomationRuns({ version: 1, runs: [failedRetry] }, [first]);
+  assert.deepEqual(retry.added.map((run) => run.id), ['run_a']);
+  assert.equal(retry.skipped.length, 0);
+  assert.deepEqual(retry.data.runs.map((run) => run.id), ['run_a', 'run_c']);
+
+  // Non-occurrence runs keep the existing id-based replace semantics.
+  const plainOld = sampleRun({ id: 'run_plain', status: 'success' });
+  const plainNew = sampleRun({ id: 'run_plain', status: 'success', summary: 'updated' });
+  const mergedPlain = mergeAutomationRuns({ version: 1, runs: [plainOld] }, [plainNew]);
+  assert.equal(mergedPlain.data.runs.length, 1);
+  assert.equal(mergedPlain.data.runs[0].summary, 'updated');
+  expectThrow(() => mergeAutomationRuns({ version: 1, runs: null as never }, []), /runs array/);
+  expectThrow(() => mergeAutomationRuns(AUTOMATION_RUNS_FALLBACK, [{ ...first, status: 'maybe' as never }]), /invalid automation run/);
+});
+
+test('updateRulesLastRunAt advances lastRunAt only forward for matching rules', () => {
+  const base = baseData().rules[0];
+  const data = validateAutomationData({
+    version: 1,
+    rules: [{ ...base, lastRunAt: '2026-12-18T07:00:00.000Z' }, makeRule('r_other', { conditions: {} })],
+  });
+  const run = sampleRun({ id: 'run_l', ruleId: 'rule_1', at: '2026-12-18T09:00:00.000Z' });
+  const updated = updateRulesLastRunAt(data, [run]);
+  assert.equal(updated.rules[0].lastRunAt, '2026-12-18T09:00:00.000Z');
+  assert.equal('lastRunAt' in updated.rules[1], false);
+  assert.equal(data.rules[0].lastRunAt, '2026-12-18T07:00:00.000Z', 'input untouched');
+  assert.equal(updateRulesLastRunAt(updated, [{ ...run, at: '2026-12-18T08:00:00.000Z' }]), updated, 'older runs do not move lastRunAt back');
+  assert.equal(updateRulesLastRunAt(data, [{ ...run, at: 'bad' }]), data);
+});
+
 test('runAutomationRules executes matching rules sequentially, records failures and skips the rest', async () => {
   const rules: AutomationRule[] = [
     makeRule('r_first', { conditions: {} }),
@@ -845,6 +1009,95 @@ test('runAutomationRules executes matching rules sequentially, records failures 
   assert.equal(history.runs.length, result.runs.length);
   assert.deepEqual(history.runs[0].ruleId, 'r_last', 'newest appended run appears first after reduce');
   assert.deepEqual(validateAutomationRunsData(JSON.parse(JSON.stringify(history))), history);
+});
+
+test('runAutomationRules enforces per-rule cron due occurrences, dedupe and failed-run retries', async () => {
+  const sched = makeRule('r_sched', { trigger: 'schedule', schedule: '0 6 * * *', conditions: {} }, '2026-12-17T00:00:00.000Z');
+  const late = makeRule('r_sched_late', { trigger: 'schedule', schedule: '30 6 * * *', conditions: {} }, '2026-12-18T06:45:00.000Z');
+  const push = makeRule('r_push', { conditions: {} });
+  const executed: string[] = [];
+  const first = await runAutomationRules(
+    [sched, late, push],
+    { trigger: 'schedule' },
+    async (rule, ctx) => {
+      executed.push(rule.id + '@' + (ctx.occurrence ?? 'none'));
+      return { status: 'success', summary: rule.id };
+    },
+    '2026-12-18T08:00:00.000Z'
+  );
+  assert.deepEqual(executed, ['r_sched@2026-12-18T06:00:00.000Z']);
+  assert.equal(first.runs.length, 1);
+  assert.equal(first.runs[0].occurrence, '2026-12-18T06:00:00.000Z');
+  assert.deepEqual(first.skipped, ['r_sched_late', 'r_push']);
+  assert.match(first.skippedReasons?.r_sched_late ?? '', /before rule createdAt/);
+  assert.match(first.skippedReasons?.r_push ?? '', /does not match rule trigger/);
+
+  // Successful run for the same occurrence blocks duplicates; a failed run does not.
+  let called = 0;
+  const dup = await runAutomationRules(
+    [sched],
+    { trigger: 'schedule' },
+    async () => {
+      called += 1;
+      return { status: 'success', summary: 'again' };
+    },
+    '2026-12-18T08:30:00.000Z',
+    { runs: [{ ...first.runs[0] }] }
+  );
+  assert.equal(called, 0);
+  assert.equal(dup.runs.length, 0);
+  assert.match(dup.skippedReasons?.r_sched ?? '', /already completed successfully/);
+
+  const failureRun = { ...first.runs[0], id: 'run_fail', status: 'failure' as const };
+  const retry = await runAutomationRules(
+    [sched],
+    { trigger: 'schedule' },
+    async () => ({ status: 'success', summary: 'retried' }),
+    '2026-12-18T08:30:00.000Z',
+    { runs: [failureRun] }
+  );
+  assert.equal(retry.runs.length, 1);
+  assert.equal(retry.runs[0].status, 'success');
+  assert.equal(retry.runs[0].occurrence, '2026-12-18T06:00:00.000Z');
+
+  // Delayed run executes the latest due occurrence once; older missed occurrences do not replay.
+  const freq = makeRule('r_freq', { trigger: 'schedule', schedule: '*/5 * * * *', conditions: {} }, '2026-12-17T00:00:00.000Z');
+  const delayedCalls: string[] = [];
+  const delayed = await runAutomationRules(
+    [freq],
+    { trigger: 'schedule' },
+    async (_rule, ctx) => {
+      delayedCalls.push(ctx.occurrence ?? 'none');
+      return { status: 'success', summary: 'ok' };
+    },
+    '2026-12-18T08:12:00.000Z'
+  );
+  assert.deepEqual(delayedCalls, ['2026-12-18T08:10:00.000Z']);
+  assert.equal(delayed.runs.length, 1);
+
+  // Bounded catch-up window reports stale occurrences instead of firing them.
+  const stale = await runAutomationRules(
+    [sched],
+    { trigger: 'schedule' },
+    async () => ({ status: 'success', summary: 'x' }),
+    '2026-12-18T08:00:00.000Z',
+    { catchUpWindowMs: 3600000 }
+  );
+  assert.equal(stale.runs.length, 0);
+  assert.match(stale.skippedReasons?.r_sched ?? '', /outside the 1h catch-up window/);
+
+  // Manual dispatch keeps the existing bypass and does not attach a schedule occurrence.
+  const manual = await runAutomationRules(
+    [sched, late, push],
+    { trigger: 'manual', branch: 'main' },
+    async (rule, ctx) => {
+      assert.equal(ctx.occurrence, undefined);
+      return { status: 'success', summary: rule.id };
+    },
+    '2026-12-18T08:00:00.000Z'
+  );
+  assert.deepEqual(manual.runs.map((run) => run.ruleId), ['r_sched', 'r_sched_late', 'r_push']);
+  assert.ok(manual.runs.every((run) => run.trigger === 'manual' && run.occurrence === undefined));
 });
 
 /* ------------------------------------------------------------------ schedule */

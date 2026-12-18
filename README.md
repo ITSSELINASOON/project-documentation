@@ -114,7 +114,9 @@ goes through the guarded GitHub commit path with a pinned branch head (`expected
 per-file `expectedShas`, and conflict errors instead of force updates:
 
 - **History** – page revision comparison (side-by-side/unified + word highlights), restore
-  as a new commit, bounded deleted-document scan/recovery, and asset revision restore.
+  as a new commit, progressive deleted-document scan/recovery (25 commits per page, older
+  pages loaded on request; partial scans never claim a search is complete), and asset
+  revision restore.
 - **Publishing** – real workflow runs/jobs, deployments, Pages build and preview pull
   requests (when the token can read them), deploy dispatch/rerun, preview PR creation and a
   scheduled-publish queue. Preview builds upload a PR artifact; the GitHub Actions workflows
@@ -126,18 +128,33 @@ per-file `expectedShas`, and conflict errors instead of force updates:
 - **SEO** – metadata editing, repository SEO audit, redirect manager (static HTML redirect
   pages), sitemap inspection and navigation checks.
 - **Insights** – documentation statistics, content performance, optional analytics provider
-  integration with explicit unconfigured/CSP/error states, and real CSV/Excel/HTML/PDF report
-  exports.
+  integration with explicit unconfigured/CSP/error states, and real CSV, Excel XML
+  (SpreadsheetML, not native XLSX), HTML and PDF report exports. Browser analytics requests
+  use `redirect: 'error'`, default trusted HTTPS origins are Plausible and GA4, custom
+  endpoints need an HTTPS origin trusted at build time (`CMS_ANALYTICS_ORIGINS`) or a
+  root-relative same-origin proxy, and custom destinations require explicit confirmation
+  before a session token is sent.
 - **Collaboration** – repository-backed roles/members, review requests, anchored comments
   and activity log. Workspace roles are **advisory client-side workflow guards**, not a
   security boundary: the GitHub token's repository permissions remain authoritative.
   Real multi-user authorization needs a server-side auth backend and is external infra.
 - **Automation** – rules for deterministic health checks, signed outgoing HTTPS webhooks
-  and release notes, run history, schedule overview, and local webhook signature/event
-  utilities. Scheduled/manual runs execute in GitHub Actions, not in the browser.
+  and release notes, persisted run history with per-occurrence dedupe, schedule overview,
+  and local webhook signature/event utilities. GitHub Actions polls every 15 minutes (UTC)
+  and also runs rules on push, pull request, CI completion and manual dispatch; per-rule
+  cron precision is the 15-minute poll plus Actions delay, and missed occurrences older than
+  the 24-hour catch-up window are skipped. Webhook rules send only to public HTTPS
+  destinations (private/loopback/reserved/internal targets are refused after DNS
+  resolution), refuse redirects, restrict `secretRef` to the `CMS_WEBHOOK_SECRET` namespace
+  and support an optional exact host allowlist (`CMS_WEBHOOK_ALLOWED_HOSTS`). Nothing runs
+  in the browser.
 - **Import & export** – migration assistant for Markdown/MDX and common docs exports,
   ZIP validation with traversal/zip-bomb/symlink protections, project/document archives,
-  backup export and restore into new paths only.
+  backup export, and backup restore into a brand-new project slug: pages/assets are
+  create-only, CMS metadata (templates, snippets, blocks, folders, redirects, settings) and
+  `projects.json` registration are merged by id/path/source without overwriting existing
+  entries, and skipped collisions are reported. Everything is written in one pinned,
+  non-force commit.
 - **Workspace** – density/fonts/default editor mode, dashboard widgets, shortcut reference
   and recent documents, saved in browser localStorage.
 
@@ -155,15 +172,17 @@ Requires **Node 24** or newer and **pnpm 11** or newer (`engines` in `package.js
 
 ```bash
 pnpm typecheck   # Astro check with the strict tsconfig (src, tests, scripts, config)
-pnpm test        # conversion, console ops, editor/GitHub client, CMS libraries, schedule/automation runners
-pnpm test:e2e    # headless browser run against a mocked GitHub API (Phase 3–16 flows)
+pnpm test        # conversion, console ops, editor/GitHub client, CMS libraries, runners, CI tooling
+pnpm test:e2e    # headless browser run (secure browser defaults) against a mocked GitHub API
 pnpm build       # production Astro build (also expands shared blocks and writes static redirects)
+node scripts/validate-workflows.mjs  # parse all workflows and syntax-check runner scripts
 pnpm test:integration:github  # opt-in real GitHub test; needs GITHUB_INTEGRATION_TOKEN + GITHUB_INTEGRATION_REPO (separate scratch repo)
 ```
 
-`pnpm test:e2e` uses an installed Chrome/Edge (override with `E2E_BROWSER`), can reuse a
-running dev server with `E2E_ORIGIN`, and writes screenshots to `../_ref/e2e` by default
-(override with `E2E_SHOTS`).
+`pnpm test:e2e` uses an installed Chrome/Edge (override with `E2E_BROWSER`) with normal
+browser security (no `--disable-web-security`), can reuse a running dev server with
+`E2E_ORIGIN`, and writes screenshots to `../_ref/e2e` by default (override with
+`E2E_SHOTS`).
 
 ## Layout
 
@@ -190,13 +209,14 @@ src/styles/studio.css         Documentation Studio workspace styling
 src/styles/editor.css         editor/toolbar styling
 scripts/scheduled-publish.mjs    due schedule queue runner used by the workflow
 scripts/cms-automation-runner.mjs automation rule runner used by the workflow
+scripts/validate-workflows.mjs   local workflow YAML + runner script syntax validator
 site.config.mjs               site/repository identity shared by build, console, e2e and tests
 astro.config.mjs              site config, generated sidebar, fonts, sitemap/build output integration
-.github/workflows/ci.yml      pull-request / manual CI: install, test, build
-.github/workflows/deploy.yml  main-branch test gate + Pages build and deploy
+.github/workflows/ci.yml      pull-request / manual CI: validation, unit tests, build + e2e
+.github/workflows/deploy.yml  main-branch validation + build + e2e gating Pages deploy
 .github/workflows/preview.yml pull-request preview build artifact (no production deploy)
 .github/workflows/scheduled-publish.yml  every-15-minute due scheduled page updates
-.github/workflows/cms-automation.yml     daily/manual automation rule runs + webhook delivery
+.github/workflows/cms-automation.yml     every-15-minute + push/PR/CI-completion/manual automation runs
 .docs-cms/                    optional repository CMS JSON created on first save (templates, snippets,
                               blocks, folders, redirects, settings, schedule, automation, collaboration, activity)
 ```
@@ -204,14 +224,16 @@ astro.config.mjs              site config, generated sidebar, fonts, sitemap/bui
 ## Deploy
 
 Push to `main`. `.github/workflows/deploy.yml` installs with a frozen lockfile, runs
-`pnpm typecheck`, `pnpm test` and `pnpm build`, and then publishes `dist/` to Pages; a
-failed check stops the deploy. Pull requests and manual runs use
-`.github/workflows/ci.yml`, which runs the same checks plus an `e2e` job against the
-preinstalled Chrome. `pnpm typecheck` runs `astro check` with the strict `tsconfig.json`
-added in Phase 5 (`typescript`, `@astrojs/check` and `@types/node` are dev
+workflow validation, `pnpm typecheck`, `pnpm test`, `pnpm build` and the `e2e` job in
+parallel, and publishes `dist/` to Pages only after build and e2e succeed; a failed check
+stops the deploy. Pull requests and manual runs use `.github/workflows/ci.yml`, which runs
+the same validation and checks plus a dependent `e2e` job against a located Chrome/Chromium
+binary with normal browser security. `pnpm typecheck` runs `astro check` with the strict
+`tsconfig.json` added in Phase 5 (`typescript`, `@astrojs/check` and `@types/node` are dev
 dependencies). The opt-in real-GitHub integration test (`scripts/integration/github-real.mjs`)
 requires a separate scratch repository and explicit environment variables and is not
-run in CI.
+run in CI. Workflow files are validated structurally locally by `scripts/validate-workflows.mjs`
+but have not been executed on GitHub Actions in this environment.
 
 The site URL, base path, repository, branch and file locations live in `site.config.mjs`.
 `astro.config.mjs`, the console and the e2e suite import it; a custom Astro integration
@@ -221,9 +243,11 @@ At build time another hook expands synchronized reusable-block markers from
 `.docs-cms/redirects.json` (meta refresh + canonical + JS, never an HTTP 301; existing
 routes are never overwritten).
 
-The workflows added for Studio (preview artifact, scheduled publish and CMS automation)
-are committed files only in this workspace until the owner commits and pushes them. They
-need the default `GITHUB_TOKEN` permissions configured in those YAML files; automation
-webhooks additionally need an optional `CMS_WEBHOOK_SECRET` repository secret. The admin
-token scopes and external infrastructure (live webhook receiver, analytics proxy/auth,
-server-side authorization) are documented in [docs/STUDIO.md](docs/STUDIO.md).
+The Studio workflows (preview artifact, scheduled publish, CMS automation and CI/deploy)
+need the `GITHUB_TOKEN` permissions configured in those YAML files; automation webhooks
+additionally need an optional `CMS_WEBHOOK_SECRET` repository secret and can be pinned to
+exact hostnames with the optional `CMS_WEBHOOK_ALLOWED_HOSTS` repository variable. The
+admin page CSP allows GitHub API plus the default Plausible/GA4 origins; extra analytics
+origins are added at build time through `CMS_ANALYTICS_ORIGINS` (validated HTTPS origins
+only). The admin token scopes and external infrastructure (live webhook receiver, analytics
+proxy/auth, server-side authorization) are documented in [docs/STUDIO.md](docs/STUDIO.md).

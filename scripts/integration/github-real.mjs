@@ -1,14 +1,16 @@
 /*
  * Opt-in real-GitHub integration test. Runs against a SEPARATE SCRATCH REPO.
  *
- *   GITHUB_INTEGRATION_TOKEN=<token with Contents read/write>
+ *   GITHUB_INTEGRATION_TOKEN=<fine-grained token with Contents read/write on the scratch repo>
  *   GITHUB_INTEGRATION_REPO=owner/scratch-repo
  *   GITHUB_INTEGRATION_BRANCH=main   # optional
  *   node scripts/integration/github-real.mjs
  *
  * Refuses to run against the production docs repository from site.config.mjs.
  * When the token or repo is missing it prints SKIPPED and exits 0. Never prints
- * the token or auth headers. Cleans up the unique test paths it creates.
+ * the token or auth headers. All writes stay under integration-test/<unique>/
+ * and are deleted in a finally cleanup; it never force-pushes or rewrites
+ * history.
  */
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
@@ -96,17 +98,29 @@ async function main() {
   const initialPage =
     '---\ntitle: Real GitHub integration\n---\n\nCreated by the opt-in integration test ' + prefix + '.\n';
   pathsToCleanup.push(pagePath);
-  await client.commitFiles({
+  const createResult = await client.commitFiles({
     message: 'test: create integration page ' + prefix,
     files: [{ path: pagePath, content: initialPage }],
     expectedShas: { [pagePath]: null },
     expectedHeadSha: initialHead,
   });
+  assert.ok(createResult.commitSha, 'create did not return a commit sha');
+  assert.notEqual(createResult.commitSha, initialHead, 'create did not advance the branch');
+  assert.deepEqual(createResult.files, [pagePath], 'create did not report the written page');
+  assert.equal(await client.resolveHead(), createResult.commitSha, 'branch head does not match the new commit');
+  const createdCommit = await client.getCommitDetails(createResult.commitSha);
+  assert.equal(createdCommit.sha, createResult.commitSha, 'commit details returned a different sha');
+  assert.equal(createdCommit.parents[0], initialHead, 'create commit parent is not the previous head');
+  assert.equal(createdCommit.message.trim(), 'test: create integration page ' + prefix);
+  assert.ok(
+    createdCommit.files.some((file) => file.filename === pagePath && file.status === 'added'),
+    'create commit details do not list the added page'
+  );
   const created = await client.readText(pagePath);
   assert.ok(created, 'page was not readable after create');
   assert.equal(created.text, initialPage, 'created page content did not round-trip');
   assert.equal(await client.readBlobText(created.sha), initialPage, 'readBlobText did not match the created page');
-  step('create page file and read it back');
+  step('create page file and commit, then read both back');
 
   // 2. Update the page, guarded by the sha from the create read.
   const updatedPage = initialPage + '\nUpdated content with unicode: h\u00e9llo \u4e16\u754c.\n';
@@ -206,8 +220,10 @@ async function main() {
     message: 'test: save merged draft after conflict ' + prefix,
     files: [{ path: pagePath, content: mergedPage }],
     expectedShas: { [pagePath]: refreshed.sha },
+    expectedHeadSha: concurrentHead,
   });
   const mergedHead = mergedResult.commitSha;
+  assert.notEqual(mergedHead, concurrentHead, 'merged save did not advance the branch');
   const afterMerge = await client.readText(pagePath);
   assert.ok(afterMerge, 'page was not readable after the merged save');
   assert.equal(afterMerge.text, mergedPage, 'merged local data was not saved intact');
@@ -246,6 +262,56 @@ async function main() {
   );
   assert.equal(finalImage.sha, imageTwoRead.sha, 'final image sha changed unexpectedly');
   step('verify final page and image content with no silent data loss');
+
+  // 9. Safe restore: read a backup of the page at its first revision and commit
+  //    it back as a new guarded commit. History is preserved, not rewritten.
+  const backup = await client.readTextAt(pagePath, createResult.commitSha);
+  assert.ok(backup, 'earlier page revision was not readable');
+  assert.equal(backup.text, initialPage, 'earlier page revision did not match the backup content');
+  const restoreResult = await client.commitFiles({
+    message: 'test: restore integration page revision ' + prefix,
+    files: [{ path: pagePath, content: backup.text }],
+    expectedShas: { [pagePath]: finalPage.sha },
+    expectedHeadSha: mergedHead,
+  });
+  assert.notEqual(restoreResult.commitSha, mergedHead, 'restore did not advance the branch');
+  assert.equal(await client.resolveHead(), restoreResult.commitSha, 'restore head mismatch');
+  const restored = await client.readText(pagePath);
+  assert.ok(restored, 'restored page was not readable');
+  assert.equal(restored.text, initialPage, 'restored page content does not match the backup');
+  const historyAtMerge = await client.readTextAt(pagePath, mergedHead);
+  assert.ok(historyAtMerge, 'previous revision disappeared from history after restore');
+  assert.equal(historyAtMerge.text, mergedPage, 'previous revision changed after restore');
+  step('restore earlier revision as a guarded new commit without rewriting history');
+
+  // 10. Asset delete: stale sha deletion is refused, then a guarded delete with
+  //     the current sha and pinned head removes only the test image.
+  await expectConflict(
+    () =>
+      client.commitFiles({
+        message: 'test: stale guarded image delete ' + prefix,
+        deletions: [imagePath],
+        expectedShas: { [imagePath]: '0'.repeat(40) },
+        expectedHeadSha: restoreResult.commitSha,
+      }),
+    /changed upstream on GitHub/,
+    'stale delete expectedSha'
+  );
+  assert.equal(await client.remoteSha(imagePath), imageTwoRead.sha, 'rejected delete removed the image');
+  assert.equal(await client.resolveHead(), restoreResult.commitSha, 'rejected delete moved the branch');
+  const deleteResult = await client.commitFiles({
+    message: 'test: delete integration image ' + prefix,
+    deletions: [imagePath],
+    expectedShas: { [imagePath]: finalImage.sha },
+    expectedHeadSha: restoreResult.commitSha,
+  });
+  assert.deepEqual(deleteResult.deleted, [imagePath], 'delete did not report the removed image');
+  assert.equal(await client.remoteSha(imagePath), null, 'guarded delete left the image behind');
+  assert.equal(await client.resolveHead(), deleteResult.commitSha, 'delete head mismatch');
+  const pageAfterDelete = await client.readText(pagePath);
+  assert.ok(pageAfterDelete, 'page was lost while deleting the image');
+  assert.equal(pageAfterDelete.text, initialPage, 'page content changed while deleting the image');
+  step('delete asset with stale-sha refusal and guarded current-sha delete');
 }
 
 async function cleanup() {
@@ -289,20 +355,20 @@ try {
     const detail = error instanceof Error ? error.stack || error.message : String(error);
     fail('FAIL ' + detail);
   }
-}
-
-try {
-  await cleanup();
-  log('Cleanup finished for ' + prefix);
-} catch (error) {
-  failed = true;
-  const detail =
-    error instanceof GitHubError
-      ? 'GitHubError kind=' + error.kind + ' status=' + error.status + ': ' + error.message
-      : error instanceof Error
-        ? error.message
-        : String(error);
-  fail('FAIL cleanup for ' + prefix + ': ' + detail);
+} finally {
+  try {
+    await cleanup();
+    log('Cleanup finished for ' + prefix);
+  } catch (error) {
+    failed = true;
+    const detail =
+      error instanceof GitHubError
+        ? 'GitHubError kind=' + error.kind + ' status=' + error.status + ': ' + error.message
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    fail('FAIL cleanup for ' + prefix + ': ' + detail);
+  }
 }
 
 if (failed) process.exitCode = 1;

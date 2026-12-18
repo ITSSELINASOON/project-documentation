@@ -60,12 +60,17 @@ import {
   type WorkflowRunInfo,
 } from '../../../lib/cms/models.ts';
 import {
+  ANALYTICS_ALLOWED_ORIGINS_META,
+  ANALYTICS_DEFAULT_ORIGINS,
   ANALYTICS_PROVIDERS,
+  MAX_ANALYTICS_ALLOWED_ORIGINS,
   buildContentPerformance,
   emptyAnalyticsSnapshot,
   fetchAnalytics,
+  parseAnalyticsOrigins,
   resolveDateRange,
   sanitizeAnalyticsMessage,
+  validateAnalyticsEndpoint,
   type ContentPerformancePriority,
   type ContentPerformanceRow,
 } from '../../../lib/cms/analytics.ts';
@@ -106,7 +111,7 @@ type RangePreset = '7d' | '30d' | '90d';
 
 const REPORT_TYPES: ReportType[] = ['overview', 'health', 'performance', 'deployment', 'activity'];
 const ANALYTICS_ERROR_GUIDANCE =
-  ' Check the provider endpoint and token. Browser requests can also be blocked by this page’s Content-Security-Policy (connect-src currently allows only https://api.github.com) or by the provider’s CORS policy; a CORS-enabled proxy endpoint or an updated deployment CSP may be required. Tokens are never stored in the repository or browser storage.';
+  ' Check the provider endpoint and token. Browser requests must target an origin trusted by this page’s Content-Security-Policy connect-src and the deployment’s analytics allowlist, and the provider must allow CORS. Default Plausible (https://plausible.io) and GA4 (https://analyticsdata.googleapis.com) origins are trusted. For Umami or a custom proxy, use a same-origin proxy path such as /analytics/umami or add the HTTPS origin to CMS_ANALYTICS_ORIGINS before building the site. Tokens are never stored in the repository or browser storage.';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -256,35 +261,43 @@ function distinctProjectCount(snapshot: StudioSnapshot, contentRoot: string): nu
 
 /* ------------------------------------------------------- analytics config */
 
-function validateEndpointInput(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const value = raw.trim();
-  if (!value) return { ok: true, value: '' };
-  if (/[\s\u0000-\u001f\u007f]/.test(value)) {
-    return { ok: false, error: 'The API endpoint cannot contain spaces or control characters.' };
-  }
-  if (!/^https?:\/\//i.test(value)) {
-    return { ok: false, error: 'The API endpoint must start with http:// or https://.' };
-  }
-  let parsed: URL;
+function readTrustedAnalyticsOrigins(): string[] {
+  let raw = '';
   try {
-    parsed = new URL(value);
+    if (typeof document !== 'undefined') {
+      const meta = document.querySelector('meta[name="' + ANALYTICS_ALLOWED_ORIGINS_META + '"]');
+      raw = meta?.getAttribute('content') ?? '';
+    }
   } catch {
-    return { ok: false, error: 'The API endpoint is not a valid URL.' };
+    raw = '';
   }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
-    return { ok: false, error: 'The API endpoint must be an http(s) URL with a host name.' };
+  const trusted = [...ANALYTICS_DEFAULT_ORIGINS];
+  const seen = new Set<string>(trusted);
+  for (const origin of parseAnalyticsOrigins(raw, MAX_ANALYTICS_ALLOWED_ORIGINS).origins) {
+    if (seen.has(origin)) continue;
+    seen.add(origin);
+    trusted.push(origin);
   }
-  if (parsed.username || parsed.password) {
-    return { ok: false, error: 'The API endpoint must not embed usernames or passwords; tokens are sent separately.' };
-  }
-  if (parsed.search || parsed.hash) {
-    return { ok: false, error: 'The API endpoint must be a base URL without a query string or fragment.' };
-  }
-  const path = parsed.pathname.replace(/\/+$/, '');
-  return { ok: true, value: parsed.origin + (path === '/' ? '' : path) };
+  return trusted;
 }
 
-function validateAnalyticsForm(providerRaw: string, siteIdRaw: string, endpointRaw: string): AnalyticsFormResult {
+function validateEndpointInput(
+  raw: string,
+  allowedOrigins: ReadonlyArray<string>
+): { ok: true; value: string } | { ok: false; error: string } {
+  const value = raw.trim();
+  if (!value) return { ok: true, value: '' };
+  const check = validateAnalyticsEndpoint(value, { allowedOrigins });
+  if (!check.ok) return { ok: false, error: check.error };
+  return { ok: true, value: check.value };
+}
+
+function validateAnalyticsForm(
+  providerRaw: string,
+  siteIdRaw: string,
+  endpointRaw: string,
+  allowedOrigins: ReadonlyArray<string>
+): AnalyticsFormResult {
   const provider = (ANALYTICS_PROVIDERS as ReadonlyArray<string>).includes(providerRaw)
     ? (providerRaw as AnalyticsProviderId)
     : '';
@@ -300,12 +313,16 @@ function validateAnalyticsForm(providerRaw: string, siteIdRaw: string, endpointR
   }
   const rawEndpoint = endpointRaw.trim();
   if (!rawEndpoint && provider === 'umami') {
-    return { ok: false, error: 'Umami needs an API endpoint (its origin or a CORS-enabled proxy URL).' };
+    return {
+      ok: false,
+      error:
+        'Umami needs an API endpoint: an HTTPS origin trusted by this deployment or a same-origin proxy path such as /analytics/umami.',
+    };
   }
   if (rawEndpoint.length > 300) return { ok: false, error: 'The API endpoint must be 300 characters or fewer.' };
   let endpoint = '';
   if (rawEndpoint) {
-    const check = validateEndpointInput(rawEndpoint);
+    const check = validateEndpointInput(rawEndpoint, allowedOrigins);
     if (!check.ok) return { ok: false, error: check.error };
     endpoint = check.value;
   }
@@ -382,19 +399,19 @@ function siteIdHint(provider: AnalyticsProviderId | ''): string {
 
 function endpointPlaceholder(provider: AnalyticsProviderId | ''): string {
   if (provider === 'plausible') return 'Optional — defaults to https://plausible.io';
-  if (provider === 'umami') return 'Required — e.g. https://umami.example.com or a CORS proxy URL';
-  if (provider === 'ga4') return 'Optional proxy URL — defaults to https://analyticsdata.googleapis.com';
-  return 'Optional API base URL or proxy';
+  if (provider === 'umami') return 'Required — e.g. https://umami.example.com or /analytics/umami';
+  if (provider === 'ga4') return 'Optional proxy — defaults to https://analyticsdata.googleapis.com';
+  return 'Optional HTTPS API base URL or same-origin proxy path';
 }
 
 function endpointHintText(provider: AnalyticsProviderId | ''): string {
   if (provider === 'umami') {
-    return 'Required for Umami: an http(s) origin (or CORS-enabled proxy base URL) that serves the Umami API routes, with no credentials, query string or fragment.';
+    return 'Required for Umami: an HTTPS origin trusted by this deployment (listed in CMS_ANALYTICS_ORIGINS at build time) or a root-relative same-origin proxy path such as /analytics/umami that serves the Umami API routes, with no credentials, query string or fragment.';
   }
   if (provider === 'ga4') {
-    return 'Optional: leave empty to call the Google Analytics Data API directly, or enter an http(s) proxy base URL (requests are POSTed to {endpoint}?property={propertyId}).';
+    return 'Optional: leave empty to call the Google Analytics Data API directly, or enter an HTTPS proxy origin trusted by this deployment (listed in CMS_ANALYTICS_ORIGINS at build time) or a same-origin proxy path (requests are POSTed to {endpoint}?property={propertyId}).';
   }
-  return 'Optional http(s) API base URL or CORS proxy (no credentials in the URL, no query string or fragment). Empty uses the provider default where one exists.';
+  return 'Optional HTTPS API base URL or same-origin proxy path trusted by this deployment (no credentials, query string or fragment). Custom HTTPS origins must be listed in CMS_ANALYTICS_ORIGINS at build time. Empty uses the provider default where one exists.';
 }
 
 /* ------------------------------------------------------ documentation data */
@@ -868,6 +885,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
   let formSiteId = initialAnalytics.siteId;
   let formEndpoint = initialAnalytics.endpoint ?? '';
   let rangePreset: RangePreset = '30d';
+  const trustedAnalyticsOrigins = readTrustedAnalyticsOrigins();
   let sessionToken = '';
   let analyticsSnapshot: AnalyticsSnapshot | null = null;
   let analyticsSoftError: string | null = null;
@@ -1582,7 +1600,9 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     wrap.append(statusPanel);
     wrap.append(
       notice(
-        'Deployment constraints: this static admin page is served with Content-Security-Policy connect-src https://api.github.com only (src/pages/admin.astro), so direct browser requests to Plausible, Umami or Google Analytics endpoints will usually be blocked by CSP, CORS, or both. For live traffic, configure a CORS-enabled proxy endpoint on an origin allowed by the deployed CSP (for example a serverless function that holds the provider secret), or adjust the CSP in your own deployment. API tokens are never stored in the repository or browser storage.',
+        'Trusted analytics origins: this page’s Content-Security-Policy connect-src and allowlist permit these origins: ' +
+          trustedAnalyticsOrigins.join(', ') +
+          ', plus root-relative same-origin proxy paths such as /analytics/umami. Default Plausible and GA4 endpoints are trusted. Umami and custom proxies must use an HTTPS origin listed in CMS_ANALYTICS_ORIGINS at build time (or a same-origin proxy path) and allow CORS. A custom endpoint sends the session token only after you confirm the exact destination origin. API tokens are never stored in the repository or browser storage.',
         'warn',
         'analytics-csp-note'
       )
@@ -1616,11 +1636,23 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     const endpointField = fieldWithHint('API endpoint (optional except Umami)', endpointInput, endpointHintText(formProvider));
 
     let fetchBtn: HTMLButtonElement | null = null;
+    let endpointIssueHost: HTMLElement | null = null;
 
     function updateFetchEnabled(): void {
       if (!fetchBtn) return;
-      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint);
+      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint, trustedAnalyticsOrigins);
       fetchBtn.disabled = busy || analyticsFetching || !check.ok || !check.config?.provider;
+      const endpointRaw = formEndpoint.trim();
+      const endpointCheck =
+        formProvider && endpointRaw ? validateAnalyticsEndpoint(endpointRaw, { allowedOrigins: trustedAnalyticsOrigins }) : null;
+      if (endpointIssueHost) {
+        endpointIssueHost.replaceChildren(
+          endpointCheck && !endpointCheck.ok ? notice(endpointCheck.error, 'err', 'analytics-endpoint-blocked') : ''
+        );
+      }
+      fetchBtn.title = check.ok
+        ? 'Fetch a live read-only analytics snapshot for the selected range'
+        : check.error ?? 'Fix the analytics settings before fetching';
     }
 
     function updateAnalyticsFormUi(): void {
@@ -1683,7 +1715,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
         settingsErrorHost.replaceChildren(notice(permissionDeniedMessage(ctx, 'manage_config'), 'err'));
         return;
       }
-      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint);
+      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint, trustedAnalyticsOrigins);
       if (!check.ok || !check.config) {
         settingsErrorHost.replaceChildren(notice(check.error ?? 'Analytics settings are invalid.', 'err', 'analytics-settings-invalid'));
         return;
@@ -1845,6 +1877,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       title: 'Fetch a live read-only analytics snapshot for the selected range',
     });
     const errorHost = el('div', { 'data-testid': 'analytics-error-host' });
+    endpointIssueHost = el('div', { 'data-testid': 'analytics-endpoint-error-host', 'aria-live': 'polite' });
     const snapshotHost = el('div', {
       class: 'ad-studio-stack',
       'data-testid': 'analytics-snapshot',
@@ -2070,7 +2103,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
 
     async function runFetchAnalytics(): Promise<void> {
       if (busy) return;
-      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint);
+      const check = validateAnalyticsForm(formProvider, formSiteId, formEndpoint, trustedAnalyticsOrigins);
       if (!check.ok || !check.config || !check.config.provider) {
         errorHost.replaceChildren(
           notice(
@@ -2085,6 +2118,43 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       const config = check.config;
       const token = tokenInput.value.trim();
       sessionToken = tokenInput.value;
+      const customEndpoint = (config.endpoint ?? '').trim();
+      const isDefaultEndpoint =
+        !customEndpoint ||
+        (config.provider === 'plausible' && customEndpoint === 'https://plausible.io') ||
+        (config.provider === 'ga4' && customEndpoint === 'https://analyticsdata.googleapis.com');
+      if (customEndpoint && !isDefaultEndpoint && token) {
+        let targetOrigin = 'this site';
+        if (customEndpoint.startsWith('/')) {
+          try {
+            if (typeof window !== 'undefined' && window.location?.origin) targetOrigin = window.location.origin;
+          } catch {
+            targetOrigin = 'this site';
+          }
+        } else {
+          try {
+            targetOrigin = new URL(customEndpoint).origin;
+          } catch {
+            targetOrigin = customEndpoint;
+          }
+        }
+        const confirmed = await ctx.confirm({
+          title: 'Send analytics token to custom endpoint?',
+          message:
+            'Send the ' +
+            providerLabel(config.provider) +
+            ' session token to ' +
+            customEndpoint +
+            ' at origin ' +
+            targetOrigin +
+            '?',
+          detail:
+            'Only continue if you trust this endpoint origin to receive your analytics token. The token is sent in the Authorization header for this fetch only and is never stored.',
+          confirmLabel: 'Send token and fetch',
+        });
+        if (!confirmed) return;
+        if (!host.isConnected) return;
+      }
       const dates = resolveDateRange(rangePreset);
       busy = true;
       analyticsFetching = true;
@@ -2096,7 +2166,12 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       setStatusText('Fetching analytics from ' + providerLabel(config.provider) + '…', 'idle');
       try {
         const fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init);
-        const snapshot = await fetchAnalytics(config, { token }, { from: dates.from, to: dates.to, fetchImpl });
+        const snapshot = await fetchAnalytics(config, { token }, {
+          from: dates.from,
+          to: dates.to,
+          fetchImpl,
+          allowedOrigins: trustedAnalyticsOrigins,
+        });
         if (!host.isConnected) return;
         analyticsSnapshot = snapshot;
         invalidateReport();
@@ -2162,12 +2237,13 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
           el('div', { class: 'full' }, tokenField.wrapper)
         ),
         el('div', { class: 'ad-studio-row' }, fetchBtn),
+        endpointIssueHost,
         errorHost,
         snapshotHost,
       ],
       {
         subtitle:
-          'Calls the provider API directly from your browser using the session token for a read-only snapshot. Data stays in this module’s memory and is never committed.',
+          'Calls the provider API from your browser using the session token for a read-only snapshot. Custom endpoints require explicit confirmation showing the destination origin before the token is sent. Data stays in this module’s memory and is never committed.',
         testid: 'analytics-fetch-panel',
       }
     );
@@ -2204,7 +2280,13 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
     });
     const exportDefs: Array<{ format: ReportFormat; button: HTMLButtonElement }> = [
       { format: 'csv', button: button('Export CSV', () => void runExport('csv'), { testid: 'report-export-csv' }) },
-      { format: 'excel', button: button('Export Excel', () => void runExport('excel'), { testid: 'report-export-excel' }) },
+      {
+        format: 'excel',
+        button: button('Export Excel XML', () => void runExport('excel'), {
+          testid: 'report-export-excel',
+          title: 'Excel 2003 SpreadsheetML XML workbook (not native XLSX)',
+        }),
+      },
       { format: 'html', button: button('Export HTML', () => void runExport('html'), { testid: 'report-export-html' }) },
       { format: 'pdf', button: button('Export PDF', () => void runExport('pdf'), { testid: 'report-export-pdf' }) },
     ];
@@ -2770,7 +2852,7 @@ export async function render(host: HTMLElement, ctx: StudioContext): Promise<voi
       id: 'insights-reports',
       title: 'Insights: Build and export reports',
       category: 'Insights',
-      keywords: ['report', 'export', 'csv', 'pdf', 'excel', 'html'],
+      keywords: ['report', 'export', 'csv', 'pdf', 'excel', 'excel xml', 'spreadsheetml', 'html'],
       run: () => switchTab('reports'),
     },
     {
