@@ -19,6 +19,7 @@ import { common, createLowlight } from 'lowlight';
 import type { DocNode, EditorDocument, Mark, PreviewMeta } from './types';
 import { compactUrl, safeImageSrc, safeLinkHref, schemeOf } from './url-policy.ts';
 import { parseCodeMeta } from './code-meta.ts';
+import { resolveInternalRoute } from './routes.ts';
 
 export interface PreviewContext {
   meta: PreviewMeta;
@@ -105,6 +106,35 @@ const LIGHT: Palette = {
 const PREVIEW_CSP = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src data: https:";
 
 const ADMONITION_KINDS = ['note', 'tip', 'caution', 'danger'];
+
+/**
+ * Where the static preview agrees with the built Astro/Starlight page and
+ * where it only approximates or cannot render production behaviour. Exported
+ * so the console can describe preview limits without duplicating this list.
+ */
+export const PREVIEW_ACCURACY = Object.freeze({
+  accurate: Object.freeze([
+    'document structure: headings, paragraphs, lists, task lists, tables, blockquotes, rules and inline marks',
+    'Starlight admonition kinds, labels, custom titles and fallback to note',
+    'code block language label, title attribute and highlighted-line markers',
+    'image width, alignment, caption and title metadata, subject to the preview URL policy',
+  ]),
+  approximate: Object.freeze([
+    'syntax colours use highlight.js, not the configured Expressive Code min-light/min-dark Shiki themes',
+    'images use source/public URLs without Astro image optimisation, hashed URLs or srcset',
+    'relative links keep their Markdown href; links that miss the site base, escape it or target Markdown sources are flagged',
+    'Expressive Code extras such as frames, wrapping, file-name extraction and diff markers are not simulated',
+  ]),
+  unsupported: Object.freeze([
+    'custom MDX components, JSX, expressions, imports and Starlight-specific components are preserved but not rendered',
+    'the Expressive Code copy button is shown as an inert placeholder',
+    'interactive Starlight UI and line numbers (not enabled in this production configuration) are not rendered',
+  ]),
+});
+
+/** One-line note suitable for the console's preview bar. */
+export const PREVIEW_ACCURACY_NOTE =
+  'Preview approximates publish: syntax colours, images and links may differ; MDX is not rendered and the copy button is inert.';
 
 const HTML_ESCAPES: Record<string, string> = {
   '&': '&amp;',
@@ -229,9 +259,92 @@ function widthStyle(value: unknown): string {
     const cleaned = value.trim().split('%').join('');
     if (cleaned !== '' && !Number.isNaN(Number(cleaned))) percent = Number(cleaned);
   }
-  if (!Number.isFinite(percent) || percent <= 0) return '';
+  // Match markdown-images.mjs: width is expressed in whole percent, 1..100.
+  if (!Number.isFinite(percent) || percent < 0) return '';
   const clamped = Math.min(100, Math.max(1, Math.round(percent)));
   return ' style="width: ' + clamped + '%"';
+}
+
+/** Expressive Code fence meta tokens the preview actually reflects. */
+function unappliedCodeMeta(raw: string): string {
+  let rest = raw.trim();
+  rest = rest.replace(/(?:^|\s)title=(?:"[^"]*"|'[^']*'|[^\s]+)/g, ' ');
+  rest = rest.replace(/(?:^|\s)\{\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*\}/g, ' ');
+  return rest.replace(/\s+/g, ' ').trim();
+}
+
+/** Current preview page path including site base, derived from livePath or pagePath. */
+function currentPageUrlPath(context: PreviewContext): string {
+  const rawBase = context && typeof context.siteBase === 'string' ? context.siteBase : '';
+  const base = rawBase.replace(/\/+$/, '');
+  const rawLive = context && typeof context.livePath === 'string' ? context.livePath.trim() : '';
+  if (rawLive) return rawLive.startsWith('/') ? rawLive : '/' + rawLive;
+  const rawPage = context && typeof context.pagePath === 'string' ? context.pagePath.trim() : '';
+  if (rawPage) {
+    let rel = rawPage
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/^src\/content\/docs\//, '')
+      .replace(/\.mdx?$/i, '');
+    if (rel === 'index') return base + '/';
+    if (rel.endsWith('/index')) rel = rel.slice(0, -'/index'.length);
+    return base + '/' + rel + '/';
+  }
+  return base + '/';
+}
+
+interface LinkIssue {
+  code: string;
+  note: string;
+}
+
+/**
+ * Flag internal links that would not resolve like the built Starlight site.
+ * Production does not rewrite Markdown hrefs, so the link stays intact and
+ * the preview only adds a warning class/attribute and explanatory tooltip.
+ */
+function linkIssue(href: string, context: PreviewContext): LinkIssue | null {
+  const compact = compactUrl(href);
+  if (!compact || schemeOf(compact)) return null;
+  if (compact.startsWith('#') || compact.startsWith('?')) return null;
+  const rawBase = context && typeof context.siteBase === 'string' ? context.siteBase : '';
+  const base = rawBase.replace(/\/+$/, '');
+  const currentUrl = currentPageUrlPath(context);
+  const pathOnly = href.trim().split(/[?#]/, 1)[0].replace(/\\/g, '/');
+  if (/\.mdx?$/i.test(pathOnly)) {
+    return {
+      code: 'markdown-source',
+      note: 'links to a Markdown source file; the built site serves page routes, not source files',
+    };
+  }
+  if (pathOnly.startsWith('/')) {
+    if (base && !(pathOnly === base || pathOnly.startsWith(base + '/'))) {
+      const resolved = resolveInternalRoute(href, currentUrl, base);
+      const suggestion = resolved ? base + resolved : '';
+      return {
+        code: 'missing-site-base',
+        note:
+          'site path is missing the deployment base ' +
+          (base || '/') +
+          (suggestion ? ' (try ' + suggestion + ')' : ''),
+      };
+    }
+    return null;
+  }
+  try {
+    const current = new URL(currentUrl, 'https://docs.invalid');
+    const target = new URL(href.trim(), current);
+    if (target.origin !== 'https://docs.invalid') return null;
+    if (base && !(target.pathname === base || target.pathname.startsWith(base + '/'))) {
+      return {
+        code: 'outside-site-base',
+        note: 'relative link resolves outside the deployment base ' + base + '/',
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 type Lowlight = ReturnType<typeof createLowlight>;
@@ -300,8 +413,13 @@ function sanitizeLanguage(value: string): string {
   return out;
 }
 
-function blockedImage(): string {
-  return '<span class="vw-image-blocked" role="img" aria-label="Image unavailable">Image unavailable</span>';
+function blockedImage(reason?: string): string {
+  const detail = reason ? ' (' + reason + ')' : '';
+  return (
+    '<span class="vw-image-blocked" role="img" aria-label="Image unavailable">Image unavailable' +
+    escapeHtml(detail) +
+    '</span>'
+  );
 }
 
 function resolveImage(src: string, context: PreviewContext): string {
@@ -317,7 +435,7 @@ function resolveImage(src: string, context: PreviewContext): string {
 
 /* ---------------------------------------------------------------- inline */
 
-function renderMarks(text: string, marks: Mark[] | undefined): string {
+function renderMarks(text: string, marks: Mark[] | undefined, context: PreviewContext): string {
   const present = new Set<string>();
   const attrsByName = new Map<string, Record<string, unknown> | undefined>();
   if (Array.isArray(marks)) {
@@ -349,18 +467,34 @@ function renderMarks(text: string, marks: Mark[] | undefined): string {
   if (present.has('link')) {
     const anchor = attrsByName.get('link');
     const href = anchor ? safeLinkHref(anchor.href) : null;
-    if (href) html = '<a href="' + escapeHtml(href) + '">' + html + '</a>';
+    if (href) {
+      const issue = linkIssue(href, context);
+      if (!issue) {
+        html = '<a href="' + escapeHtml(href) + '">' + html + '</a>';
+      } else {
+        html =
+          '<a class="vw-link-preview-note" data-link-issue="' +
+          escapeHtml(issue.code) +
+          '" title="Preview note: ' +
+          escapeHtml(issue.note) +
+          '" href="' +
+          escapeHtml(href) +
+          '">' +
+          html +
+          '</a>';
+      }
+    }
   }
 
   return html;
 }
 
-function renderInline(nodes: DocNode[] | undefined): string {
+function renderInline(nodes: DocNode[] | undefined, context: PreviewContext): string {
   if (!Array.isArray(nodes)) return '';
   let out = '';
   for (const node of nodes) {
     if (!node || typeof node !== 'object') continue;
-    if (node.type === 'text') out += renderMarks(typeof node.text === 'string' ? node.text : '', node.marks);
+    if (node.type === 'text') out += renderMarks(typeof node.text === 'string' ? node.text : '', node.marks, context);
     else if (node.type === 'hardBreak') out += '<br>';
   }
   return out;
@@ -388,8 +522,8 @@ function listItemContent(node: DocNode, state: RenderState, context: PreviewCont
   for (const child of children) {
     if (!child || typeof child !== 'object') continue;
     if (child.type === 'paragraph') {
-      if (sawParagraph) out += renderParagraph(child);
-      else out += renderInline(child.content);
+      if (sawParagraph) out += renderParagraph(child, context);
+      else out += renderInline(child.content, context);
       sawParagraph = true;
     } else {
       out += renderBlock(child, state, context);
@@ -441,7 +575,7 @@ function renderOrderedList(node: DocNode, state: RenderState, context: PreviewCo
   return '<ol' + startAttr + '>' + inner + '</ol>';
 }
 
-function renderHeading(node: DocNode, state: RenderState): string {
+function renderHeading(node: DocNode, state: RenderState, context: PreviewContext): string {
   const level = Math.min(6, Math.max(1, toInteger(node.attrs ? node.attrs.level : undefined, 2)));
   const tag = 'h' + level;
   const slug = uniqueSlug(slugify(plainText(node.content).trim()), state);
@@ -453,25 +587,27 @@ function renderHeading(node: DocNode, state: RenderState): string {
     '"' +
     alignmentStyle(node.attrs) +
     '>' +
-    renderInline(node.content) +
+    renderInline(node.content, context) +
     '</' +
     tag +
     '>'
   );
 }
 
-function renderParagraph(node: DocNode): string {
-  return '<p' + alignmentStyle(node.attrs) + '>' + renderInline(node.content) + '</p>';
+function renderParagraph(node: DocNode, context: PreviewContext): string {
+  return '<p' + alignmentStyle(node.attrs) + '>' + renderInline(node.content, context) + '</p>';
 }
 
 function renderCodeBlock(node: DocNode): string {
   const attrs = node.attrs || {};
   const languageRaw = typeof attrs.language === 'string' ? attrs.language.trim() : '';
   const code = rawText(node.content);
-  const meta = parseCodeMeta(typeof attrs.meta === 'string' ? attrs.meta : '');
+  const metaRaw = typeof attrs.meta === 'string' ? attrs.meta : '';
+  const meta = parseCodeMeta(metaRaw);
   const safeLanguage = sanitizeLanguage(languageRaw);
   const className = safeLanguage ? 'language-' + safeLanguage : 'language-text';
   const label = languageRaw || 'plaintext';
+  const unapplied = unappliedCodeMeta(metaRaw);
   let body = '';
   if (meta.highlights.length > 0) {
     // Marked lines are rendered one element per line (plain escaped text) so
@@ -497,7 +633,12 @@ function renderCodeBlock(node: DocNode): string {
     escapeHtml(label) +
     '</span>' +
     (meta.title ? '<span class="vw-code-title">' + escapeHtml(meta.title) + '</span>' : '') +
-    '<span class="vw-code-copy" aria-hidden="true">copy</span></figcaption>' +
+    (unapplied
+      ? '<span class="vw-code-unapplied" title="Expressive Code options not simulated in preview">not simulated: ' +
+        escapeHtml(unapplied) +
+        '</span>'
+      : '') +
+    '<span class="vw-code-copy" aria-hidden="true" title="Copy is unavailable in preview">copy</span></figcaption>' +
     '<pre class="vw-code-pre"><code class="' +
     className +
     '">' +
@@ -528,8 +669,8 @@ function renderTableCell(cell: DocNode, header: boolean, state: RenderState, con
   for (const child of children) {
     if (!child || typeof child !== 'object') continue;
     if (child.type === 'paragraph') {
-      if (sawParagraph) body += renderParagraph(child);
-      else body += renderInline(child.content);
+      if (sawParagraph) body += renderParagraph(child, context);
+      else body += renderInline(child.content, context);
       sawParagraph = true;
     } else {
       body += renderBlock(child, state, context);
@@ -573,7 +714,9 @@ function renderTable(node: DocNode, state: RenderState, context: PreviewContext)
 function renderAdmonition(node: DocNode, state: RenderState, context: PreviewContext): string {
   const attrs = node.attrs || {};
   const rawKind = typeof attrs.kind === 'string' ? attrs.kind.trim().toLowerCase() : '';
-  const kind = ADMONITION_KINDS.includes(rawKind) ? rawKind : 'note';
+  const validKind = ADMONITION_KINDS.includes(rawKind);
+  const kind = validKind ? rawKind : 'note';
+  const requestedAttr = !validKind && rawKind ? ' data-kind-requested="' + escapeHtml(rawKind) + '"' : '';
   const customTitle = typeof attrs.title === 'string' ? attrs.title.trim() : '';
   const title = customTitle || kind.charAt(0).toUpperCase() + kind.slice(1);
   return (
@@ -581,7 +724,9 @@ function renderAdmonition(node: DocNode, state: RenderState, context: PreviewCon
     kind +
     '" aria-label="' +
     escapeHtml(title) +
-    '">' +
+    '"' +
+    requestedAttr +
+    '>' +
     '<p class="starlight-aside__title">' +
     escapeHtml(title) +
     '</p>' +
@@ -601,13 +746,17 @@ function renderMdxCard(node: DocNode, defaultKind: string): string {
   const kindRaw = typeof attrs.kind === 'string' ? attrs.kind.trim().toLowerCase() : '';
   const kind = kindRaw && /^[a-z0-9_-]+$/.test(kindRaw) ? kindRaw : defaultKind;
   const suffix = source ? ' · ' + lines.length + (lines.length === 1 ? ' line' : ' lines') : '';
+  const label = defaultKind === 'import' ? 'MDX import' : 'MDX block';
   return (
     '<div class="ad-mdx-block" data-kind="' +
     escapeHtml(kind) +
     '">' +
-    '<div class="ad-mdx-head">MDX block — preserved as-is' +
+    '<div class="ad-mdx-head">' +
+    label +
+    ' — preserved as-is' +
     escapeHtml(suffix) +
     '</div>' +
+    '<div class="ad-mdx-note">Preserved, not rendered in preview</div>' +
     '<pre class="ad-mdx-source">' +
     escapeHtml(shown) +
     '</pre></div>'
@@ -621,7 +770,8 @@ function renderImage(node: DocNode, context: PreviewContext): string {
   const title = typeof attrs.title === 'string' ? attrs.title : '';
   const caption = typeof attrs.caption === 'string' ? attrs.caption.trim() : '';
   const width = widthStyle(attrs.width);
-  const align = attrs.align === 'center' || attrs.align === 'right' || attrs.align === 'left' ? attrs.align : null;
+  const rawAlign = typeof attrs.align === 'string' ? attrs.align.trim().toLowerCase() : '';
+  const align = rawAlign === 'center' || rawAlign === 'right' || rawAlign === 'left' ? rawAlign : null;
   const alignCss =
     align === 'center'
       ? 'display:block;margin-left:auto;margin-right:auto'
@@ -630,12 +780,13 @@ function renderImage(node: DocNode, context: PreviewContext): string {
         : '';
   const mediaStyle = [width ? width.replace(/^ style="|"$/g, '') : '', alignCss].filter(Boolean).join(';');
   const styleAttr = mediaStyle ? ' style="' + escapeHtml(mediaStyle) + '"' : '';
-  const figureAlign = align ? ' style="text-align:' + align + '"' : '';
+  // markdown-images.mjs only sets a figure text-align for center/right; left is default.
+  const figureAlign = align === 'center' || align === 'right' ? ' style="text-align:' + align + '"' : '';
 
   let media: string;
   const rawSafe = safeImageSrc(rawSrc);
   if (!rawSafe) {
-    media = blockedImage();
+    media = blockedImage(rawSrc ? 'blocked URL' : 'missing source');
   } else {
     const resolved = resolveImage(rawSafe, context);
     const safe = safeResolvedImageSrc(resolved) ?? rawSafe;
@@ -657,9 +808,9 @@ function renderImage(node: DocNode, context: PreviewContext): string {
 function renderBlock(node: DocNode, state: RenderState, context: PreviewContext): string {
   switch (node.type) {
     case 'paragraph':
-      return renderParagraph(node);
+      return renderParagraph(node, context);
     case 'heading':
-      return renderHeading(node, state);
+      return renderHeading(node, state, context);
     case 'blockquote':
       return '<blockquote>' + renderBlocks(node.content, state, context) + '</blockquote>';
     case 'bulletList':
@@ -710,7 +861,7 @@ function renderHero(meta: PreviewMeta, context: PreviewContext, title: string): 
   if (rawImage) {
     const rawSafe = safeImageSrc(rawImage);
     if (!rawSafe) {
-      media = '<div class="vw-hero-media">' + blockedImage() + '</div>';
+      media = '<div class="vw-hero-media">' + blockedImage('blocked URL') + '</div>';
     } else {
       const resolved = resolveImage(rawSafe, context);
       const safe = safeResolvedImageSrc(resolved) ?? rawSafe;
@@ -765,7 +916,7 @@ export function renderPageBody(document: EditorDocument, context: PreviewContext
     escapeHtml(safeContext.livePath || '') +
     '" data-site-base="' +
     escapeHtml(safeContext.siteBase || '') +
-    '">' +
+    '" data-preview-accuracy="approximate">' +
     chrome +
     main +
     '</div>'
@@ -828,8 +979,9 @@ const BASE_CSS: string[] = [
   '.expressive-code,.vw-code{margin:1.5rem 0;border:1px solid var(--vw-line);border-radius:var(--vw-radius);background:var(--vw-surface);overflow:hidden}',
   '.vw-code-head{display:flex;align-items:center;gap:.6rem;padding:.5rem .85rem;border-bottom:1px solid var(--vw-line-soft);font-family:var(--vw-font-mono);font-size:.75rem;color:var(--vw-ink-3)}',
   '.vw-code-lang{text-transform:lowercase;letter-spacing:.04em}',
-  '.vw-code-copy{margin-inline-start:auto;padding:.05rem .45rem;border:1px solid var(--vw-line);border-radius:.3rem;font-size:.6875rem;color:var(--vw-ink-3)}',
+  '.vw-code-copy{margin-inline-start:auto;padding:.05rem .45rem;border:1px solid var(--vw-line);border-radius:.3rem;font-size:.6875rem;color:var(--vw-ink-3);opacity:.65;cursor:default}',
   '.vw-code-title{color:var(--vw-ink-2);font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.vw-code-unapplied{color:var(--vw-caution);font-size:.6875rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
   '.vw-code-line{display:inline-block;min-width:100%;padding:0 .4rem;margin:0 -.4rem}',
   '.vw-code-line.is-highlight{background:color-mix(in oklab,var(--vw-accent) 13%,transparent);box-shadow:inset 2px 0 0 color-mix(in oklab,var(--vw-accent) 60%,transparent)}',
   '.vw-code-pre{margin:0;padding:.85rem 1rem;overflow:auto;background:var(--vw-surface);font-family:var(--vw-font-mono);font-size:.84375rem;line-height:1.65;tab-size:2}',
@@ -849,8 +1001,11 @@ const BASE_CSS: string[] = [
   '.starlight-aside--tip{border-inline-start-color:var(--vw-tip);background:color-mix(in oklab, var(--vw-tip) 8%, var(--vw-surface))}',
   '.starlight-aside--caution{border-inline-start-color:var(--vw-caution);background:color-mix(in oklab, var(--vw-caution) 9%, var(--vw-surface))}',
   '.starlight-aside--danger{border-inline-start-color:var(--vw-danger);background:color-mix(in oklab, var(--vw-danger) 9%, var(--vw-surface))}',
+  '.starlight-aside[data-kind-requested]{border-style:dashed}',
+  '.vw-link-preview-note{text-decoration-color:var(--vw-caution);text-decoration-style:dotted;cursor:help}',
   '.ad-mdx-block{margin:1.4rem 0;border:1px dashed var(--vw-line);border-radius:var(--vw-radius);background:var(--vw-surface);overflow:hidden}',
   '.ad-mdx-head{padding:.5rem .85rem;border-bottom:1px dashed var(--vw-line);background:var(--vw-surface-2);font-family:var(--vw-font-mono);font-size:.6875rem;letter-spacing:.08em;text-transform:uppercase;color:var(--vw-ink-3)}',
+  '.ad-mdx-note{padding:.3rem .85rem;border-bottom:1px dashed var(--vw-line);font-family:var(--vw-font-mono);font-size:.6875rem;color:var(--vw-caution)}',
   '.ad-mdx-source{margin:0;padding:.8rem 1rem;overflow:auto;background:var(--vw-surface);font-family:var(--vw-font-mono);font-size:.8rem;line-height:1.6;color:var(--vw-ink-2)}',
   '.ad-mdx-source code{background:none;padding:0}',
   '.contains-task-list{list-style:none;padding-inline-start:.2rem}',

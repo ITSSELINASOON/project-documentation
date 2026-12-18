@@ -7,6 +7,7 @@ import starlight from '@astrojs/starlight';
 import { unified } from '@astrojs/markdown-remark';
 import { BASE, BRANCH, CONTENT_ROOT, PROJECTS_FILE, REPO, SITE } from './site.config.mjs';
 import { docImagePlugin } from './src/lib/markdown-images.mjs';
+import { publishCmsBuildOutputs as runCmsBuildOutputs } from './src/lib/cms/build-outputs.ts';
 
 const FONTS =
   'https://fonts.googleapis.com/css2' +
@@ -63,7 +64,7 @@ function excludeConsoleFromSitemap() {
   return {
     name: 'exclude-console-from-sitemap',
     hooks: {
-      'astro:build:done': ({ dir, logger }) => {
+      'astro:build:done': (/** @type {{ dir: URL, logger: { warn(message: string): void } }} */ { dir, logger }) => {
         const outDir = fileURLToPath(dir);
         const publicPath = (BASE.replace(/\/$/, '') + '/admin/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const pattern = new RegExp('<url><loc>[^<]*' + publicPath + '</loc></url>', 'g');
@@ -77,6 +78,31 @@ function excludeConsoleFromSitemap() {
             logger.warn('Could not remove the console route from ' + name);
           }
         }
+      },
+    },
+  };
+}
+
+/**
+ * Phase 8/10 build outputs: expand synchronized reusable-block markers in
+ * generated HTML from `.docs-cms/blocks.json`, and write static redirect pages
+ * from `.docs-cms/redirects.json`. Redirects are meta-refresh + script HTML
+ * pages (GitHub Pages cannot emit server-side HTTP redirects) and never
+ * overwrite an existing generated page. Implementation lives in
+ * `src/lib/cms/build-outputs.ts` so it can be unit-tested.
+ */
+function publishCmsBuildOutputs() {
+  return {
+    name: 'publish-cms-build-outputs',
+    hooks: {
+      'astro:build:done': (/** @type {{ dir: URL, logger: { warn(message: string): void } }} */ { dir, logger }) => {
+        runCmsBuildOutputs({
+          outDir: fileURLToPath(dir),
+          rootDir: process.cwd(),
+          logger,
+          siteBase: BASE,
+          hrefBase: SITE + BASE,
+        });
       },
     },
   };
@@ -138,5 +164,6 @@ export default defineConfig({
     }),
     // Registered after Starlight so its build hook runs after Starlight's sitemap.
     excludeConsoleFromSitemap(),
+    publishCmsBuildOutputs(),
   ],
 });

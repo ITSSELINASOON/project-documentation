@@ -204,13 +204,18 @@ trigger, and Escape closes the menu without deleting the typed text. Commands re
 same editor commands and dialogs as the toolbar; embeds the static Starlight build does
 not support (iframes/video) are deliberately absent.
 
-Keyboard shortcuts are listed in the in-app **Shortcuts** dialog: bold/italic/underline,
-Ctrl/Cmd+Shift+X strikethrough, Ctrl/Cmd+K link, Ctrl/Cmd+Alt+1–6 headings,
+Keyboard shortcuts are listed in the in-app **Shortcuts** dialog (also opened with `?`
+when not typing in a field): bold/italic/underline, Ctrl/Cmd+Shift+X strikethrough,
+Ctrl/Cmd+Shift+K link in the visual editor, Ctrl/Cmd+Alt+1–6 headings,
 Ctrl/Cmd+Shift+7/8/9 lists, undo/redo, Ctrl/Cmd+S (saves the local draft, then opens the
 commit review), Ctrl/Cmd+F (source find bar, or a visual find bar with match count,
-Prev/Next and Escape to close) and Escape for dialogs/menus. The shortcut keymap is
-registered at high extension priority so the slash-menu key bridge can consume
-Arrow/Enter/Tab/Escape while the menu is open.
+Prev/Next and Escape to close) and Escape for dialogs/menus. Global shortcuts add
+Ctrl/Cmd+K for the command palette, Ctrl/Cmd+Shift+F for global search,
+Ctrl/Cmd+Alt+N for a new page, Ctrl/Cmd+Alt+H for the current page's revision history,
+Ctrl/Cmd+Shift+O to toggle the outline and Ctrl/Cmd+Alt+M to cycle editor modes. Shortcuts
+are ignored during IME composition. The shortcut keymap is registered at high extension
+priority so the slash-menu key bridge can consume Arrow/Enter/Tab/Escape while the menu
+is open.
 
 ### Code blocks
 
@@ -282,39 +287,82 @@ The **Inspector** panel has four sections:
   button applies form or YAML edits to the open page and marks it dirty; nothing is
   committed until Save.
 
-### Local drafts and autosave
+### Local drafts, autosave and three-way conflict resolution
 
 Unsaved work is kept in **this browser's** `localStorage` under
 `vw.docs.draft:<encoded repo>:<branch>:<path>`. A draft stores the full page source
-(with its original EOL), the `baseSha` it was based on, metadata, the last update time
-and any pending staged images as base64 data so a refresh does not lose an uploaded
-image. Edits schedule a debounced autosave (700 ms) shown as **Saving locally…** then
-**Saved locally** in the status bar and Inspector; Ctrl/Cmd+S flushes the draft before
-opening the commit review, and `beforeunload` writes it synchronously. Writes prune
-older drafts, drop the oldest entries under quota pressure, and report a failure
-without crashing if storage is unavailable or full. Local drafts are never synced to
-GitHub and are not visible in other browsers/devices.
+(with its original EOL), the `baseSha` it was based on, the original remote source
+(`baseContent`) it started from, metadata, the last update time and any pending staged
+images as base64 data so a refresh does not lose an uploaded image. Edits schedule a
+debounced autosave (700 ms) shown as **Saving locally…** then **Saved locally** in the
+status bar and Inspector; Ctrl/Cmd+S flushes the draft before opening the commit review,
+and `beforeunload` writes it synchronously. Writes prune older drafts, drop the oldest
+entries under quota pressure, and report a failure without crashing if storage is
+unavailable or full. Local drafts are never synced to GitHub and are not visible in
+other browsers/devices.
 
 When a page is opened, the console reads the GitHub version first and never applies a
 local draft automatically. If a non-redundant draft exists, a banner shows when it was
 saved (and whether it carries staged images) with **Restore draft** and **Discard
-draft** actions; restoring marks the page dirty and does not commit anything. If the
-remote file's SHA differs from the draft's `baseSha`, the banner is styled as a warning,
-says **Remote changes detected**, explains that GitHub has a newer version, and changes
-the primary action to **Restore anyway**. Choosing to restore then deliberately overlays
-the draft on the newer remote base; there is no three-way merge, so committing will
-replace the remote version — copy remote changes first if both must be kept. The
-banner also explains that the loaded page still shows GitHub until restore is chosen,
-and discarding a draft removes only the browser copy and reloads remote. Explicit
-discard confirmations (leaving a dirty page, discarding local changes) remove the
-matching draft; a successful commit clears it unless newer edits were made while the
-save was in flight, in which case a fresh draft is stored for those edits. Conflict
-reload in the review dialog removes the draft only after its explicit confirmation.
+draft** actions. When the remote file's SHA matches the draft's `baseSha`, restoring
+loads the draft directly and marks the page dirty without committing anything. When the
+SHA differs, the banner is styled as a warning, says **Remote changes detected**, and
+changes the primary action to **Compare & resolve…**; it never offers a one-click
+overwrite.
 
-Review, commit, conflict detection, pinned `expectedHeadSha`, per-file `expectedShas`,
-fast-forward-only ref updates and pending-image commit behavior are unchanged from the
-Phase 3 rules described below; local drafts add a separate browser-only recovery layer
-in front of that same commit path.
+**Compare & resolve…** opens a conflict-resolution dialog (`src/scripts/console/conflict-view.ts`)
+backed by a pure line-based three-way merge engine (`src/lib/console/draft-merge.ts`):
+
+- The console first re-reads the latest remote file, compares its SHA against the
+  draft base, and resolves the original base from the draft's `baseContent`. Drafts
+  created before Phase 5 (no `baseContent`) recover the base with the Git Blobs API
+  (`GET /git/blobs/{baseSha}`); if that base is unavailable the dialog switches to a
+  manual two-way comparison and disables automatic merging. Fetch failures keep the
+  original draft untouched and offer **Retry**/**Cancel**.
+- The **Compare changes** tab shows three panes: **Original base**, **Local draft**
+  (diff base → local) and **Latest remote** (diff base → remote), with added lines
+  marked `+`, removed lines marked `−` and a change summary. Local and remote are
+  visually distinct.
+- The **Merge & resolve** tab merges non-overlapping local and remote edits
+  automatically without touching unrelated sections. Identical edits on both sides
+  merge once; overlapping edits or insertions at the same point are listed as numbered
+  conflict sections showing the base, local and remote lines. Each conflict requires an
+  explicit **Keep local** or **Keep remote** choice (there is no default choice), and
+  the merged result textarea stays editable for fine-tuning. **Apply** is disabled
+  while any conflict is unresolved; unresolved text cannot contain hidden automatic
+  picks — its markers remain visible. When the base is unavailable the textarea starts
+  from the local draft for manual editing.
+- Footer actions: **Use remote version** (confirmed, deletes the local draft and staged
+  images from this browser, loads the latest remote content into the editor, and writes
+  nothing to GitHub), **Keep local version** (applies the local draft as-is over the
+  latest remote base and says that committing will overwrite the remote changes), and
+  **Apply merged result / Apply resolved merge**. **Cancel** or closing the dialog keeps
+  both the draft and the banner unchanged; nothing is cleared merely because resolution
+  failed or was cancelled.
+
+Resolution is protected against stale remote state: every apply action re-fetches the
+remote page before applying. If the remote SHA changed while the dialog was open, the
+console does not apply anything — it rebuilds the comparison against the newest remote
+version, resets conflict choices, shows a **GitHub changed again** notice, and preserves
+the original local draft so the user resolves again. Applying a merged or local result
+validates the source first (parse plus blocking validation errors and preserved remote
+EOL); on failure the dialog shows the error and neither the open page nor the draft is
+mutated. On success the editor loads the resolved content, the draft is updated with the
+resolved content on the latest remote base (pending images kept) and only fills the
+editor—nothing is committed until Save. The saved result is validated once more before
+commit, and the commit pins a freshly read branch head (`expectedHeadSha`) plus per-file
+`expectedShas` so concurrent edits or a moved branch are rejected as conflicts instead
+of overwriting newer remote content. A commit that succeeds while newer edits remain
+keeps a fresh draft for those newer edits.
+
+Explicit discard confirmations (leaving a dirty page, discarding local changes, account
+conflict reload) remove the matching draft; a successful commit clears it unless newer
+edits were made while the save was in flight, in which case a fresh draft is stored for
+those edits. Conflict reload in the review dialog removes the draft only after its
+explicit confirmation. Review, commit, conflict detection, pinned `expectedHeadSha`,
+per-file `expectedShas`, fast-forward-only ref updates and pending-image commit behavior
+follow the Phase 3 rules described below; local drafts add a separate browser-only
+recovery layer in front of that same commit path.
 
 ### GFM table limitations
 
@@ -493,10 +541,36 @@ leaves the branch and its commit history unchanged (the fake GitHub API enforces
 same fast-forward rule and lists only commits reachable from the branch). Every
 operation is a single commit, so a failed operation writes nothing; orphaned git
 objects from a rejected ref update are unreachable, not partial file changes. Retrying
-after a conflict re-reads fresh state and is safe; retrying after an ambiguous network
-failure that actually committed is not idempotent (a page move/delete then reports a
-missing source, while an upload may choose the next suffix and a replace may write
-again), so reload and inspect before retrying.
+after a conflict re-reads fresh state and is safe.
+
+Network failures during the final ref update PATCH are handled explicitly instead of
+blindly retrying: because GitHub may already have accepted the ref update, `commitFiles`
+re-reads the branch head once. If the head equals the new commit SHA, the commit is
+confirmed and returned with `reconciled: true` (the console notes that GitHub confirmed
+the commit after a network interruption). If the head still equals the original head,
+nothing was written and a `network` error with `commitOutcome: 'not_applied'` says the
+operation can be retried. If the head is some other commit, a conflict is reported and
+no success is claimed. If the head re-read itself fails, the error has
+`commitOutcome: 'unknown'` and the console tells the user to reload and verify GitHub
+before retrying; the page's local draft is kept. Failures before the ref-update PATCH
+leave the branch unchanged (Git objects created before the ref update are orphaned and
+unreachable). Page commits also pin the branch head read immediately before calling
+`commitFiles`, so any concurrent branch movement between validation and commit is
+rejected. Other mutations that may have committed followed by a lost response (moves,
+deletes, uploads, replacements) still rely on their expected-SHA/pinned-head checks and
+the same ref-update reconciliation; reload and inspect before repeating an operation
+whose outcome could not be confirmed.
+
+An opt-in real-GitHub integration test lives at `scripts/integration/github-real.mjs`
+(`pnpm test:integration:github`). It refuses to run against the production docs
+repository and requires `GITHUB_INTEGRATION_TOKEN` plus `GITHUB_INTEGRATION_REPO`
+(owner/name of a separate scratch repository; optional `GITHUB_INTEGRATION_BRANCH`). It
+creates a unique temporary page, updates it, uploads and replaces a binary image,
+simulates a concurrent direct write to verify conflict detection, verifies stale
+`expectedShas` and `expectedHeadSha` commits are rejected, and reads back final
+contents to confirm nothing was silently lost; it cleans up the test paths in a final
+commit and never prints the token. Without those environment variables it prints
+`SKIPPED` and exits without touching GitHub.
 
 Operation dialogs show the error inline, and conflict errors add a **Reload from GitHub**
 action that reloads the explorer or asset inventory so the user can retry against
@@ -514,11 +588,13 @@ reload; nothing from a failed attempt is presented as saved.
 The console talks to a static Astro + Starlight site published on GitHub Pages. A
 commit updates GitHub immediately, but created, moved, duplicated or deleted pages and
 uploaded, replaced or deleted images become visible on the public site only after the
-Pages workflow rebuilds and deploys from the branch. The console does not read Actions
-or deployment status (its token intentionally has no workflow permissions), so it
-reports the commit and clearly explains the rebuild delay in operation results, dialog
-copy and the project workspace's **Static site publishing** note; it never claims the
-live site has already changed.
+Pages workflow rebuilds and deploys from the branch. The editor and dashboard itself do
+not read Actions or deployment status, so commits report the commit and clearly explain
+the rebuild delay in operation results, dialog copy and the project workspace's
+**Static site publishing** note; they never claim the live site has already changed.
+Documentation Studio → Publishing can read real workflow runs, deployments and Pages
+builds when the token is granted Actions/Pages read permissions, showing honest
+permission errors otherwise (the minimal editor token still needs only Contents access).
 
 ## Security
 
@@ -567,10 +643,17 @@ button) is read-only and uses the same token and GitHub API:
   the configured branch, with SHA, author, date, message and a GitHub link. The header
   states the repository, branch, snapshot time and number of commits loaded.
 - **Publishing** - explains that this is a static Astro + Starlight GitHub Pages build
-  started by commits on the branch, and links to the live site, repository and the
-  deploy workflow runs page. The console does not read Actions runs, Pages deployments,
-  traffic or analytics because that would need scopes outside the minimal token; it
-  deliberately reports no deployment status.
+  started by commits on the branch, links to the live site, repository, deploy workflow
+  runs and Documentation Studio → Publishing. The dashboard itself never invents deploy
+  status; Studio → Publishing reads real workflow runs, deployments and Pages builds when
+  the token includes Actions/Pages read permissions and shows honest permission errors
+  otherwise.
+- **Workspace widgets** - the dashboard order and visibility are controlled from
+  Studio → Workspace (saved in browser localStorage). Widgets cover publishing, health,
+  recent documents, reviews, drafts, analytics settings, assets, activity and projects;
+  reviews/analytics cards read repository data asynchronously and link to Studio. All
+  cards use real repository or browser-local data and show empty/unavailable states
+  rather than sample numbers.
 - **States** - loading, empty (no commits), error with **Try again**, and **Refresh**
   are explicit. Each refresh re-reads projects, pages, images and commits rather than
   showing cached numbers. A stale refresh result is ignored if the user navigated away.
@@ -585,27 +668,55 @@ The preview is a client-side approximation of Starlight built by
 supports the blocks above, including heading/list/blockquote/table/image/code/admonition
 styling, the site palette, highlight/superscript/subscript marks, aligned and captioned
 images (via their metadata marker), code block title and highlighted-line bands,
-Footnote-free GFM tables with column alignment, and preserved raw MDX placeholders. It
-does **not** execute MDX/JSX components, run Expressive Code plugins, or load the
-Starlight stylesheet itself; code blocks with highlighted lines render as plain escaped
-per-line spans rather than syntax-coloured tokens, and unknown fence meta options are
-not applied. Unsupported MDX appears as a labelled placeholder. The production build
-remains the authoritative rendering.
+Footnote-free GFM tables with column alignment, and preserved raw MDX placeholders.
+`PREVIEW_ACCURACY`/`PREVIEW_ACCURACY_NOTE` in the module, the preview bar's
+“Approximate preview · MDX not rendered · production build is authoritative” label, the
+`.vw-page[data-preview-accuracy='approximate']` marker and the placeholders themselves
+distinguish what is modelled from what is not:
+
+- **Accurate / modelled**: document structure and inline marks; Starlight admonition
+  kinds, labels, custom titles and fallback; code block language label, title and
+  highlighted-line markers; image width clamping, alignment, caption and title metadata;
+  URL safety.
+- **Approximate**: syntax colours use highlight.js rather than Shiki themes; images do
+  not go through Astro optimisation/hashed URLs/srcset; relative hrefs stay as written
+  while suspicious internal targets (root links missing the site base, links escaping
+  the base, `.md`/`.mdx` source links) get visible preview notes; Expressive Code extras
+  (frames, wrapping, file-name extraction, diff markers) are not simulated and unknown
+  fence meta is flagged as not applied in preview. The copy button is an inert visual
+  hint with an explanatory title. Code blocks with highlighted lines render as plain
+  escaped per-line spans rather than syntax-coloured tokens.
+- **Unsupported / preserved**: custom MDX/JSX components, imports and Starlight-specific
+  components are source-only placeholders that say they are not rendered in preview; no
+  MDX or repository script executes. The production build remains the authoritative
+  rendering.
 
 ## Tests and CI
 
 ```bash
-pnpm test              # Node test runner: conversion, GitHub client, dashboard, policies, preview
-pnpm build             # production Astro build
-pnpm test:e2e          # headless browser run against a mocked GitHub API
+pnpm typecheck          # Astro check with the strict tsconfig (src, tests, scripts, config)
+pnpm test               # Node test runner: conversion, console logic, GitHub client, preview
+pnpm build              # production Astro build
+pnpm test:e2e           # headless browser run against a mocked GitHub API
+pnpm test:integration:github  # opt-in real GitHub test (requires scratch repo + token env vars; skips otherwise)
 ```
 
-Requires Node 24+ and pnpm 11+ (`engines` in `package.json`). `pnpm test` covers the
+Requires Node 24+ and pnpm 11+ (`engines` in `package.json`). `pnpm typecheck` runs `astro check` with the strict `tsconfig.json` (extending
+`astro/tsconfigs/strict`, `noEmit`, covering `src`, `tests`, `scripts`, `astro.config.mjs`
+and `site.config.mjs`); the `typescript`, `@astrojs/check` and `@types/node` dev
+dependencies are the only additions. `pnpm test` covers the
 conversion round-trips (every page in `src/content/docs` byte-for-byte), edited-block
 serialization, frontmatter preservation, raw MDX, CRLF pages, tables, images, callouts,
-malformed input, the GitHub client and fake API (including commit history queries),
-shared URL link/image policy, accent validation, the preview renderer and the dashboard
-model/health checks. `tests/phase4-core.test.ts` covers the Phase 4 pure modules and
+malformed input, the GitHub client and fake API (including commit history queries, blob
+lookup, and lost-response/ambiguous commit outcomes), shared URL link/image policy,
+accent validation, the preview renderer and the dashboard model/health checks.
+`tests/draft-merge.test.ts` covers the line-based three-way merge engine (clean merges,
+identical edits, overlap conflicts, insertions, CRLF/trailing-newline handling, large
+inputs and resolving conflicts); `tests/phase5-draft-conflict.test.ts` covers draft
+base-content persistence, legacy drafts, conflict models, and resolved-source EOL
+preservation/validation. `tests/phase5-preview.test.ts` covers preview accuracy and
+safety, and `tests/phase5-serialization.test.ts` adds serialization/preservation
+regressions. `tests/phase4-core.test.ts` covers the Phase 4 pure modules and
 format changes: highlight/superscript/subscript marks and preview output; Expressive
 Code fence meta parsing/updating with unknown-token preservation; preview code titles,
 highlighted lines and escaping; image alignment marker round-tripping and preview
@@ -657,18 +768,39 @@ table deletion, the repository image library, image alignment and properties edi
 replace-dialog opening, YAML frontmatter validation and unknown-key preservation, and
 local drafts: autosave indicator, pending staged images stored in the draft, a reload
 with a simulated remote change showing the non-auto-applied warning banner, explicit
-restore including the pending image, and confirmed discard removing the draft and
-reloading remote. It fails on browser console/runtime errors. When a step fails the
-runner also prints captured page errors, console errors, status text and a workspace
-snapshot to make failures diagnosable.
+restore including the pending image via the comparison dialog, and confirmed discard
+removing the draft and reloading remote. Phase 5 adds browser steps for the draft
+conflict view: a clean three-pane comparison and automatic three-way merge of
+non-overlapping local/remote edits; an overlapping-edit conflict that stays blocked
+until a choice is made; a remote change during resolution that refreshes the comparison
+without applying or losing the draft; cancel preserving the draft; and explicitly using
+the remote version after confirmation. Phases 6–16 add Studio browser steps for history
+compare/restore, deleted-page recovery and asset restore; command palette, global search,
+workspace preferences, shortcut help and dashboard widget visibility; publishing runs/jobs,
+deploy dispatch, preview PR creation and schedule queue; custom templates/snippets/blocks and
+page creation from a template; health/graph/consistency panels; collaboration member, review,
+comment and activity flows; guarded Markdown import, project export and full backup; SEO
+metadata save, repository audit, redirect manager/preview, sitemap expected routes and
+navigation checks; real documentation KPIs, analytics unconfigured state and report exports;
+and automation rule creation, evaluation preview, workflow dispatch, run history, schedule
+overview, local webhook signature verification/classification. It fails on browser
+console/runtime errors. When a step fails the runner also prints captured page errors,
+console errors, status text and a workspace snapshot to make failures diagnosable.
+The pure CMS libraries have dedicated Node tests under `tests/cms-*.test.ts` (workspace,
+history/publishing, content/portability, intelligence, SEO/redirects/analytics/reporting,
+collaboration/automation/webhooks, schedule/automation runners, build outputs). The fake
+GitHub API serves point-in-time commit snapshots for historical history reads.
 Environment overrides:
 `E2E_BROWSER` (browser executable), `E2E_ORIGIN` (use an existing server instead of
 starting one), `E2E_SHOTS` (screenshot directory; defaults to `../_ref/e2e`).
 
-Both `.github/workflows/deploy.yml` and `.github/workflows/ci.yml` run `pnpm test`
-before `pnpm build`; `deploy.yml` publishes on `main`, while `ci.yml` runs on pull
-requests and manual dispatch. No typecheck step is wired up yet, because it would
-require adding `typescript` and `@astrojs/check` dev dependencies.
+Both `.github/workflows/deploy.yml` and `.github/workflows/ci.yml` run
+`pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test` and `pnpm build` before
+deploy/publishing; a failed validation stops the workflow. `deploy.yml` publishes on
+`main`, while `ci.yml` runs on pull requests and manual dispatch and also has an `e2e`
+job that runs `pnpm test:e2e` on ubuntu-latest with the preinstalled Google Chrome
+(`E2E_BROWSER=/usr/bin/google-chrome`). The real-GitHub integration test is opt-in and
+is not run in CI because it requires a separate scratch repository and token secret.
 
 ## Known limitations
 
@@ -704,12 +836,17 @@ require adding `typescript` and `@astrojs/check` dev dependencies.
 - Local drafts live only in this browser's `localStorage` (newest 40 per repository/
   branch, oldest pruned; base64 pending images consume storage quickly). They are not
   synced across devices or tabs, and the recovery banner is only offered when that page
-  is opened. Restoring a draft whose `baseSha` no longer matches GitHub requires the
-  explicit **Restore anyway** action after a remote-change warning, but there is no
-  three-way merge: committing a restored draft overwrites the newer remote version of
-  that page. If a commit succeeds while newer edits are still in flight, a fresh draft
-  is kept for the newer edits. Storage quota failures are reported in the UI and draft
-  saving stops until space is available.
+  is opened. Conflicted drafts are three-way merged (base/local/remote) with per-conflict
+  Keep local/Keep remote choices and an editable merged result; the merge is line-based,
+  so two edits on the same or adjacent lines are treated as a conflict rather than
+  merged character-by-character, and manual resolution is whole-result text editing
+  rather than a line-by-line merge widget. Drafts created before Phase 5 lack
+  `baseContent`; the console falls back to fetching the base blob from GitHub by
+  `baseSha`, and if that blob is unavailable the comparison requires manual editing or
+  choosing a whole version. Pending images always stay with the local draft and are
+  never merged into remote content automatically. If a commit succeeds while newer
+  edits are still in flight, a fresh draft is kept for the newer edits. Storage quota
+  failures are reported in the UI and draft saving stops until space is available.
 - Hero image objects (`hero.image.file`) are preserved but not edited visually; the
   visual hero fields cover title/tagline and string image paths.
 - Draft status is not a Starlight feature; use **Hide from sidebar** (`sidebar.hidden`).
@@ -733,21 +870,30 @@ require adding `typescript` and `@astrojs/check` dev dependencies.
   and project deletion, 3 for the project explorer). Project deletion refuses deeper
   nesting instead of silently omitting files; page listings simply do not include pages
   deeper than their cap.
-- Retrying an operation after a network failure is not idempotent when GitHub accepted
-  the commit but the response was lost: reload to confirm the remote state before
-  repeating an upload, replace, move or delete.
+- A lost ref-update response is reconciled by re-reading the branch head (confirmed
+  commit, not-applied, conflict, or an `unknown` outcome that asks the user to reload).
+  If the head re-check also fails, or a response is lost for an operation before that
+  point, reload and inspect GitHub before retrying; repeated uploads can choose a new
+  suffix and a replace/move/delete may be reported as missing after an ambiguous
+  success. Only Edge/Chromium is exercised by the automated e2e suite; Firefox, Safari,
+  real screen-reader/browser-zoom and IME hardware behaviour are not verified.
 - Moves and duplicates stay inside one project folder; site-home root pages are opened
   and edited normally but are not offered the bulk move/duplicate/delete actions.
 - The asset manager commits uploads, replacements and deletions straight away rather
   than through the page review dialog; destructive deletes still ask for confirmation,
   and referenced images are refused.
 - Static Pages builds take time: a committed page or image change is not live until the
-  next rebuild finishes, and the console cannot observe when that happens.
+  next rebuild finishes. Studio → Publishing can show real GitHub Actions/Pages state when
+  the token has read permissions, but the editor never treats a commit itself as proof of
+  a completed deployment.
 - A real commit still requires a user-supplied token and network access to GitHub; the
   automated browser test uses a mocked API.
-- The dashboard shows a point-in-time snapshot; it does not poll and does not show
-  Actions, deployment, traffic or analytics status. Use the linked workflow runs page
-  on GitHub for build logs and deploys.
+- The dashboard shows a point-in-time snapshot and does not poll. Real workflow,
+  deployment and Pages build status is available in Studio → Publishing only when the
+  token can read Actions/Pages; traffic numbers in Studio → Insights require a configured
+  analytics provider and an external endpoint/CSP that permits the request. Development
+  Studio capabilities, external infrastructure and honest static-site limits are
+  described in [STUDIO.md](STUDIO.md).
 - Only one page is open in the workspace at a time (no document tabs); local drafts are
   stored per page path, so switching pages still requires discarding or saving the open
   page. Frontmatter **Form** edits use the YAML Document API to keep unknown keys and

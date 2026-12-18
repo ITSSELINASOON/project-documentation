@@ -23,7 +23,7 @@ export interface SimpleNodeView {
 }
 
 export interface NodeViewProps {
-  node: { type: { name: string }; attrs: Record<string, unknown>; toJSON: () => unknown; textContent?: string; nodeSize?: number };
+  node: { type: { name: string }; attrs: Record<string, unknown>; toJSON?: () => unknown; textContent?: string; nodeSize?: number };
   view: EditorView;
   getPos: () => number | undefined;
   editor: {
@@ -323,8 +323,9 @@ export function createMdxNodeView(props: NodeViewProps, kind: 'mdxBlock' | 'mdxI
   });
   editButton.addEventListener('click', () => {
     const pos = props.getPos();
-    if (typeof pos !== 'number') return;
-    hooks.onEditRawBlock(pos, current.toJSON() as DocNode);
+    const snapshot = current.toJSON?.();
+    if (typeof pos !== 'number' || !snapshot) return;
+    hooks.onEditRawBlock(pos, snapshot as DocNode);
   });
   foot.append(editButton);
 

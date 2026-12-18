@@ -16,6 +16,8 @@ export interface InlineResult {
 }
 
 const MARK_ORDER = ['bold', 'italic', 'underline', 'strike', 'highlight', 'code', 'superscript', 'subscript', 'link', 'textStyle'];
+// Outermost-to-innermost wrapper order used by the serializer.
+const WRAP_ORDER = ['link', 'bold', 'italic', 'strike', 'underline', 'highlight', 'superscript', 'subscript', 'textStyle', 'code'];
 
 function sortMarks(marks: Mark[]): Mark[] {
   const seen = new Set<string>();
@@ -58,6 +60,29 @@ function isPunctuation(ch: string): boolean {
   return /[\\`*_[\]()<>{}~|!"'.,:;?\-+=@#$%^&]/.test(ch);
 }
 
+function codeSpanClose(source: string, from: number, run: number): number {
+  let index = from;
+  while (index < source.length) {
+    if (source[index] === '`') {
+      let length = 1;
+      while (source[index + length] === '`') length += 1;
+      if (length === run) return index;
+      index += length;
+      continue;
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function skipCodeSpan(source: string, index: number): number {
+  if (source[index] !== '`') return index;
+  let run = 1;
+  while (source[index + run] === '`') run += 1;
+  const close = codeSpanClose(source, index + run, run);
+  return close < 0 ? index : close + run;
+}
+
 function findClosing(source: string, from: number, delimiter: string): number {
   let index = from;
   while (index < source.length) {
@@ -65,8 +90,57 @@ function findClosing(source: string, from: number, delimiter: string): number {
       index += 2;
       continue;
     }
+    if (source[index] === '`') {
+      const after = skipCodeSpan(source, index);
+      if (after !== index) {
+        index = after;
+        continue;
+      }
+    }
     if (source.startsWith(delimiter, index)) return index;
     index += 1;
+  }
+  return -1;
+}
+
+function findClosingSingle(source: string, from: number, ch: string): number {
+  let index = from;
+  while (index < source.length) {
+    if (source[index] === '\\') {
+      index += 2;
+      continue;
+    }
+    if (source[index] === '`') {
+      const after = skipCodeSpan(source, index);
+      if (after !== index) {
+        index = after;
+        continue;
+      }
+    }
+    if (source[index] !== ch) {
+      index += 1;
+      continue;
+    }
+    let run = 1;
+    while (source[index + run] === ch) run += 1;
+    if (run >= 2) {
+      // A paired run of the same character is a nested bold/strong mark; skip
+      // it so the single-character emphasis close is found at the real end.
+      const nestedRun = run === 3 && !(index === from || /\s/.test(source[index - 1])) ? 0 : run === 2 || run === 3 ? run : 0;
+      if (nestedRun) {
+        const close = findClosing(source, index + nestedRun, ch.repeat(nestedRun));
+        if (close >= 0) {
+          index = close + nestedRun;
+          continue;
+        }
+      }
+      return index;
+    }
+    if (index > from && /\s/.test(source[index - 1])) {
+      index += 1;
+      continue;
+    }
+    return index;
   }
   return -1;
 }
@@ -76,6 +150,10 @@ function findMatching(source: string, openIndex: number, open: string, close: st
   for (let index = openIndex; index < source.length; index += 1) {
     const ch = source[index];
     if (ch === '\\') { index += 1; continue; }
+    if (ch === '`') {
+      const after = skipCodeSpan(source, index);
+      if (after !== index) { index = after - 1; continue; }
+    }
     if (ch === open) depth += 1;
     else if (ch === close) {
       depth -= 1;
@@ -85,28 +163,74 @@ function findMatching(source: string, openIndex: number, open: string, close: st
   return -1;
 }
 
+function findLinkDestinationEnd(source: string, openParen: number): number {
+  let index = openParen + 1;
+  const skipSpace = () => { while (index < source.length && /\s/.test(source[index])) index += 1; };
+  skipSpace();
+  if (source[index] === '<') {
+    index += 1;
+    while (index < source.length && source[index] !== '>') {
+      if (source[index] === '\\') index += 1;
+      if (source[index] === '\n') return -1;
+      index += 1;
+    }
+    if (index >= source.length) return -1;
+    index += 1;
+  } else {
+    let depth = 0;
+    while (index < source.length) {
+      const ch = source[index];
+      if (ch === '\\') { index += 2; continue; }
+      if (ch === '(') { depth += 1; index += 1; continue; }
+      if (ch === ')') {
+        if (depth === 0) break;
+        depth -= 1;
+        index += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) break;
+      index += 1;
+    }
+  }
+  skipSpace();
+  const quote = source[index];
+  if (quote === '"' || quote === "'") {
+    index += 1;
+    while (index < source.length && source[index] !== quote) {
+      if (source[index] === '\\') index += 1;
+      index += 1;
+    }
+    if (index >= source.length) return -1;
+    index += 1;
+    skipSpace();
+  }
+  return source[index] === ')' ? index : -1;
+}
+
+function unescapeTitle(value: string): string {
+  return value.replace(/\\(["'\\])/g, '$1');
+}
+
 function parseLink(source: string, start: number): { nodes: DocNode[]; end: number } | { unsupported: string } | null {
   const labelEnd = findMatching(source, start, '[', ']');
   if (labelEnd < 0) return null;
   const next = source[labelEnd + 1];
   if (next === '[') return { unsupported: 'reference links are not editable' };
+  if (next === ':' && (labelEnd === start + 1 || source.startsWith(']:', labelEnd))) {
+    return { unsupported: 'reference links are not editable' };
+  }
   if (next !== '(') return null;
-  const destEnd = findMatching(source, labelEnd + 1, '(', ')');
+  const destEnd = findLinkDestinationEnd(source, labelEnd + 1);
   if (destEnd < 0) return null;
   const label = source.slice(start + 1, labelEnd);
   const rawDest = source.slice(labelEnd + 2, destEnd).trim();
   if (!rawDest) return null;
-  let href = rawDest;
-  let title: string | null = null;
-  if (rawDest.startsWith('<') && rawDest.endsWith('>')) {
-    href = rawDest.slice(1, -1).trim();
-  } else {
-    const match = /^(\S+?)(?:\s+["'](.*)["'])?$/.exec(rawDest);
-    if (match) {
-      href = match[1];
-      title = match[2] ?? null;
-    }
-  }
+  const match = /^(?:<([^>]*)>|(\S+))(?:\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'))?$/.exec(rawDest);
+  if (!match) return null;
+  const href = (match[1] ?? match[2] ?? '').trim();
+  if (!href) return null;
+  const rawTitle = match[3] ?? match[4];
+  const title = rawTitle === undefined ? null : unescapeTitle(rawTitle);
   if (/^(javascript|data|vbscript):/i.test(href)) return { unsupported: 'unsafe link target' };
   const inner = parseInline(label);
   if (inner.unsupported) return { unsupported: inner.reason || 'unsupported link label' };
@@ -184,7 +308,9 @@ function tryEmphasis(source: string, start: number): { nodes: DocNode[]; end: nu
     const after = source[start + delimiter.length] ?? ' ';
     if (/\w/.test(before) || /\s/.test(after)) return null;
   }
-  const close = findClosing(source, start + delimiter.length, delimiter);
+  const close = delimiter.length === 1
+    ? findClosingSingle(source, start + delimiter.length, ch)
+    : findClosing(source, start + delimiter.length, delimiter);
   if (close < 0) return null;
   const inner = parseInline(source.slice(start + delimiter.length, close));
   if (inner.unsupported) return null;
@@ -208,8 +334,7 @@ function parseInlineInternal(source: string): InlineResult {
     if (ch === '`') {
       let run = 1;
       while (source[index + run] === '`') run += 1;
-      const fence = '`'.repeat(run);
-      const close = findClosing(source, index + run, fence);
+      const close = codeSpanClose(source, index + run, run);
       if (close >= 0) {
         flush();
         let code = source.slice(index + run, close);
@@ -296,38 +421,142 @@ function escapeText(text: string, inTable: boolean): string {
 }
 
 function escapeParagraphStart(text: string): string {
-  if (/^(#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/.test(text)) return '\\' + text;
+  const lead = /^ {0,3}/.exec(text)?.[0].length ?? 0;
+  const body = text.slice(lead);
+  const ordered = /^\d{1,9}([.)])[ \t]/.exec(body);
+  if (ordered) {
+    const dot = lead + ordered[0].indexOf(ordered[1]);
+    return text.slice(0, dot) + '\\' + text.slice(dot);
+  }
+  if (
+    /^(?:#{1,6}[ \t]|>|[-+*][ \t]|:::)/.test(body) ||
+    /^(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(body)
+  ) {
+    return text.slice(0, lead) + '\\' + text.slice(lead);
+  }
   return text;
 }
 
 function applyLink(href: string, title: string | null, inner: string): string {
-  const safeHref = /\s|[()]/.test(href) ? '<' + href.replace(/>/g, '%3E') + '>' : href;
-  return '[' + inner + '](' + safeHref + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
+  const safeHref = /\s|[()]/.test(href) ? '<' + href.replace(/>/g, '%3E').replace(/</g, '%3C') + '>' : href;
+  const safeTitle = title ? title.replace(/\\/g, '\\\\').replace(/"/g, '\\"') : '';
+  return '[' + inner + '](' + safeHref + (title ? ' "' + safeTitle + '"' : '') + ')';
 }
 
-function wrapMarks(text: string, marks: Mark[]): string {
-  let out = text;
-  const byType = new Map(marks.map((mark) => [mark.type, mark]));
-  const code = byType.get(MARK.code);
-  if (code) {
-    const runs = out.match(/`+/g) ?? [];
-    const fence = '`'.repeat(Math.max(1, ...runs.map((run) => run.length + 1)));
-    const pad = out.startsWith('`') || out.endsWith('`') || out.startsWith(' ') || out.endsWith(' ') ? ' ' : '';
-    out = fence + pad + out + pad + fence;
+function markKey(mark: Mark): string {
+  return stableStringify({ type: mark.type, attrs: mark.attrs ?? {} });
+}
+
+function markPriority(mark: Mark): number {
+  const index = WRAP_ORDER.indexOf(mark.type);
+  return index < 0 ? WRAP_ORDER.length : index;
+}
+
+interface InlineRun {
+  text: string;
+  marks: Mark[];
+  keys: string[];
+}
+
+function collectRuns(nodes: DocNode[]): Array<InlineRun | 'break'> {
+  const out: Array<InlineRun | 'break'> = [];
+  let pending: InlineRun | null = null;
+  const flush = () => {
+    if (pending) out.push(pending);
+    pending = null;
+  };
+  for (const node of nodes) {
+    if (node.type === NODE.hardBreak) {
+      flush();
+      out.push('break');
+      continue;
+    }
+    if (node.type !== NODE.text || typeof node.text !== 'string' || !node.text) continue;
+    const marks = sortMarks(node.marks ?? []);
+    const keys = marks.map(markKey);
+    if (pending && pending.keys.length === keys.length && pending.keys.every((key, index) => key === keys[index])) {
+      pending.text += node.text;
+    } else {
+      flush();
+      pending = { text: node.text, marks, keys };
+    }
   }
-  const color = byType.get(MARK.textStyle);
-  const colorValue = typeof color?.attrs?.color === 'string' && /^#[0-9a-f]{6}$/i.test(color.attrs.color) ? color.attrs.color : null;
-  if (colorValue) out = '<span style="color:' + colorValue.toLowerCase() + '">' + out + '</span>';
-  if (byType.has(MARK.highlight)) out = '<mark>' + out + '</mark>';
-  if (byType.has(MARK.superscript)) out = '<sup>' + out + '</sup>';
-  if (byType.has(MARK.subscript)) out = '<sub>' + out + '</sub>';
-  if (byType.has(MARK.underline)) out = '<u>' + out + '</u>';
-  if (byType.has(MARK.strike)) out = '~~' + out + '~~';
-  if (byType.has(MARK.italic)) out = '*' + out + '*';
-  if (byType.has(MARK.bold)) out = '**' + out + '**';
-  const link = byType.get(MARK.link);
-  if (link && typeof link.attrs?.href === 'string') {
-    out = applyLink(link.attrs.href, typeof link.attrs.title === 'string' ? link.attrs.title : null, out);
+  flush();
+  return out;
+}
+
+function wrapCode(text: string): string {
+  const runs = text.match(/`+/g) ?? [];
+  const fence = '`'.repeat(Math.max(1, ...runs.map((run) => run.length + 1)));
+  const pad = text.trim() !== '' && (text.startsWith('`') || text.endsWith('`') || text.startsWith(' ') || text.endsWith(' ')) ? ' ' : '';
+  return fence + pad + text + pad + fence;
+}
+
+function wrapMark(mark: Mark, inner: string, depth: number): string {
+  switch (mark.type) {
+    case MARK.code:
+      return wrapCode(inner);
+    case MARK.textStyle: {
+      const color = mark.attrs?.color;
+      if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) return inner;
+      return '<span style="color:' + color.toLowerCase() + '">' + inner + '</span>';
+    }
+    case MARK.highlight:
+      return '<mark>' + inner + '</mark>';
+    case MARK.superscript:
+      return '<sup>' + inner + '</sup>';
+    case MARK.subscript:
+      return '<sub>' + inner + '</sub>';
+    case MARK.underline:
+      return '<u>' + inner + '</u>';
+    case MARK.strike:
+      return depth === 0 && !inner.includes('~~') ? '~~' + inner + '~~' : '<s>' + inner + '</s>';
+    case MARK.italic:
+      return depth === 0 && !inner.includes('*') ? '*' + inner + '*' : '<em>' + inner + '</em>';
+    case MARK.bold:
+      return depth === 0 && !inner.includes('**') ? '**' + inner + '**' : '<strong>' + inner + '</strong>';
+    case MARK.link: {
+      const href = mark.attrs?.href;
+      if (typeof href !== 'string') return inner;
+      const title = typeof mark.attrs?.title === 'string' ? mark.attrs.title : null;
+      return applyLink(href, title, inner);
+    }
+    default:
+      return inner;
+  }
+}
+
+function renderRuns(runs: InlineRun[], inherited: Set<string>, depth: number, inTable: boolean): string {
+  let out = '';
+  let index = 0;
+  while (index < runs.length) {
+    const run = runs[index];
+    const available = run.marks
+      .filter((mark) => !inherited.has(markKey(mark)))
+      .sort((a, b) => markPriority(a) - markPriority(b));
+    const mark = available[0];
+    if (!mark) {
+      const code = run.marks.some((entry) => entry.type === MARK.code);
+      out += code ? run.text : escapeText(run.text, inTable);
+      index += 1;
+      continue;
+    }
+    const key = markKey(mark);
+    let end = index + 1;
+    if (mark.type === MARK.code) {
+      // Code spans are literal: never wrap nested markdown inside them.
+      while (end < runs.length && runs[end].keys.includes(key)) {
+        if (runs[end].keys.some((other) => other !== key && !inherited.has(other))) break;
+        end += 1;
+      }
+    } else {
+      while (end < runs.length && runs[end].keys.includes(key)) end += 1;
+    }
+    const nextInherited = new Set(inherited);
+    nextInherited.add(key);
+    const inner = renderRuns(runs.slice(index, end), nextInherited, depth + 1, inTable);
+    out += wrapMark(mark, inner, depth);
+    index = end;
   }
   return out;
 }
@@ -335,28 +564,25 @@ function wrapMarks(text: string, marks: Mark[]): string {
 export interface SerializeInlineOptions { inTable?: boolean; paragraphStart?: boolean }
 
 export function serializeInline(nodes: DocNode[], options: SerializeInlineOptions = {}): string {
+  const entries = collectRuns(nodes);
+  const inTable = !!options.inTable;
   let out = '';
-  let pending = '';
-  let pendingMarks: Mark[] = [];
+  let segment: InlineRun[] = [];
   const flush = () => {
-    if (!pending) return;
-    out += wrapMarks(escapeText(pending, !!options.inTable), pendingMarks);
-    pending = '';
+    if (!segment.length) return;
+    out += renderRuns(segment, new Set(), 0, inTable);
+    segment = [];
   };
-  for (const node of nodes) {
-    if (node.type === NODE.hardBreak) {
+  for (const entry of entries) {
+    if (entry === 'break') {
       flush();
       out += '  \n';
-      continue;
+    } else {
+      segment.push(entry);
     }
-    if (node.type !== NODE.text || typeof node.text !== 'string') continue;
-    const marks = sortMarks(node.marks ?? []);
-    if (pending && !sameMarks(pendingMarks, marks)) flush();
-    pendingMarks = marks;
-    pending += node.text;
   }
   flush();
-  if (options.paragraphStart) out = escapeParagraphStart(out);
+  if (options.paragraphStart) out = out.split('\n').map(escapeParagraphStart).join('\n');
   return out;
 }
 

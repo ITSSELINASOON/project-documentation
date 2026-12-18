@@ -155,7 +155,8 @@ test('editing one paragraph leaves every other block byte-identical', () => {
   const lf = rebuilt.replace(/\r\n/g, '\n');
   assert.match(lf, /A World is the object VoxelWorld\.new returns\. Edited\./);
   for (const node of snapshot.document.content.slice(1)) {
-    assert.ok(lf.includes(node.attrs.source), 'block source changed: ' + node.type);
+    const source = node.attrs?.source;
+    assert.ok(typeof source === 'string' && lf.includes(source), 'block source changed: ' + node.type);
   }
   const reparsed = parsePage(rebuilt);
   assert.deepEqual(validateDocument(reparsed.document), []);
@@ -171,7 +172,10 @@ test('raw MDX blocks and imports survive an unrelated edit', () => {
   document.content.push({ type: NODE.paragraph, attrs: { textAlign: null }, content: [{ type: 'text', text: 'Added from the console.' }] });
   const rebuilt = serializePage({ snapshot, document, meta: snapshot.meta });
   const lf = rebuilt.replace(/\r\n/g, '\n');
-  for (const block of raws) assert.ok(lf.includes(block.attrs.source), 'raw block lost its source');
+  for (const block of raws) {
+    const source = block.attrs?.source;
+    assert.ok(typeof source === 'string' && lf.includes(source), 'raw block lost its source');
+  }
   assert.match(lf, /Added from the console\./);
   assert.equal(parsePage(rebuilt).frontmatter, snapshot.frontmatter);
 });

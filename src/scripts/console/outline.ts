@@ -26,6 +26,8 @@ interface OutlineNode {
   children: OutlineNode[];
 }
 
+let outlineInstance = 0;
+
 function buildTree(headings: OutlineHeading[]): OutlineNode[] {
   const roots: OutlineNode[] = [];
   const stack: OutlineNode[] = [];
@@ -43,11 +45,23 @@ function buildTree(headings: OutlineHeading[]): OutlineNode[] {
 export function createOutline(handlers: OutlineHandlers): OutlineController {
   const element = el('div', { class: 'ad-outline', 'data-testid': 'outline-list' });
   const collapsed = new Set<number>();
+  const instance = ++outlineInstance;
   let lastSignature = '';
   let headingsNow: OutlineHeading[] = [];
   let activeNow: number | null = null;
+  let pendingFocus: { testid: string; headingIndex: string | null } | null = null;
 
   const render = (headings: OutlineHeading[], activeIndex: number | null): void => {
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement && element.contains(activeEl)) {
+      const testid = activeEl.getAttribute('data-testid');
+      if (testid) {
+        pendingFocus = {
+          testid,
+          headingIndex: activeEl.closest('.ad-outline-row')?.getAttribute('data-heading-index') ?? null,
+        };
+      }
+    }
     const tree = buildTree(headings);
     const parents = new Map<number, number | null>();
     const visitParents = (nodes: OutlineNode[]): void => {
@@ -68,6 +82,7 @@ export function createOutline(handlers: OutlineHandlers): OutlineController {
 
     element.replaceChildren();
     if (!headings.length) {
+      pendingFocus = null;
       element.append(
         el('p', {
           class: 'ad-outline-empty',
@@ -83,15 +98,18 @@ export function createOutline(handlers: OutlineHandlers): OutlineController {
         const heading = node.heading;
         const isCollapsed = collapsed.has(heading.index);
         const hasChildren = node.children.length > 0;
+        const childrenId = 'ad-outline-' + instance + '-children-' + heading.index;
         const row = el('div', {
           class: 'ad-outline-row' + (heading.index === activeIndex ? ' is-active' : ''),
           style: '--ad-outline-depth:' + depth,
+          'data-heading-index': heading.index,
         });
         if (hasChildren) {
           const toggle = el('button', {
             type: 'button',
             class: 'ad-outline-toggle',
             'aria-expanded': isCollapsed ? 'false' : 'true',
+            'aria-controls': isCollapsed ? null : childrenId,
             'aria-label': (isCollapsed ? 'Expand' : 'Collapse') + ' section ' + heading.text,
             title: (isCollapsed ? 'Expand' : 'Collapse') + ' section',
             'data-testid': 'outline-toggle',
@@ -99,6 +117,7 @@ export function createOutline(handlers: OutlineHandlers): OutlineController {
           });
           toggle.addEventListener('click', (event) => {
             event.stopPropagation();
+            pendingFocus = { testid: 'outline-toggle', headingIndex: String(heading.index) };
             if (collapsed.has(heading.index)) collapsed.delete(heading.index);
             else collapsed.add(heading.index);
             render(headingsNow, activeNow);
@@ -124,13 +143,23 @@ export function createOutline(handlers: OutlineHandlers): OutlineController {
         row.append(link);
         parent.append(row);
         if (hasChildren && !isCollapsed) {
-          const childWrap = el('div', { class: 'ad-outline-children' });
+          const childWrap = el('div', { class: 'ad-outline-children', id: childrenId });
           parent.append(childWrap);
           renderNodes(node.children, depth + 1, childWrap);
         }
       }
     };
     renderNodes(tree, 0, element);
+    if (pendingFocus) {
+      const target = pendingFocus;
+      pendingFocus = null;
+      const row =
+        target.headingIndex === null
+          ? null
+          : element.querySelector<HTMLElement>('.ad-outline-row[data-heading-index="' + target.headingIndex + '"]');
+      const control = (row ?? element).querySelector<HTMLElement>('[data-testid="' + target.testid + '"]');
+      control?.focus();
+    }
   };
 
   return {

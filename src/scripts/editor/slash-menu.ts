@@ -28,6 +28,8 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+let slashMenuInstance = 0;
+
 export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: SlashMenuHandlers): SlashMenuController {
   let destroyed = false;
   let open = false;
@@ -36,11 +38,16 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
   let itemCommands: SlashCommandSpec[] = [];
   let selectedIndex = 0;
   let lastRenderKey = '';
+  let lastQuery = '';
   let trigger: { from: number; to: number } | null = null;
   let frame: number | null = null;
+  const instanceId = 'ad-slash-' + String(++slashMenuInstance);
+  const rootId = instanceId + '-menu';
+  const optionId = (commandId: string): string => instanceId + '-option-' + commandId;
 
   const root = el('div', {
     class: 'ad-slash-menu',
+    id: rootId,
     role: 'listbox',
     'aria-label': 'Insert block',
     'data-testid': 'slash-menu',
@@ -53,7 +60,19 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
     event.preventDefault();
   });
 
+  const clearActiveDescendant = (): void => {
+    try {
+      if (editor.isDestroyed) return;
+      editor.view.dom.removeAttribute('aria-activedescendant');
+      editor.view.dom.removeAttribute('aria-controls');
+    } catch {
+      /* editor already torn down */
+    }
+  };
+
   const hide = (): void => {
+    clearActiveDescendant();
+    lastQuery = '';
     if (!open) {
       if (trigger) trigger = null;
       return;
@@ -79,6 +98,17 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
         }
       }
     });
+    const active = items[selectedIndex];
+    try {
+      if (!editor.isDestroyed && open && active) {
+        editor.view.dom.setAttribute('aria-activedescendant', active.id);
+        editor.view.dom.setAttribute('aria-controls', rootId);
+      } else {
+        clearActiveDescendant();
+      }
+    } catch {
+      /* editor already torn down */
+    }
   };
 
   const execute = (command: SlashCommandSpec): void => {
@@ -103,12 +133,14 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
     itemCommands = [];
     const groups = groupSlashCommands(filtered);
     for (const group of groups) {
-      root.append(el('div', { class: 'ad-slash-category', text: group.category }));
+      const groupEl = el('div', { class: 'ad-slash-group', role: 'group', 'aria-label': group.category });
+      groupEl.append(el('div', { class: 'ad-slash-category', role: 'presentation', text: group.category }));
       for (const command of group.items) {
         const index = itemCommands.length;
         const button = el('button', {
           type: 'button',
           class: 'ad-slash-item',
+          id: optionId(command.id),
           role: 'option',
           'aria-selected': 'false',
           'data-testid': 'slash-item-' + command.id,
@@ -129,8 +161,9 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
         });
         items.push(button);
         itemCommands.push(command);
-        root.append(button);
+        groupEl.append(button);
       }
+      root.append(groupEl);
     }
     selectedIndex = Math.min(selectedIndex, Math.max(0, items.length - 1));
     paintSelection();
@@ -143,11 +176,12 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
     } catch {
       return;
     }
-    const width = root.offsetWidth || 300;
-    const height = root.offsetHeight || 280;
+    const width = root.offsetWidth || Math.min(300, window.innerWidth - 16);
+    const height = Math.min(root.offsetHeight || 280, Math.max(80, window.innerHeight - 16));
     const left = clamp(coords.left, 8, Math.max(8, window.innerWidth - width - 8));
     let top = coords.bottom + 6;
     if (top + height > window.innerHeight - 8) top = Math.max(8, coords.top - height - 6);
+    top = clamp(top, 8, Math.max(8, window.innerHeight - height - 8));
     root.style.left = Math.round(left) + 'px';
     root.style.top = Math.round(top) + 'px';
   };
@@ -183,6 +217,10 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
       return;
     }
     const query = match[1] ?? '';
+    if (query !== lastQuery) {
+      lastQuery = query;
+      selectedIndex = 0;
+    }
     const filtered = filterSlashCommands(query);
     if (!filtered.length) {
       hide();
@@ -221,6 +259,16 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
       paintSelection();
       return true;
     }
+    if (key === 'Home') {
+      selectedIndex = 0;
+      paintSelection();
+      return true;
+    }
+    if (key === 'End') {
+      selectedIndex = Math.max(0, items.length - 1);
+      paintSelection();
+      return true;
+    }
     if (key === 'Enter' || key === 'Tab') {
       const command = itemCommands[selectedIndex];
       if (command) execute(command);
@@ -256,6 +304,7 @@ export function createSlashMenu(editor: Editor, _mount: HTMLElement, handlers: S
       if (destroyed) return;
       destroyed = true;
       if (frame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+      clearActiveDescendant();
       editor.off('update', onUpdate);
       editor.off('selectionUpdate', onSelection);
       editor.off('blur', onBlur);

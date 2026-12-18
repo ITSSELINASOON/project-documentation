@@ -44,7 +44,13 @@ export function createCodeNodeView(props: NodeViewProps): SimpleNodeView {
     'data-testid': 'code-node-copy',
   });
   copyButton.innerHTML = iconSvg('copy') + '<span>Copy</span>';
-  header.append(languageBadge, titleLabel, spacer, copyButton);
+  const copyStatus = el('span', {
+    class: 'ad-visually-hidden',
+    role: 'status',
+    'aria-live': 'polite',
+    'data-testid': 'code-node-copy-status',
+  });
+  header.append(languageBadge, titleLabel, spacer, copyButton, copyStatus);
 
   const gutter = el('div', { class: 'ad-code-gutter', 'aria-hidden': 'true', contenteditable: 'false' });
   const scroll = el('div', { class: 'ad-code-scroll' });
@@ -116,11 +122,14 @@ export function createCodeNodeView(props: NodeViewProps): SimpleNodeView {
     const done = (): void => {
       copyButton.classList.add('is-copied');
       copyButton.querySelector('span')!.textContent = 'Copied';
+      copyStatus.textContent = 'Copied code block to clipboard';
       if (copyTimer !== null) window.clearTimeout(copyTimer);
       copyTimer = window.setTimeout(() => {
+        copyTimer = null;
         if (destroyed) return;
         copyButton.classList.remove('is-copied');
         copyButton.querySelector('span')!.textContent = 'Copy';
+        copyStatus.textContent = '';
       }, 1400);
     };
     const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;

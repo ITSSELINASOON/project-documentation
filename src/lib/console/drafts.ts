@@ -34,6 +34,12 @@ export interface LocalDraft {
   path: string;
   /** Remote blob SHA the draft was based on; null for an uncommitted new page. */
   baseSha: string | null;
+  /**
+   * Complete remote page source the draft started from (original EOL). Added in
+   * Phase 5 for three-way merge/conflict resolution. Older drafts omit it; the
+   * console can recover the base from GitHub using baseSha when possible.
+   */
+  baseContent?: string;
   /** Complete page source (frontmatter + body) as last edited locally. */
   content: string;
   updatedAt: number;
@@ -56,6 +62,7 @@ function isDraft(value: unknown): value is LocalDraft {
     typeof draft.branch === 'string' &&
     typeof draft.path === 'string' &&
     (typeof draft.baseSha === 'string' || draft.baseSha === null) &&
+    (draft.baseContent === undefined || typeof draft.baseContent === 'string') &&
     typeof draft.content === 'string' &&
     typeof draft.updatedAt === 'number' &&
     Array.isArray(draft.pending)
@@ -154,4 +161,9 @@ export function pruneDrafts(storage: DraftStorage, repo: string, branch: string,
 export function draftIsRedundant(draft: LocalDraft, remoteRaw: string): boolean {
   const normalise = (text: string) => text.replace(/\r\n/g, '\n');
   return draft.pending.length === 0 && normalise(draft.content) === normalise(remoteRaw);
+}
+
+/** True when the remote file SHA differs from the SHA the draft was based on. */
+export function draftHasRemoteChanges(draft: LocalDraft, remoteSha: string | null): boolean {
+  return (draft.baseSha ?? null) !== (remoteSha ?? null);
 }

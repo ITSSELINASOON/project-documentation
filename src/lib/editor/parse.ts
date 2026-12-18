@@ -37,7 +37,7 @@ const BULLET_RE = /^( {0,3})([-+*])([ \t]+)(.*)$/;
 const ORDERED_RE = /^( {0,3})(\d{1,9})([.)])([ \t]+)(.*)$/;
 const QUOTE_RE = /^ {0,3}>/;
 const IMPORT_EXPORT_RE = /^ {0,3}(?:import|export)\b/;
-const MD_IMAGE_RE = /^ {0,3}!\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+["']([^"']*)["'])?\s*\)\s*$/;
+const MD_IMAGE_RE = /^ {0,3}!\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'))?\s*\)\s*$/;
 const HTML_IMG_RE = /^ {0,3}<img\b([^>]*)\/?>\s*$/i;
 const FIGURE_RE = /^ {0,3}<figure\b[^>]*class=["'][^"']*vw-figure/i;
 const ALIGN_RE = /^ {0,3}<!--\s*ad:align=(left|center|right)\s*-->\s*$/;
@@ -124,6 +124,12 @@ function decodeUri(value: string): string {
   try { return decodeURIComponent(value); } catch { return value; }
 }
 
+function imageMetaValue(body: string, key: string): string | null {
+  const re = new RegExp('(?:^|[;\\s])' + key + '=([\\s\\S]*?)(?=$|[;\\s](?:w|a|t|c)=)', 'i');
+  const match = re.exec(body);
+  return match ? match[1] : null;
+}
+
 function parseImageTitle(value: string): {
   title: string | null;
   width: number | null;
@@ -131,18 +137,24 @@ function parseImageTitle(value: string): {
   align: 'left' | 'center' | 'right' | null;
 } {
   const raw = value || '';
-  if (!raw.startsWith('ad:image ')) return { title: raw || null, width: null, caption: null, align: null };
-  const body = raw.slice('ad:image '.length);
+  if (raw !== 'ad:image' && !raw.startsWith('ad:image ')) {
+    return { title: raw || null, width: null, caption: null, align: null };
+  }
+  const body = raw === 'ad:image' ? '' : raw.slice('ad:image '.length);
   const widthMatch = /(?:^|[;\s])w=(\d+(?:\.\d+)?)/.exec(body);
-  const captionMatch = /(?:^|[;\s])c=([^;]*)/.exec(body);
-  const titleMatch = /(?:^|[;\s])t=([^;]*)/.exec(body);
+  const captionValue = imageMetaValue(body, 'c');
+  const titleValue = imageMetaValue(body, 't');
   const alignMatch = /(?:^|[;\s])a=(left|center|right)(?=$|[;\s])/i.exec(body);
   return {
-    title: titleMatch ? decodeUri(titleMatch[1]).trim() || null : null,
+    title: titleValue !== null ? decodeUri(titleValue).trim() || null : null,
     width: widthMatch ? Math.max(1, Math.min(100, Math.round(Number(widthMatch[1])))) : null,
-    caption: captionMatch ? decodeUri(captionMatch[1]).trim() || null : null,
+    caption: captionValue !== null ? decodeUri(captionValue).trim() || null : null,
     align: imageAlign(alignMatch?.[1]?.toLowerCase()),
   };
+}
+
+function unescapeImageTitle(value: string): string {
+  return value.replace(/\\(["'\\])/g, '$1');
 }
 
 function parseMarkdownImage(line: string): DocNode | null {
@@ -150,7 +162,8 @@ function parseMarkdownImage(line: string): DocNode | null {
   if (!match) return null;
   let src = match[2].trim();
   if (src.startsWith('<') && src.endsWith('>')) src = src.slice(1, -1).trim();
-  const meta = parseImageTitle(match[3] || '');
+  const rawTitle = match[3] ?? match[4] ?? '';
+  const meta = parseImageTitle(unescapeImageTitle(rawTitle));
   return {
     type: NODE.image,
     attrs: {
@@ -214,9 +227,10 @@ function splitTableRow(line: string): string[] {
   return cells;
 }
 
-function alignmentOf(cell: string): 'center' | 'right' | null {
+function alignmentOf(cell: string): 'left' | 'center' | 'right' | null {
   const t = cell.trim();
   if (t.startsWith(':') && t.endsWith(':')) return 'center';
+  if (t.startsWith(':')) return 'left';
   if (t.endsWith(':')) return 'right';
   return null;
 }
@@ -329,21 +343,24 @@ class BodyParser {
     const length = match[2].length;
     const info = match[3].trim();
     let end = this.lines.length;
+    let closed = false;
     for (let index = start + 1; index < this.lines.length; index += 1) {
       const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(this.lines[index]);
-      if (closing && closing[1][0] === marker && closing[1].length >= length) { end = index + 1; break; }
+      if (closing && closing[1][0] === marker && closing[1].length >= length) { end = index + 1; closed = true; break; }
     }
-    const code = this.lines.slice(start + 1, end === this.lines.length ? end : end - 1).join('\n');
+    const code = this.lines.slice(start + 1, closed ? end - 1 : end).join('\n');
     let language: string | null = null;
     let meta: string | null = null;
     let rest = info;
     if (rest.startsWith('{') && rest.endsWith('}')) rest = rest.slice(1, -1).trim();
     if (rest) {
-      const parts = rest.split(/\s+/);
-      let first = parts[0];
-      if (first.startsWith('language=')) first = first.slice('language='.length);
-      language = first || null;
-      meta = parts.slice(1).join(' ') || null;
+      const firstMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+      if (firstMatch) {
+        let first = firstMatch[1];
+        if (first.startsWith('language=')) first = first.slice('language='.length);
+        language = first || null;
+        meta = firstMatch[2]?.trim() || null;
+      }
     }
     return {
       node: {
@@ -383,8 +400,7 @@ class BodyParser {
     if (end < 0) {
       return this.rawBlock(start, this.lines.slice(start).join('\n'), 'directive');
     }
-    const source = this.lines.slice(start, end - 1).join('\n');
-    if (!ADMONITION_KINDS.includes(kind as AdmonitionKind)) return this.rawBlock(start, source, 'directive', end);
+    if (!ADMONITION_KINDS.includes(kind as AdmonitionKind)) return this.rawBlock(start, this.lines.slice(start, end).join('\n'), 'directive', end);
     const inner = this.lines.slice(start + 1, end - 1).join('\n');
     return {
       node: {
@@ -411,7 +427,7 @@ class BodyParser {
       end += 1;
     }
     const columns = Math.max(delimiterCells.length, ...rowsRaw.map((row) => row.length));
-    const alignments: Array<'center' | 'right' | null> = [];
+    const alignments: Array<'left' | 'center' | 'right' | null> = [];
     for (let column = 0; column < columns; column += 1) {
       alignments.push(alignmentOf(delimiterCells[column] || '---'));
     }
@@ -568,7 +584,16 @@ class BodyParser {
 
   private braceDelta(text: string): number {
     let delta = 0;
-    for (const ch of text) {
+    let quote: string | null = null;
+    for (let index = 0; index < text.length; index += 1) {
+      const ch = text[index];
+      if (quote) {
+        if (ch === '\\') index += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+      if (ch === '/' && text[index + 1] === '/') break;
       if (ch === '{') delta += 1;
       else if (ch === '}') delta -= 1;
     }
@@ -616,6 +641,13 @@ class BodyParser {
 
   private scanHtmlBlock(start: number): { endLine: number; balanced: boolean } {
     const source = this.lines.slice(start).join('\n');
+    const trimmed = source.trimStart();
+    if (trimmed.startsWith('<!--')) {
+      const open = source.indexOf('<!--');
+      const close = source.indexOf('-->', open + 4);
+      if (close >= 0) return { endLine: start + lineOf(source, close + 3), balanced: true };
+      return { endLine: this.lines.length - 1, balanced: false };
+    }
     let depth = 0;
     let started = false;
     let index = 0;
@@ -736,9 +768,9 @@ function lineOf(source: string, offset: number): number {
 }
 
 export function parseBody(body: string, eol: Eol = 'lf'): EditorDocument {
-  return new BodyParser(body, eol).parse();
+  return new BodyParser(body.replace(/\r\n/g, '\n'), eol).parse();
 }
 
 export function parseBodyFragment(body: string, eol: Eol = 'lf'): DocNode[] {
-  return new BodyParser(body, eol, false).parse().content;
+  return new BodyParser(body.replace(/\r\n/g, '\n'), eol, false).parse().content;
 }

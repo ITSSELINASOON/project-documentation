@@ -10,6 +10,7 @@
  *   node scripts/e2e-admin.mjs
  */
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1532,14 +1533,24 @@ async function main() {
     );
     const bannerText = await browser.evaluate("document.querySelector('[data-testid=draft-banner]').innerText");
     assert.match(bannerText, /Remote changes detected/);
-    assert.match(bannerText, /Restore anyway/);
+    assert.match(bannerText, /Compare & resolve/);
     assert.equal(
       await browser.evaluate("document.querySelector('[data-testid=page-title]').value"),
       'Blocks remote after draft'
     );
     await browser.screenshot(join(shots, '20-phase4-draft-banner.png'));
 
+    // Remote changed, so restoring opens the comparison view first. Resolve the
+    // conflicting title line in favour of the local draft.
     await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-conflict-dialog]')", 'draft conflict dialog');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-compare-grid]')", 'draft conflict comparison loaded');
+    await browser.click('[data-testid=conflict-tab-merge]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=conflict-section]').length >= 1", 'conflict sections listed');
+    await browser.click('[data-testid=conflict-keep-local-0]');
+    await browser.waitFor("document.querySelector('[data-testid=conflict-apply-merge]')?.disabled === false", 'merge ready after choosing local');
+    await browser.click('[data-testid=conflict-apply-merge]');
+    await browser.waitFor("!document.querySelector('[data-testid=draft-conflict-dialog]')", 'draft conflict dialog closed');
     await browser.waitFor(
       "document.querySelector('[data-testid=page-title]')?.value === 'Blocks draft local title'",
       'draft restored explicitly'
@@ -1583,6 +1594,1096 @@ async function main() {
     );
   });
 
+  /* ------------------------------------------------------------------
+   * Phase 5: draft conflict resolution
+   * ---------------------------------------------------------------- */
+  const reopenBlocksAfterReload = async () => {
+    await browser.goto(adminUrl);
+    await browser.waitFor("!!document.querySelector('[data-testid=project-item][data-slug=voxelworld]')", 'projects after reload');
+    await browser.click('[data-testid=project-item][data-slug=voxelworld]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=page-item]').length > 0", 'pages after reload');
+    await browser.evaluate(
+      "document.querySelector('[data-testid=page-item][data-path=\"src/content/docs/voxelworld/blocks.mdx\"]').click()"
+    );
+    await browser.waitFor("!!document.querySelector('[data-testid=page-title]')", 'editor after reload');
+    await sleep(700);
+  };
+  const storedBlocksDraft = () =>
+    browser.evaluate(`(() => {
+      const keys = Object.keys(localStorage).filter((key) => key.startsWith('vw.docs.draft:'));
+      for (const key of keys) {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+          if (parsed.path === ${JSON.stringify(blocksPath)}) {
+            return {
+              content: String(parsed.content || ''),
+              baseSha: parsed.baseSha || null,
+              baseContent: typeof parsed.baseContent === 'string' ? parsed.baseContent : null,
+              pending: Array.isArray(parsed.pending) ? parsed.pending.length : 0,
+            };
+          }
+        } catch {}
+      }
+      return null;
+    })()`);
+
+  await step('phase 5 draft conflict: compatible local and remote edits auto-merge in the comparison view', async () => {
+    await browser.fill('[data-testid=page-title]', 'Blocks phase5 clean local');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally'",
+      'clean local draft autosaved',
+      10000
+    );
+    const before = await storedBlocksDraft();
+    assert.ok(before, 'local draft exists before conflict');
+    assert.match(before.content, /title: Blocks phase5 clean local/);
+    assert.ok(typeof before.baseContent === 'string' && before.baseContent.includes('Blocks remote after draft'), 'draft stores original base content');
+    assert.ok(!before.baseContent.includes('Blocks phase5 clean local'), 'base content is the original remote source');
+
+    const remoteClean = fake.getFile(blocksPath).text.trimEnd() + '\n\nRemote phase5 clean paragraph.\n';
+    fake.files.set(blocksPath, { content: remoteClean, encoding: 'utf8' });
+    await reopenBlocksAfterReload();
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=page-title]').value"), 'Blocks remote after draft', 'remote version loaded, draft not auto-applied');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Saved');
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-banner]')", 'remote-change draft banner');
+    await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-conflict-dialog]')", 'conflict dialog opened');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-compare-grid]')", 'three-way comparison rendered');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=conflict-status-pill]').textContent"), 'No conflicts');
+    assert.equal(await browser.evaluate("document.querySelectorAll('[data-testid=conflict-pane-base]').length"), 1, 'base pane present');
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('[data-testid=conflict-pane-local] .ad-diff-line.is-added')].some((line) => /Blocks phase5 clean local/.test(line.textContent || ''))"),
+      'local added title line highlighted'
+    );
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('[data-testid=conflict-pane-remote] .ad-diff-line.is-added')].some((line) => /Remote phase5 clean paragraph/.test(line.textContent || ''))"),
+      'remote added paragraph highlighted'
+    );
+    assert.ok(
+      await browser.evaluate("document.querySelector('[data-testid=conflict-pane-base]').innerText.includes('Blocks remote after draft')"),
+      'base pane shows original remote content'
+    );
+    const whileOpen = await storedBlocksDraft();
+    assert.ok(whileOpen && whileOpen.content.includes('Blocks phase5 clean local'), 'draft preserved while resolving');
+    await browser.screenshot(join(shots, '22-phase5-conflict-compare.png'));
+
+    await browser.click('[data-testid=conflict-tab-merge]');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-clean-note]')", 'clean merge notice');
+    const mergedValue = await browser.evaluate("document.querySelector('[data-testid=merge-result-textarea]').value");
+    assert.match(mergedValue, /title: Blocks phase5 clean local/);
+    assert.match(mergedValue, /Remote phase5 clean paragraph\./);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=conflict-apply-merge]').disabled"), false);
+    await browser.screenshot(join(shots, '23-phase5-conflict-merge.png'));
+    await browser.click('[data-testid=conflict-apply-merge]');
+    await browser.waitFor("!document.querySelector('[data-testid=draft-conflict-dialog]')", 'merged draft applied');
+    await browser.waitFor("document.querySelector('[data-testid=page-title]')?.value === 'Blocks phase5 clean local'", 'merged title in editor');
+    await sleep(350);
+    assert.ok(
+      await browser.evaluate("document.querySelector('.ProseMirror')?.innerText.includes('Remote phase5 clean paragraph.')"),
+      'merged remote paragraph in editor'
+    );
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=dirty-indicator]').innerText"), 'Unsaved changes');
+    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=draft-banner]')"), false);
+    const afterMerge = await storedBlocksDraft();
+    assert.ok(afterMerge && afterMerge.content.includes('Remote phase5 clean paragraph.') && afterMerge.content.includes('Blocks phase5 clean local'), 'resolved content saved as local draft');
+    assert.ok(afterMerge.baseContent && afterMerge.baseContent.includes('Remote phase5 clean paragraph.'), 'draft base updated to latest remote content');
+    assert.equal(afterMerge.baseSha, fake.getFile(blocksPath).sha, 'draft base SHA matches latest remote blob');
+  });
+
+  await step('phase 5 draft conflict: overlapping edits, remote refresh during resolution, manual choice and explicit remote discard', async () => {
+    await browser.fill('[data-testid=page-title]', 'Blocks phase5 overlap local');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally'",
+      'overlap local draft saved',
+      10000
+    );
+    const conflictDraft = await storedBlocksDraft();
+    assert.ok(conflictDraft && conflictDraft.content.includes('Blocks phase5 overlap local'));
+    assert.ok(conflictDraft.baseContent && conflictDraft.baseContent.includes('Remote phase5 clean paragraph.'));
+    assert.ok(conflictDraft.baseContent.includes('Blocks remote after draft'));
+
+    const remoteConflict =
+      fake.getFile(blocksPath).text.replace(/^title:.*$/m, 'title: Blocks phase5 overlap remote').trimEnd() +
+      '\n\nRemote phase5 second line.\n';
+    fake.files.set(blocksPath, { content: remoteConflict, encoding: 'utf8' });
+    await reopenBlocksAfterReload();
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=page-title]').value"), 'Blocks phase5 overlap remote');
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-banner]')", 'overlap draft banner');
+    await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-compare-grid]')", 'overlap comparison rendered');
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=conflict-status-pill]').textContent"), /1 conflict/);
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('[data-testid=conflict-pane-local] .ad-diff-line.is-added')].some((line) => /overlap local/.test(line.textContent || ''))"),
+      'local overlapping title change highlighted'
+    );
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('[data-testid=conflict-pane-remote] .ad-diff-line.is-added')].some((line) => /overlap remote|second line/.test(line.textContent || ''))"),
+      'remote overlapping and added changes highlighted'
+    );
+
+    await browser.click('[data-testid=conflict-tab-merge]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=conflict-section]').length === 1", 'one conflicting section listed');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=conflict-apply-merge]').disabled"), true, 'apply blocked while conflict unresolved');
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=conflict-resolved-count]').textContent"), /1 of 1 still unresolved/);
+
+    // Remote changes again while the comparison is open: applying must refresh, not overwrite stale data.
+    const remoteAgain = remoteConflict.trimEnd() + '\n\nRemote phase5 third line.\n';
+    fake.files.set(blocksPath, { content: remoteAgain, encoding: 'utf8' });
+    await browser.click('[data-testid=conflict-keep-local-0]');
+    await browser.waitFor("document.querySelector('[data-testid=conflict-apply-merge]').disabled === false", 'choice enables apply');
+    await browser.click('[data-testid=conflict-apply-merge]');
+    await browser.waitFor("!document.querySelector('[data-testid=conflict-notice]')?.hidden", 'remote refresh notice shown');
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=conflict-notice]').textContent"), /GitHub changed again/);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=draft-conflict-dialog]')"), 'dialog stays open after remote refresh');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=page-title]').value"), 'Blocks phase5 overlap remote', 'nothing applied before re-resolution');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=conflict-apply-merge]').disabled"), true, 'choices reset after refresh');
+    assert.ok(
+      await browser.evaluate("[...document.querySelectorAll('[data-testid=conflict-pane-remote] .ad-diff-line.is-added')].some((line) => /third line/.test(line.textContent || ''))"),
+      'refreshed remote pane includes the newest remote line'
+    );
+    const afterRefresh = await storedBlocksDraft();
+    assert.ok(afterRefresh && afterRefresh.content.includes('Blocks phase5 overlap local'), 'original draft preserved through refresh');
+    await browser.screenshot(join(shots, '24-phase5-conflict-refreshed.png'));
+
+    await browser.click('[data-testid=conflict-keep-local-0]');
+    await browser.waitFor("document.querySelector('[data-testid=conflict-apply-merge]').disabled === false", 're-resolved apply enabled');
+    await browser.click('[data-testid=conflict-apply-merge]');
+    await browser.waitFor("!document.querySelector('[data-testid=draft-conflict-dialog]')", 're-resolved merge applied');
+    await browser.waitFor("document.querySelector('[data-testid=page-title]')?.value === 'Blocks phase5 overlap local'", 'local choice applied after refresh');
+    await sleep(350);
+    assert.ok(
+      await browser.evaluate("document.querySelector('.ProseMirror')?.innerText.includes('Remote phase5 second line.') && document.querySelector('.ProseMirror')?.innerText.includes('Remote phase5 third line.')"),
+      'remote-only lines preserved around the conflicting title'
+    );
+
+    // Cancel keeps the local draft; explicitly choosing the remote version discards it after confirmation.
+    await browser.fill('[data-testid=page-title]', 'Blocks phase5 remote-discard local');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=draft-indicator]')?.textContent === 'Saved locally'",
+      'discard-test draft saved',
+      10000
+    );
+    const remoteFinal = fake.getFile(blocksPath).text.trimEnd() + '\n\nRemote phase5 final line.\n';
+    fake.files.set(blocksPath, { content: remoteFinal, encoding: 'utf8' });
+    await reopenBlocksAfterReload();
+    const remoteTitle = (fake.getFile(blocksPath).text.match(/^title: (.*)$/m) || [])[1] || '';
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=page-title]').value"), remoteTitle);
+    await browser.waitFor("!!document.querySelector('[data-testid=draft-banner]')", 'discard-test draft banner');
+    await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-compare-grid]')", 'discard-test comparison rendered');
+    await browser.click('[data-testid=conflict-cancel]');
+    await browser.waitFor("!document.querySelector('[data-testid=draft-conflict-dialog]')", 'conflict cancel closes dialog');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=draft-banner]')"), 'banner stays after cancel');
+    const cancelled = await storedBlocksDraft();
+    assert.ok(cancelled && cancelled.content.includes('Blocks phase5 remote-discard local'), 'draft preserved after cancel');
+    await browser.click('[data-testid=draft-restore]');
+    await browser.waitFor("!!document.querySelector('[data-testid=conflict-compare-grid]')", 'comparison reopened');
+    await browser.click('[data-testid=conflict-use-remote]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'use remote confirmation');
+    const confirmText = await browser.evaluate("document.querySelector('[data-testid=dialog-confirm]')?.closest('.ad-dialog')?.innerText || ''");
+    assert.match(confirmText, /Use latest GitHub version/);
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor("!document.querySelector('[data-testid=draft-conflict-dialog]')", 'use remote closes conflict dialog');
+    await browser.waitFor("document.querySelector('[data-testid=dirty-indicator]').innerText === 'Saved'", 'remote version clean after discard');
+    await sleep(350);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=page-title]').value"), remoteTitle);
+    assert.ok(
+      await browser.evaluate("document.querySelector('.ProseMirror')?.innerText.includes('Remote phase5 final line.')"),
+      'latest remote content loaded into the editor'
+    );
+    assert.equal(await storedBlocksDraft(), null, 'local draft removed after explicit use remote');
+    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=draft-banner]')"), false);
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=inspector-draft-state]')?.textContent"), 'Using remote version');
+  });
+
+  /* ------------------------------------------------------------------
+   * Phases 6–16: Documentation Studio
+   * ---------------------------------------------------------------- */
+  const setSelect = async (selector, value) => {
+    await browser.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) throw new Error('missing select ' + ${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  };
+  const pngTransparent = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const pngRed = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==';
+  const historyImagePath = 'src/content/docs/voxelworld/images/history-demo.png';
+  const seededDeletedPath = 'src/content/docs/voxelworld/guides/e2e-deleted.mdx';
+
+  await step('studio history: seed fixtures, compare/restore a revision, recover deleted page and restore an asset', async () => {
+    const contentsUrl = (path) => 'https://api.github.com/repos/' + REPO + '/contents/' + path;
+    const firstImage = await fake.handle(
+      'PUT',
+      contentsUrl(historyImagePath),
+      JSON.stringify({ message: 'docs: add history demo image', content: pngTransparent, branch: BRANCH })
+    );
+    assert.equal(firstImage.status, 200);
+    const secondImage = await fake.handle(
+      'PUT',
+      contentsUrl(historyImagePath),
+      JSON.stringify({
+        message: 'docs: update history demo image',
+        content: pngRed,
+        sha: JSON.parse(firstImage.body).content.sha,
+        branch: BRANCH,
+      })
+    );
+    assert.equal(secondImage.status, 200);
+    const deletedDocContent = '---\ntitle: Deleted E2E doc\ndescription: Recovery target.\n---\n\n## Recoverable\n\nDeleted body.\n';
+    const addedDoc = await fake.handle(
+      'PUT',
+      contentsUrl(seededDeletedPath),
+      JSON.stringify({
+        message: 'docs: add page for recovery',
+        content: Buffer.from(deletedDocContent, 'utf8').toString('base64'),
+        branch: BRANCH,
+      })
+    );
+    assert.equal(addedDoc.status, 200);
+    const removedDoc = await fake.handle(
+      'DELETE',
+      contentsUrl(seededDeletedPath),
+      JSON.stringify({
+        message: 'docs: remove page for recovery',
+        sha: JSON.parse(addedDoc.body).content.sha,
+        branch: BRANCH,
+      })
+    );
+    assert.equal(removedDoc.status, 200);
+    assert.equal(fake.files.has(seededDeletedPath), false);
+
+    // Open History from the editor's page-history action; it should focus the open page.
+    await browser.click('[data-testid=page-history]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-history]')", 'history module opened from editor');
+    await browser.waitFor("document.querySelectorAll('[data-testid=history-revision-item]').length >= 2", 'page revisions listed', 30000);
+    assert.equal(
+      await browser.evaluate("document.querySelector('[data-testid=history-page-select]')?.value"),
+      blocksPath,
+      'history preselects the editor page'
+    );
+    await browser.waitFor("!!document.querySelector('[data-testid=history-diff-stats]')", 'history comparison rendered', 30000);
+    await browser.click('[data-testid=history-diff-view-unified]');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-diff-unified]')", 'unified diff view');
+    await browser.click('[data-testid=history-diff-view-side]');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-diff-side]')", 'side-by-side diff view');
+
+    const olderSha = await browser.evaluate("(() => { const base = document.querySelector('[data-testid^=history-base-][aria-pressed=true]'); return base ? base.getAttribute('data-testid').slice('history-base-'.length) : null; })()");
+    assert.ok(olderSha, 'an older base revision is selected by default');
+    await browser.click('[data-testid=history-target-' + olderSha + ']');
+    await browser.waitFor("document.querySelector('[data-testid=history-restore-button]')?.disabled === false", 'restore enabled for older revision', 15000);
+    const commitsBeforeRestore = fake.commits.length;
+    await browser.click('[data-testid=history-restore-button]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'restore confirmation dialog');
+    const restoreDialogText = await browser.evaluate("document.querySelector('.ad-dialog')?.innerText || ''");
+    assert.match(restoreDialogText, /Git history is preserved and no force-push/);
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=history-restore-status]')?.innerText.includes('Revision restored')",
+      'restore success status',
+      30000
+    );
+    await waitUntil(() => fake.commits.length > commitsBeforeRestore + 1, 'restore commit plus activity record');
+    assert.ok(fake.commits.some((commit) => /^docs: restore /.test(commit.message)), 'restore commit message recorded');
+    assert.ok(fake.getFile(blocksPath).text.includes('title: "Blocks and the catalog"') || fake.getFile(blocksPath).text.includes('title: Blocks and the catalog'), 'page content restored from older revision');
+
+    // Deleted documents: bounded scan finds the seeded deletion, preview and recover it as a new page.
+    await browser.click('[data-testid=history-tab-deleted]');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-scan-deleted-empty]') || !!document.querySelector('[data-testid=history-scan-deleted]')", 'deleted scan action');
+    await browser.evaluate("(document.querySelector('[data-testid=history-scan-deleted-empty]') || document.querySelector('[data-testid=history-scan-deleted]')).click()");
+    await browser.waitFor("!!document.querySelector('[data-testid=history-deleted-list]')", 'deleted documents listed', 30000);
+    const deletedPresent = await browser.evaluate(`!!document.querySelector('[data-testid=history-deleted-item][data-path="${seededDeletedPath}"]')`);
+    assert.ok(deletedPresent, 'seeded deleted page appears in scan');
+    await browser.evaluate(`document.querySelector('[data-testid=history-deleted-item][data-path="${seededDeletedPath}"] [data-testid=history-deleted-select]').click()`);
+    await browser.waitFor("!!document.querySelector('[data-testid=history-recovery-submit]')", 'recovery form loaded', 30000);
+    await browser.fill('[data-testid=history-recovery-message]', 'docs: recover seeded e2e document');
+    const commitsBeforeRecovery = fake.commits.length;
+    await browser.click('[data-testid=history-recovery-submit]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'recovery confirmation dialog');
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-open-recovered]')", 'recovery success action', 30000);
+    await waitUntil(() => fake.commits.length > commitsBeforeRecovery + 1, 'recovery commit plus activity record');
+    const recoveredEntries = [...fake.files.keys()].filter((key) => key.includes('e2e-deleted') && String(fake.getFile(key)?.text || '').includes('Deleted body'));
+    assert.ok(recoveredEntries.length >= 1, 'recovered page exists in repository');
+    assert.ok(fake.commits.some((commit) => commit.message === 'docs: recover seeded e2e document'), 'custom recovery commit message used');
+
+    // Asset history: preview an older revision and restore it as a new commit.
+    await browser.click('[data-testid=history-tab-assets]');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-asset-select]')", 'asset history selector');
+    await setSelect('[data-testid=history-asset-select]', historyImagePath);
+    await browser.waitFor("document.querySelectorAll('[data-testid=history-asset-revision-item]').length >= 2", 'asset revisions listed', 30000);
+    const assetOlderSha = await browser.evaluate("document.querySelectorAll('[data-testid=history-asset-revision-item]')[1]?.dataset.sha || ''");
+    assert.ok(assetOlderSha);
+    await browser.click('[data-testid=history-asset-view-' + assetOlderSha + ']');
+    await browser.waitFor("!!document.querySelector('[data-testid=history-asset-image]')", 'historical asset preview', 30000);
+    const imgSrc = await browser.evaluate("document.querySelector('[data-testid=history-asset-image]')?.getAttribute('src') || ''");
+    assert.ok(imgSrc.startsWith('data:image/png;base64,'), 'asset preview uses a data URL');
+    await browser.waitFor("document.querySelector('[data-testid=history-asset-restore-button]')?.disabled === false", 'asset restore enabled');
+    const commitsBeforeAssetRestore = fake.commits.length;
+    await browser.click('[data-testid=history-asset-restore-button]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'asset restore confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=history-asset-restore-status]')?.innerText.includes('Asset restored')",
+      'asset restore success',
+      30000
+    );
+    await waitUntil(() => fake.commits.length > commitsBeforeAssetRestore, 'asset restore committed');
+    assert.ok(fake.commits.some((commit) => /restore.*history-demo\.png/i.test(commit.message)));
+    await browser.screenshot(join(shots, '25-studio-history.png'));
+  });
+
+  await step('studio phases 6-16: seed platform fixtures, command palette, overview and global search', async () => {
+    const headNow = fake.getHeadSha();
+    fake.user = { login: 'e2e-user', name: 'E2E User' };
+    fake.workflows = [
+      { id: 10, name: 'Deploy site', path: '.github/workflows/deploy.yml', state: 'active', html_url: 'https://github.com/' + REPO + '/actions/workflows/deploy.yml' },
+      { id: 30, name: 'Preview build', path: '.github/workflows/preview.yml', state: 'active', html_url: 'https://github.com/' + REPO + '/actions/workflows/preview.yml' },
+      { id: 40, name: 'CMS automation', path: '.github/workflows/cms-automation.yml', state: 'active', html_url: 'https://github.com/' + REPO + '/actions/workflows/cms-automation.yml' },
+    ];
+    fake.workflowRuns = [
+      {
+        id: 700,
+        name: 'Deploy site',
+        workflow_id: 10,
+        run_number: 42,
+        event: 'push',
+        status: 'completed',
+        conclusion: 'success',
+        head_branch: BRANCH,
+        head_sha: headNow,
+        html_url: 'https://github.com/' + REPO + '/actions/runs/700',
+        created_at: '2026-12-18T09:00:00Z',
+        updated_at: '2026-12-18T09:02:00Z',
+        display_title: 'Deploy main',
+      },
+      {
+        id: 701,
+        name: 'Preview build',
+        workflow_id: 30,
+        run_number: 7,
+        event: 'pull_request',
+        status: 'completed',
+        conclusion: 'success',
+        head_branch: 'docs/preview-e2e',
+        head_sha: 'preview-head-sha',
+        html_url: 'https://github.com/' + REPO + '/actions/runs/701',
+        created_at: '2026-12-17T10:00:00Z',
+        updated_at: '2026-12-17T10:01:00Z',
+        display_title: 'Preview e2e',
+      },
+      {
+        id: 702,
+        name: 'Deploy site',
+        workflow_id: 10,
+        run_number: 41,
+        event: 'push',
+        status: 'completed',
+        conclusion: 'failure',
+        head_branch: BRANCH,
+        head_sha: 'older-main-sha',
+        html_url: 'https://github.com/' + REPO + '/actions/runs/702',
+        created_at: '2026-12-16T09:00:00Z',
+        updated_at: '2026-12-16T09:01:00Z',
+        display_title: 'Older deploy',
+      },
+    ];
+    fake.workflowJobs = new Map([
+      [
+        700,
+        [
+          {
+            id: 7001,
+            name: 'build',
+            status: 'completed',
+            conclusion: 'success',
+            started_at: '2026-12-18T09:00:00Z',
+            completed_at: '2026-12-18T09:02:00Z',
+            html_url: 'https://github.com/' + REPO + '/actions/runs/700/job/7001',
+            steps: [{ number: 1, name: 'Build site', status: 'completed', conclusion: 'success' }],
+          },
+        ],
+      ],
+    ]);
+    fake.deployments = [
+      {
+        id: 501,
+        environment: 'github-pages',
+        ref: BRANCH,
+        sha: headNow,
+        creator: { login: 'e2e-user' },
+        created_at: '2026-12-18T09:00:00Z',
+        updated_at: '2026-12-18T09:02:00Z',
+        description: 'Pages deployment',
+      },
+    ];
+    fake.deploymentStatuses = new Map([
+      [
+        501,
+        [
+          {
+            id: 5011,
+            state: 'success',
+            description: 'Deployed',
+            environment_url: 'https://itsselinasoon.github.io/project-documentation/',
+            created_at: '2026-12-18T09:02:00Z',
+            updated_at: '2026-12-18T09:02:00Z',
+          },
+        ],
+      ],
+    ]);
+    fake.pages = {
+      html_url: 'https://itsselinasoon.github.io/project-documentation/',
+      status: 'built',
+      cname: '',
+      build_type: 'workflow',
+      source: { branch: BRANCH, path: '/' },
+    };
+    fake.pagesBuild = {
+      status: 'built',
+      error: { message: '' },
+      commit: headNow,
+      created_at: '2026-12-18T09:00:00Z',
+      updated_at: '2026-12-18T09:02:00Z',
+      duration: 120,
+      url: 'https://github.com/' + REPO + '/actions/runs/700',
+    };
+    fake.pullRequests = [
+      {
+        number: 9,
+        title: 'Docs preview E2E',
+        state: 'open',
+        head: { ref: 'docs/preview-e2e', sha: 'preview-head-sha' },
+        html_url: 'https://github.com/' + REPO + '/pull/9',
+        created_at: '2026-12-17T10:00:00Z',
+        updated_at: '2026-12-17T10:01:00Z',
+        draft: false,
+        user: { login: 'e2e-user' },
+        body: 'Preview build',
+      },
+    ];
+
+    // The editor is clean and open: Ctrl/Cmd+K opens the command palette globally.
+    await key('k', 'KeyK', 75, 2);
+    await browser.waitFor("!!document.querySelector('[data-testid=command-palette-input]')", 'command palette opened with Ctrl+K');
+    await browser.fill('[data-testid=command-palette-input]', 'overview');
+    await browser.waitFor("!!document.querySelector('[data-testid=command-item-studio-overview]')", 'palette filters commands');
+    await browser.click('[data-testid=command-item-studio-overview]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-overview]')", 'studio overview opened from palette', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=overview-stats]')", 'overview stats loaded', 30000);
+    const overviewStats = await browser.evaluate("document.querySelector('[data-testid=overview-stats]').innerText");
+    assert.match(overviewStats, /Pages/);
+    assert.match(overviewStats, /Words/);
+    await browser.waitFor(
+      "document.querySelector('[data-testid=overview-publishing]')?.innerText.includes('Deploy site')",
+      'overview shows real seeded workflow run',
+      30000
+    );
+
+    // Global search: Ctrl/Cmd+Shift+F, filters, result selection and Escape close.
+    await key('F', 'KeyF', 70, 10);
+    await browser.waitFor("!!document.querySelector('[data-testid=global-search-input]')", 'global search overlay opened');
+    await browser.fill('[data-testid=global-search-input]', 'blocks');
+    await browser.waitFor("document.querySelectorAll('[data-testid=search-result]').length > 0", 'global search results rendered', 30000);
+    await setSelect('[data-testid=global-search-kind]', 'page');
+    await browser.waitFor(
+      "document.querySelectorAll('[data-testid=search-result]').length > 0 && [...document.querySelectorAll('[data-testid=search-result]')].every((row) => row.getAttribute('data-search-kind') === 'page')",
+      'global search kind filter applied'
+    );
+    const firstResultPath = await browser.evaluate("document.querySelector('[data-testid=search-result]')?.getAttribute('data-search-path') || ''");
+    assert.ok(firstResultPath.endsWith('.mdx') || firstResultPath.endsWith('.md'), 'global search result is a page');
+    await key('Escape', 'Escape', 27);
+    await browser.waitFor("!document.querySelector('[data-testid=command-center]')", 'global search closed with Escape');
+    await browser.screenshot(join(shots, '26-studio-overview.png'));
+  });
+
+  await step('phase 16 workspace preferences, shortcut help and dashboard widget visibility', async () => {
+    await browser.click('[data-testid=studio-tab-preferences]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-preferences]')", 'preferences module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=preferences-appearance]')", 'preferences appearance panel loaded', 30000);
+    await setSelect('[data-testid=preferences-density]', 'compact');
+    await browser.waitFor("document.documentElement.dataset.density === 'compact'", 'density preference applied');
+    await setSelect('[data-testid=preferences-default-mode]', 'source');
+    await browser.waitFor("JSON.parse(localStorage.getItem('vw.docs.workspace-prefs') || '{}').defaultEditorMode === 'source'", 'default editor mode persisted');
+    await browser.click('[data-testid=widget-toggle-analytics]');
+    await browser.waitFor("(JSON.parse(localStorage.getItem('vw.docs.workspace-prefs') || '{}').hiddenWidgets || []).includes('analytics')", 'analytics widget hidden');
+    await browser.click('[data-testid=widget-down-publishing]');
+    await browser.waitFor("(() => { const prefs = JSON.parse(localStorage.getItem('vw.docs.workspace-prefs') || '{}'); return Array.isArray(prefs.dashboardWidgets) && prefs.dashboardWidgets[0] !== 'publishing'; })()", 'widget order persisted');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=preferences-shortcuts]')"));
+
+    // Dashboard honours hidden widgets and order, and the refactored dashboard still renders real cards.
+    await browser.click('[data-testid=dashboard-open]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dashboard]')", 'dashboard opened from Studio');
+    await browser.waitFor("!!document.querySelector('[data-testid=dashboard-widgets]')", 'dashboard widgets rendered');
+    assert.equal(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-analytics]')"), false, 'hidden analytics widget is omitted');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-publishing]')"), 'visible publishing widget remains');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=dashboard-health]')"), 'visible health widget remains');
+    await browser.waitFor("!!document.querySelector('[data-testid=dashboard-reviews]')", 'reviews widget renders async data host');
+    await browser.waitFor("!document.querySelector('[data-testid=dashboard-reviews]')?.innerText.includes('Loading')", 'reviews widget resolved', 15000);
+    await browser.click('[data-testid=dashboard-project][data-slug=voxelworld]');
+    await browser.waitFor("!!document.querySelector('[data-testid=project-studio]')", 'project home after dashboard');
+    await browser.click('[data-testid=project-studio]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-overview]')", 'studio reopened from project home', 30000);
+
+    // Global shortcut help via "?" when not typing in a field.
+    await key('?', 'Slash', 191, 8);
+    await browser.waitFor("!!document.querySelector('[data-testid=shortcuts-dialog]')", 'shortcut dialog opened with ?');
+    const shortcutRef = await browser.evaluate("document.querySelector('[data-testid=shortcuts-dialog]')?.innerText || ''");
+    assert.match(shortcutRef, /Ctrl\/Cmd \+ K/);
+    assert.match(shortcutRef, /Ctrl\/Cmd \+ Shift \+ F/);
+    await browser.click('[data-testid=shortcuts-close]');
+    await browser.waitFor("!document.querySelector('[data-testid=shortcuts-dialog]')", 'shortcut dialog closed');
+    await browser.screenshot(join(shots, '26b-studio-preferences.png'));
+  });
+
+  await step('studio publishing: real runs/jobs, deploy dispatch, preview PR creation and schedule queue', async () => {
+    await browser.click('[data-testid=studio-tab-publishing]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-publishing]')", 'publishing module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=publishing-state]')", 'publishing state derived', 30000);
+    const stateText = await browser.evaluate("document.querySelector('[data-testid=publishing-state]').innerText");
+    assert.ok(stateText.length > 0);
+    await browser.waitFor(
+      "document.querySelector('[data-testid=publishing-history]')?.innerText.includes('Deploy site') || document.querySelector('[data-testid=publishing-history]')?.innerText.includes('github-pages')",
+      'publishing history shows real seeded deployment/run',
+      30000
+    );
+
+    await browser.click('[data-testid=publishing-tab-runs]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=workflow-run-item]').length >= 2", 'workflow runs listed', 30000);
+    const runsText = await browser.evaluate("document.querySelector('[data-testid=workflow-runs-list]')?.innerText || ''");
+    assert.match(runsText, /Deploy site/);
+    assert.match(runsText, /Preview build/);
+
+    // Expand the successful deploy run to load real jobs/steps.
+    await browser.evaluate("(() => { const row = [...document.querySelectorAll('[data-testid=workflow-run-item]')].find((item) => /Deploy site/.test(item.innerText) && /success/i.test(item.innerText)); (row?.querySelector('[data-testid=workflow-run-detail], button') || row)?.click(); })()");
+    await browser.waitFor("document.querySelector('[data-testid=workflow-run-jobs]')?.innerText.includes('build')", 'workflow job details loaded', 30000);
+    const dispatchBefore = fake.workflowDispatches.length;
+    await browser.click('[data-testid=workflow-dispatch-deploy]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'deploy dispatch confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.workflowDispatches.length > dispatchBefore, 'deploy workflow dispatch recorded');
+    assert.equal(fake.workflowDispatches[fake.workflowDispatches.length - 1].workflowId, 10);
+    assert.equal(fake.workflowDispatches[fake.workflowDispatches.length - 1].ref, BRANCH);
+    // Wait for the dispatch handler's reload to finish before editing the next tab's form.
+    await browser.waitFor(
+      "document.querySelector('[data-testid=workflow-runs-notice]')?.innerText.includes('Workflow dispatched')",
+      'deploy dispatch finished refreshing runs',
+      30000
+    );
+
+    // Preview pull requests: real list + creating a preview branch/PR.
+    await browser.click('[data-testid=publishing-tab-previews]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=preview-pr-item]').length >= 1", 'preview PRs listed', 30000);
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=preview-pr-list]')?.innerText || ''"), /Docs preview E2E/);
+    await browser.fill('[data-testid=preview-pr-title]', 'Preview from E2E');
+    await browser.fill('[data-testid=preview-pr-branch]', 'e2e-preview-created');
+    const prsBefore = fake.pullRequests.length;
+    await browser.click('[data-testid=preview-pr-create]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'preview PR confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.pullRequests.length > prsBefore, 'preview pull request created');
+    assert.equal(fake.pullRequests[0].title, 'Preview from E2E');
+    assert.equal(fake.pullRequests[0].head.ref, 'e2e-preview-created');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=preview-pr-list]')?.innerText.includes('Preview from E2E')",
+      'preview PR creation finished refreshing list',
+      30000
+    );
+
+    // Scheduled publishing: queue an update with the page's current blob SHA.
+    await browser.click('[data-testid=publishing-tab-schedule]');
+    await browser.waitFor("!!document.querySelector('[data-testid=schedule-page]')", 'schedule form loaded', 30000);
+    const schedulePath = 'src/content/docs/voxelworld/guides/concepts.mdx';
+    await setSelect('[data-testid=schedule-page]', schedulePath);
+    await browser.fill('[data-testid=schedule-content]', '---\ntitle: Concepts scheduled\ndescription: Scheduled via e2e.\n---\n\n## Scheduled\n\nQueued body.\n');
+    await browser.fill('[data-testid=schedule-message]', 'docs: scheduled e2e concepts update');
+    await browser.click('[data-testid=schedule-save]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'schedule confirmation');
+    const scheduleConfirm = await browser.evaluate("document.querySelector('.ad-dialog')?.innerText || ''");
+    assert.match(scheduleConfirm, /scheduled-publish\.yml|expected/i);
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/schedule.json');
+      if (!file) return false;
+      try {
+        return JSON.parse(file.text).entries.some((entry) => entry.path === schedulePath && entry.expectedSha);
+      } catch {
+        return false;
+      }
+    }, 'schedule entry queued with expectedSha');
+    await browser.waitFor("document.querySelector('[data-testid=schedule-list]')?.innerText.includes('concepts.mdx')", 'schedule list shows queued entry', 30000);
+    const queued = JSON.parse(fake.getFile('.docs-cms/schedule.json').text).entries;
+    assert.equal(queued[0].message, 'docs: scheduled e2e concepts update');
+    await browser.screenshot(join(shots, '27-studio-publishing.png'));
+  });
+
+  await step('studio content: templates, snippets, reusable blocks, folders and page from template', async () => {
+    await browser.click('[data-testid=studio-tab-content]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-content]')", 'content module opened', 30000);
+    await browser.waitFor("document.querySelectorAll('[data-testid=template-item]').length > 0", 'templates listed', 30000);
+    const builtinCount = await browser.evaluate("document.querySelectorAll('[data-testid=template-item]').length");
+    assert.ok(builtinCount >= 5, 'builtin templates are visible');
+    await browser.click('[data-testid=template-new]');
+    await browser.waitFor("!!document.querySelector('[data-testid=template-form]')", 'template form opened');
+    await browser.fill('[data-testid=template-name]', 'E2E Callout Template');
+    await browser.fill('[data-testid=template-description]', 'Created by the end-to-end test.');
+    await browser.fill('[data-testid=template-category]', 'E2E');
+    await browser.fill('[data-testid=template-body]', '## Overview\n\nTemplate body created by e2e.\n');
+    await browser.click('[data-testid=template-save]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/templates.json');
+      return Boolean(file && /E2E Callout Template/.test(file.text));
+    }, 'custom template committed');
+    const templatesFile = JSON.parse(fake.getFile('.docs-cms/templates.json').text);
+    assert.equal(templatesFile.templates.length, 1);
+    // Wait for the save handler's refresh to re-render before switching tabs, so the next form isn't replaced mid-edit.
+    await browser.waitFor(
+      "[...document.querySelectorAll('[data-testid=template-page-template] option')].some((option) => /E2E Callout Template/.test(option.textContent || ''))",
+      'template library refreshed with the custom template',
+      30000
+    );
+
+    // Snippets tab: create a snippet.
+    await browser.click('[data-testid=content-tab-snippets]');
+    await browser.waitFor("!!document.querySelector('[data-testid=snippet-new]')", 'snippets tab loaded', 30000);
+    await browser.click('[data-testid=snippet-new]');
+    await browser.waitFor("!!document.querySelector('[data-testid=snippet-form]')", 'snippet form opened');
+    await browser.fill('[data-testid=snippet-name]', 'E2E Note Snippet');
+    await browser.fill('[data-testid=snippet-description]', 'Snippet saved by e2e.');
+    await browser.fill('[data-testid=snippet-category]', 'E2E');
+    await browser.fill('[data-testid=snippet-language]', 'markdown');
+    await browser.fill('[data-testid=snippet-tags]', 'e2e, note');
+    await browser.fill('[data-testid=snippet-content]', '> [!NOTE]\n> Snippet body from e2e.');
+    await browser.click('[data-testid=snippet-save]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/snippets.json');
+      return Boolean(file && /E2E Note Snippet/.test(file.text));
+    }, 'snippet committed');
+    await browser.waitFor("!!document.querySelector('[data-testid=snippet-item]')", 'snippet listed', 30000);
+
+    // Blocks tab: create a synchronized block and check its reference markup.
+    await browser.click('[data-testid=content-tab-blocks]');
+    await browser.waitFor("!!document.querySelector('[data-testid=block-new]')", 'blocks tab loaded', 30000);
+    await browser.click('[data-testid=block-new]');
+    await browser.waitFor("!!document.querySelector('[data-testid=block-form]')", 'block form opened');
+    await browser.fill('[data-testid=block-id]', 'e2e-note');
+    await browser.fill('[data-testid=block-name]', 'E2E Shared Note');
+    await browser.fill('[data-testid=block-description]', 'Shared block created by e2e.');
+    await browser.fill('[data-testid=block-content]', '**Shared E2E note** for build expansion.');
+    await browser.click('[data-testid=block-save]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/blocks.json');
+      return Boolean(file && /e2e-note/.test(file.text));
+    }, 'reusable block committed');
+    await browser.waitFor("document.querySelector('[data-testid=block-list]')?.innerText.includes('e2e-note')", 'block listed', 30000);
+    const blockMarkup = await browser.evaluate("document.querySelector('[data-testid=block-reference-markup]')?.innerText || ''");
+    assert.ok(blockMarkup.includes('data-shared-block="e2e-note"'), 'synchronized marker shown for build expansion');
+
+    // Folders tab: folder metadata list renders real folders.
+    await browser.click('[data-testid=content-tab-folders]');
+    await browser.waitFor("!!document.querySelector('[data-testid=folder-list]')", 'folder tab loaded', 30000);
+    const folderText = await browser.evaluate("document.querySelector('[data-testid=folder-list]').innerText");
+    assert.match(folderText, /guides/);
+
+    // Create a page from the custom template (guarded commit).
+    await browser.click('[data-testid=content-tab-templates]');
+    await browser.waitFor("!!document.querySelector('[data-testid=template-page-form]')", 'template page form visible');
+    const templateOptions = await browser.evaluate("[...document.querySelectorAll('[data-testid=template-page-template] option')].map((option) => ({ value: option.value, text: option.textContent || '' }))");
+    const customTemplate = templateOptions.find((option) => /E2E Callout Template/.test(option.text));
+    assert.ok(customTemplate, 'custom template appears in create-page selector');
+    await browser.fill('[data-testid=template-page-title]', 'E2E Templated Page');
+    await browser.fill('[data-testid=template-page-folder]', 'guides');
+    await browser.fill('[data-testid=template-page-filename]', 'e2e-templated-page');
+    await setSelect('[data-testid=template-page-template]', customTemplate.value);
+    const templatedPath = 'src/content/docs/voxelworld/guides/e2e-templated-page.mdx';
+    await browser.click('[data-testid=template-page-create]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'template page creation confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.files.has(templatedPath), 'templated page committed');
+    await browser.waitFor("!!document.querySelector('[data-testid=template-created-page]')", 'template creation result panel', 30000);
+    const templatedText = fake.getFile(templatedPath).text;
+    assert.match(templatedText, /title: E2E Templated Page/);
+    assert.match(templatedText, /Template body created by e2e/);
+    await browser.screenshot(join(shots, '28-studio-content.png'));
+  });
+
+  await step('studio health & graph: health findings, graph explorer and consistency/dependency panels', async () => {
+    await browser.click('[data-testid=studio-tab-health]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-health]')", 'health module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=health-summary]')", 'health summary computed', 30000);
+    const healthSummary = await browser.evaluate("document.querySelector('[data-testid=health-summary]').innerText");
+    assert.match(healthSummary, /Pages scanned|Errors|Warnings/i);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=health-issue-count]')"));
+    await browser.click('[data-testid=health-tab-graph]');
+    await browser.waitFor("!!document.querySelector('[data-testid=graph-panel]')", 'graph panel visible', 30000);
+    await browser.waitFor("document.querySelectorAll('[data-testid=graph-node]').length > 5", 'graph nodes rendered', 30000);
+    const nodeCount = await browser.evaluate("document.querySelectorAll('[data-testid=graph-node]').length");
+    assert.ok(nodeCount >= 10, 'graph draws real nodes');
+    assert.ok(await browser.evaluate("document.querySelectorAll('[data-testid=graph-edge]').length > 0"), 'graph draws real edges');
+    await browser.evaluate("document.querySelector('[data-testid=graph-node]').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
+    await browser.waitFor("!!document.querySelector('[data-testid=graph-detail-title]')", 'graph detail shown');
+    await browser.fill('[data-testid=graph-search]', 'blocks');
+    await browser.waitFor("document.querySelectorAll('[data-testid=graph-node]').length >= 1 && document.querySelectorAll('[data-testid=graph-node]').length < " + nodeCount, 'graph search filters nodes');
+    await browser.click('[data-testid=health-tab-consistency]');
+    await browser.waitFor("!!document.querySelector('[data-testid=consistency-panel]')", 'consistency panel visible', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=dependency-panel]')", 'dependency panel visible');
+    await browser.waitFor("!!document.querySelector('[data-testid=dependency-impact]')", 'dependency impact computed', 30000);
+    await browser.screenshot(join(shots, '29-studio-health.png'));
+  });
+
+  await step('studio collaboration: advisory roles, review request, comment and activity log', async () => {
+    await browser.click('[data-testid=studio-tab-collaboration]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-collaboration]')", 'collaboration module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=collab-security-note]')", 'security boundary note visible', 30000);
+    const securityText = await browser.evaluate("document.querySelector('[data-testid=collab-security-note]').innerText");
+    assert.match(securityText, /advisory|not a security boundary|GitHub/i);
+    assert.match(securityText, /e2e-user/);
+
+    // Keep the signed-in token actor as workspace owner before adding explicit members.
+    await browser.fill('[data-testid=collab-owner-login]', 'e2e-user');
+    await browser.click('[data-testid=collab-settings-save]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/collaboration.json');
+      if (!file) return false;
+      try {
+        return JSON.parse(file.text).ownerLogin === 'e2e-user';
+      } catch {
+        return false;
+      }
+    }, 'workspace owner committed');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=collab-owner-login]')?.disabled === false && document.querySelector('[data-testid=collab-owner-login]')?.value === 'e2e-user'",
+      'owner settings refreshed',
+      30000
+    );
+
+    await browser.fill('[data-testid=collab-member-login]', 'reviewer1');
+    await browser.fill('[data-testid=collab-member-name]', 'Reviewer One');
+    await setSelect('[data-testid=collab-member-role]', 'reviewer');
+    await browser.click('[data-testid=collab-member-save]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/collaboration.json');
+      return Boolean(file && /reviewer1/.test(file.text));
+    }, 'member saved to collaboration file');
+    await browser.waitFor("document.querySelector('[data-testid=collab-members]')?.innerText.includes('reviewer1')", 'member listed', 30000);
+
+    await browser.click('[data-testid=collab-tab-reviews]');
+    await browser.waitFor("!!document.querySelector('[data-testid=review-new-title]')", 'review form loaded', 30000);
+    await browser.fill('[data-testid=review-new-title]', 'E2E review of blocks guide');
+    await browser.fill('[data-testid=review-new-summary]', 'Please check the new E2E section.');
+    const reviewPageOptions = await browser.evaluate("[...document.querySelectorAll('[data-testid=review-new-path] option')].map((option) => option.value).filter(Boolean)");
+    if (reviewPageOptions.length) await setSelect('[data-testid=review-new-path]', reviewPageOptions[0]);
+    await browser.click('[data-testid=review-create]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/collaboration.json');
+      return Boolean(file && /E2E review of blocks guide/.test(file.text));
+    }, 'review request committed');
+    await browser.waitFor("!!document.querySelector('[data-testid=review-detail]')", 'review detail shown', 30000);
+    await browser.fill('[data-testid=review-note]', 'Looks good in e2e.');
+    await browser.click('[data-testid=review-submit-decision]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/collaboration.json');
+      if (!file) return false;
+      try {
+        return JSON.parse(file.text).reviews?.some((review) => review.decisions?.some((decision) => decision.decision === 'approved'));
+      } catch {
+        return false;
+      }
+    }, 'review approval committed');
+
+    await browser.click('[data-testid=collab-tab-comments]');
+    await browser.waitFor("!!document.querySelector('[data-testid=comment-new-body]')", 'comment form loaded', 30000);
+    await browser.fill('[data-testid=comment-new-body]', 'E2E comment on the blocks page.');
+    await browser.fill('[data-testid=comment-new-heading]', 'Overview');
+    await browser.click('[data-testid=comment-add]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/collaboration.json');
+      return Boolean(file && /E2E comment on the blocks page/.test(file.text));
+    }, 'comment committed');
+    await browser.waitFor("document.querySelector('[data-testid=comment-list]')?.innerText.includes('E2E comment on the blocks page')", 'comment listed', 30000);
+
+    await browser.click('[data-testid=collab-tab-activity]');
+    await browser.waitFor("document.querySelectorAll('[data-testid=activity-item]').length >= 3", 'activity events listed', 30000);
+    const activityText = await browser.evaluate("document.querySelector('[data-testid=activity-list]')?.innerText || ''");
+    assert.match(activityText, /review|comment|member|restored|recovered|Saved|Requested/i);
+    await browser.screenshot(join(shots, '30-studio-collaboration.png'));
+  });
+
+  await step('studio portability: import a Markdown file, export a project ZIP and create a full backup', async () => {
+    const importNotePath = join(shots, 'e2e-import-note.md');
+    writeFileSync(
+      importNotePath,
+      '---\ntitle: Imported E2E Note\ndescription: Imported by the end-to-end test.\n---\n\n## Imported section\n\nHello from the import test.\n'
+    );
+    await browser.click('[data-testid=studio-tab-portability]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-portability]')", 'portability module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=portability-tab-import]')", 'import tab visible', 30000);
+    const filesInput = await browser.evaluate("!!document.querySelector('[data-testid=import-files-input]')");
+    assert.ok(filesInput, 'individual files input exists');
+    await browser.setFileInput('[data-testid=import-files-input]', importNotePath);
+    await browser.waitFor("!!document.querySelector('[data-testid=import-plan]')", 'import plan computed', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=import-run]')", 'import action visible');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=import-run]').disabled"), false);
+    await browser.fill('[data-testid=import-target-folder]', 'guides');
+    await browser.waitFor("document.querySelector('[data-testid=import-files-table]')?.innerText.includes('guides/e2e-import-note')", 'import plan shows target path in guides folder', 30000);
+    const filesBeforeImport = fake.files.size;
+    await browser.click('[data-testid=import-run]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'import confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.files.size > filesBeforeImport, 'imported page committed');
+    await browser.waitFor("!!document.querySelector('[data-testid=import-result]')", 'import result panel', 30000);
+    const importedEntries = [...fake.files.keys()].filter((path) => path.includes('guides/e2e-import-note') && String(fake.getFile(path)?.text || '').includes('Hello from the import test'));
+    assert.ok(importedEntries.length >= 1, 'imported file exists in repository');
+
+    // Export tab: generate a real project ZIP and single-doc download.
+    await browser.click('[data-testid=portability-tab-export]');
+    await browser.waitFor("!!document.querySelector('[data-testid=export-scope]')", 'export tab loaded', 30000);
+    await setSelect('[data-testid=export-scope]', 'project');
+    await browser.click('[data-testid=export-download]');
+    await browser.waitFor("!!document.querySelector('[data-testid=export-result]')", 'export result panel appears', 30000);
+    const exportText = await browser.evaluate("document.querySelector('[data-testid=export-result]').innerText");
+    assert.match(exportText, /pages|assets|filename|\.zip/i);
+    await setSelect('[data-testid=export-scope]', 'page');
+    await browser.waitFor("document.querySelector('[data-testid=export-single-doc]')?.disabled === false", 'single document export available', 30000);
+    await browser.click('[data-testid=export-single-doc]');
+    await sleep(250);
+
+    // Backups tab: create a full backup and confirm result panel.
+    await browser.click('[data-testid=portability-tab-backups]');
+    await browser.waitFor("!!document.querySelector('[data-testid=backup-export]')", 'backup tab loaded', 30000);
+    await browser.click('[data-testid=backup-export]');
+    await browser.waitFor("!!document.querySelector('[data-testid=backup-result]')", 'backup result panel appears', 30000);
+    const backupText = await browser.evaluate("document.querySelector('[data-testid=backup-result]').innerText");
+    assert.match(backupText, /pages|assets|manifest|checksum|CRC|\.zip/i);
+    await browser.screenshot(join(shots, '31-studio-portability.png'));
+  });
+
+  await step('studio SEO: metadata save, repository audit, redirect manager, sitemap expected routes and navigation checks', async () => {
+    await browser.click('[data-testid=studio-tab-seo]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-seo]')", 'SEO module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=seo-tab-meta]')", 'SEO tabs visible', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=seo-meta-form]')", 'SEO metadata form loaded', 30000);
+    const seoPage = await browser.evaluate("document.querySelector('[data-testid=seo-meta-page]')?.value || ''");
+    assert.ok(seoPage.endsWith('.mdx') || seoPage.endsWith('.md'), 'SEO page selector has a real page');
+    await browser.fill('[data-testid=seo-meta-description]', 'SEO description written by the end-to-end test.');
+    await browser.click('[data-testid=seo-meta-save]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'SEO metadata save confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=seo-meta-status]')?.innerText.includes('Saved SEO metadata') || document.querySelector('#ad-status')?.innerText.includes('Saved SEO metadata')",
+      'SEO metadata saved',
+      30000
+    );
+    await waitUntil(() => {
+      const file = fake.getFile(seoPage);
+      return Boolean(file && file.text.includes('SEO description written by the end-to-end test.'));
+    }, 'SEO metadata committed to page source');
+    await waitUntil(() => fake.commits.some((commit) => /^docs: update SEO metadata for /.test(commit.message)), 'SEO metadata commit recorded');
+
+    await browser.click('[data-testid=seo-tab-checks]');
+    await browser.waitFor("!!document.querySelector('[data-testid=seo-check-panel]')", 'SEO check panel loaded', 30000);
+    const seoCheckSummary = await browser.evaluate("document.querySelector('[data-testid=seo-check-summary]')?.innerText || ''");
+    assert.match(seoCheckSummary, /Pages|Errors|Warnings|Issues/i);
+
+    await browser.click('[data-testid=seo-tab-redirects]');
+    await browser.waitFor("!!document.querySelector('[data-testid=redirect-panel]')", 'redirect manager loaded', 30000);
+    await browser.click('[data-testid=redirect-new]');
+    await browser.waitFor("!!document.querySelector('[data-testid=redirect-form]')", 'redirect form opened');
+    await browser.fill('[data-testid=redirect-source]', '/old-e2e-page/');
+    await browser.fill('[data-testid=redirect-destination]', '/voxelworld/');
+    await browser.fill('[data-testid=redirect-note]', 'E2E legacy link');
+    await browser.click('[data-testid=redirect-save]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'redirect save confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/redirects.json');
+      return Boolean(file && file.text.includes('old-e2e-page'));
+    }, 'redirect rule committed');
+    await browser.waitFor("document.querySelector('[data-testid=redirect-list]')?.innerText.includes('old-e2e-page')", 'redirect listed', 30000);
+    await browser.click('[data-testid=redirect-item-preview]');
+    await browser.waitFor("!!document.querySelector('[data-testid=redirect-preview]')", 'redirect HTML preview rendered');
+    const redirectPreview = await browser.evaluate("document.querySelector('[data-testid=redirect-preview]').innerText");
+    assert.match(redirectPreview, /http-equiv="refresh"/i);
+    assert.match(redirectPreview, /rel="canonical"/i);
+
+    await browser.click('[data-testid=seo-tab-sitemap]');
+    await browser.waitFor("!!document.querySelector('[data-testid=sitemap-panel]')", 'sitemap panel loaded', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=sitemap-inspect]')", 'sitemap inspect action visible');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=sitemap-expected]')"), 'expected route inventory rendered without network');
+    await browser.click('[data-testid=seo-tab-navigation]');
+    await browser.waitFor("!!document.querySelector('[data-testid=navigation-panel]')", 'navigation panel loaded', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=navigation-routes]')", 'route inventory rendered', 30000);
+    const navSummary = await browser.evaluate("document.querySelector('[data-testid=navigation-summary]')?.innerText || ''");
+    assert.ok(navSummary.length > 0, 'navigation summary shows real counts');
+    await browser.screenshot(join(shots, '32-studio-seo.png'));
+  });
+
+  await step('studio insights: real documentation KPIs, analytics unconfigured/session states and report exports', async () => {
+    await browser.click('[data-testid=studio-tab-insights]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-insights]')", 'insights module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=overview-kpi]')", 'documentation KPI cards computed', 30000);
+    const kpiText = await browser.evaluate("document.querySelector('[data-testid=overview-kpi]').innerText");
+    assert.match(kpiText, /Pages|Words|Reading/i);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=overview-content-performance]')"), 'content performance panel rendered');
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=performance-table]')"), 'content performance table rendered');
+
+    await browser.click('[data-testid=insights-tab-analytics]');
+    await browser.waitFor("!!document.querySelector('[data-testid=analytics-settings]')", 'analytics settings loaded', 30000);
+    const statusBefore = await browser.evaluate("document.querySelector('[data-testid=analytics-status]')?.innerText || ''");
+    assert.match(statusBefore, /not configured|unconfigured|provider/i);
+    await setSelect('[data-testid=analytics-provider]', 'plausible');
+    await browser.fill('[data-testid=analytics-site-id]', 'itsselinasoon.github.io');
+    const commitsBeforeSettings = fake.commits.length;
+    await browser.click('[data-testid=analytics-settings-save]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'analytics settings confirmation');
+    const settingsDialog = await browser.evaluate("document.querySelector('.ad-dialog')?.innerText || ''");
+    assert.match(settingsDialog, /tokens are never saved/i);
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.commits.length > commitsBeforeSettings + 1, 'analytics settings and activity committed');
+    const settingsFile = fake.getFile('.docs-cms/settings.json');
+    assert.ok(settingsFile, 'settings file exists');
+    const settingsJson = JSON.parse(settingsFile.text);
+    assert.equal(settingsJson.analytics.provider, 'plausible');
+    assert.equal(settingsJson.analytics.siteId, 'itsselinasoon.github.io');
+    assert.equal(JSON.stringify(settingsJson).includes('secret'), false, 'settings file never stores credentials');
+    await browser.waitFor(
+      "document.querySelector('[data-testid=insights-status]')?.innerText.includes('Analytics settings saved')",
+      'analytics settings save finished refreshing',
+      30000
+    );
+    await browser.waitFor("!!document.querySelector('[data-testid=analytics-fetch]')", 'analytics fetch button rendered', 30000);
+    // No session token: the real adapter reports unconfigured and makes no network request or fake numbers.
+    await browser.click('[data-testid=analytics-fetch]');
+    await browser.waitFor("!!document.querySelector('[data-testid=analytics-error]') || document.querySelector('[data-testid=analytics-snapshot]')?.innerText.length > 0", 'analytics fetch shows honest unconfigured state', 30000);
+    const snapshotText = await browser.evaluate("document.querySelector('[data-testid=analytics-snapshot]')?.innerText || ''");
+    assert.equal(/visitors|pageviews/i.test(snapshotText) && /\b[1-9]\d*\b/.test(snapshotText), false, 'no fabricated traffic numbers');
+
+    await browser.click('[data-testid=insights-tab-reports]');
+    await browser.waitFor("!!document.querySelector('[data-testid=report-builder]')", 'report builder loaded', 30000);
+    await setSelect('[data-testid=report-type]', 'overview');
+    await browser.click('[data-testid=report-generate]');
+    await browser.waitFor("!!document.querySelector('[data-testid=report-preview-document]')", 'report preview generated', 30000);
+    const previewText = await browser.evaluate("document.querySelector('[data-testid=report-preview-document]').innerText");
+    assert.match(previewText, /Generated|table|Documentation/i);
+    await browser.click('[data-testid=report-export-csv]');
+    await browser.waitFor("document.querySelector('[data-testid=report-export-result]')?.innerText.includes('Downloaded')", 'CSV report export recorded', 30000);
+    await browser.click('[data-testid=report-export-pdf]');
+    await browser.waitFor("document.querySelector('[data-testid=report-export-result]')?.innerText.includes('.pdf')", 'PDF report export recorded', 30000);
+    await browser.screenshot(join(shots, '33-studio-insights.png'));
+  });
+
+  await step('studio automation: rule create, evaluation preview, workflow dispatch, run history, schedule overview and webhook helpers', async () => {
+    const seededRun = {
+      version: 1,
+      runs: [
+        {
+          id: 'run_e2e_scheduled',
+          ruleId: 'rule_e2e_scheduled',
+          ruleName: 'E2E scheduled report',
+          action: 'report',
+          trigger: 'schedule',
+          status: 'success',
+          summary: 'Documentation report: 21 pages, 0 total findings.',
+          details: 'Seeded run history for the end-to-end test.',
+          at: '2026-12-18T06:17:00.000Z',
+        },
+      ],
+    };
+    const seededRuns = await fake.handle(
+      'PUT',
+      'https://api.github.com/repos/' + REPO + '/contents/.docs-cms/automation-runs.json',
+      JSON.stringify({
+        message: 'chore(cms): seed automation run history',
+        content: Buffer.from(JSON.stringify(seededRun, null, 2) + '\n', 'utf8').toString('base64'),
+        branch: BRANCH,
+      })
+    );
+    assert.equal(seededRuns.status, 200);
+
+    await browser.click('[data-testid=studio-tab-automation]');
+    await browser.waitFor("!!document.querySelector('[data-testid=studio-module-automation]')", 'automation module opened', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-tabs]')", 'automation tabs loaded', 30000);
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-rule-list]')", 'automation rules panel loaded', 30000);
+    await browser.click('[data-testid=automation-rule-new]');
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-rule-form-panel]')", 'automation rule form opened');
+    await browser.fill('[data-testid=automation-rule-name]', 'E2E scheduled report');
+    await browser.fill('[data-testid=automation-rule-description]', 'Created by the end-to-end test.');
+    await setSelect('[data-testid=automation-rule-trigger]', 'schedule');
+    await browser.fill('[data-testid=automation-rule-schedule]', '0 6 * * *');
+    await browser.waitFor("document.querySelector('[data-testid=automation-rule-schedule-next]')?.innerText.includes('Next run')", 'cron next-run hint computed');
+    await setSelect('[data-testid=automation-rule-action]', 'report');
+    await browser.click('[data-testid=automation-rule-validate]');
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-rule-valid]')", 'rule validation preview passes');
+    await browser.click('[data-testid=automation-rule-save]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'automation rule save confirmation');
+    const ruleConfirm = await browser.evaluate("document.querySelector('.ad-dialog')?.innerText || ''");
+    assert.match(ruleConfirm, /cms-automation\.yml|GitHub Actions/i);
+    assert.match(ruleConfirm, /nothing executes from this browser/i);
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => {
+      const file = fake.getFile('.docs-cms/automation.json');
+      return Boolean(file && /E2E scheduled report/.test(file.text));
+    }, 'automation rule committed');
+    await browser.waitFor("document.querySelector('[data-testid=automation-rule-list]')?.innerText.includes('E2E scheduled report')", 'saved rule listed', 30000);
+    const automationFile = JSON.parse(fake.getFile('.docs-cms/automation.json').text);
+    assert.equal(automationFile.rules.length, 1);
+    assert.equal(automationFile.rules[0].trigger, 'schedule');
+    assert.equal(automationFile.rules[0].action, 'report');
+
+    // Local evaluation preview (no actions executed).
+    await browser.click('[data-testid=automation-evaluate]');
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-evaluate-results]')", 'evaluation preview rendered', 30000);
+    await browser.waitFor("document.querySelector('[data-testid=automation-evaluate-results]')?.innerText.includes('E2E scheduled report')", 'evaluation lists the saved rule', 30000);
+
+    // Real manual workflow dispatch through the GitHub API client.
+    const dispatchesBefore = fake.workflowDispatches.length;
+    await browser.click('[data-testid=automation-dispatch-workflow]');
+    await browser.waitFor("!!document.querySelector('[data-testid=dialog-confirm]')", 'automation dispatch confirmation');
+    await browser.click('[data-testid=dialog-confirm]');
+    await waitUntil(() => fake.workflowDispatches.length > dispatchesBefore, 'automation workflow dispatched');
+    const lastDispatch = fake.workflowDispatches[fake.workflowDispatches.length - 1];
+    assert.equal(lastDispatch.workflowId, 40);
+    assert.equal(lastDispatch.ref, BRANCH);
+    assert.deepEqual(lastDispatch.inputs, { trigger: 'manual' });
+    await browser.waitFor("document.querySelector('[data-testid=automation-workflow-status]')?.innerText.includes('cms-automation.yml')", 'workflow status shown', 15000);
+
+    // Run history shows real seeded repository records (no fake browser execution).
+    await browser.click('[data-testid=automation-tab-runs]');
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-runs-panel]')", 'run history panel loaded', 30000);
+    await browser.waitFor("document.querySelector('[data-testid=automation-run-list]')?.innerText.includes('E2E scheduled report')", 'run history lists seeded run', 30000);
+    assert.match(await browser.evaluate("document.querySelector('[data-testid=automation-run-list]').innerText"), /success/i);
+
+    // Schedule overview links to the queued page update created in the Publishing step.
+    await browser.click('[data-testid=automation-tab-schedule]');
+    await browser.waitFor("!!document.querySelector('[data-testid=automation-schedule-panel]')", 'schedule overview panel loaded', 30000);
+    await browser.waitFor("document.querySelector('[data-testid=automation-schedule-list]')?.innerText.includes('concepts.mdx')", 'queued scheduled page shown', 30000);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=automation-schedule-summary]')"));
+
+    // Webhook helpers: local signature verification (valid + invalid) and event classification.
+    await browser.click('[data-testid=automation-tab-webhooks]');
+    await browser.waitFor("!!document.querySelector('[data-testid=webhook-verify-panel]')", 'webhook helpers loaded', 30000);
+    assert.ok(await browser.evaluate("!!document.querySelector('[data-testid=webhook-infrastructure-panel]')"));
+    const rawBody = '{"event":"e2e","ok":true}';
+    const webhookSecret = 'e2e-webhook-secret-value';
+    const validSignature = 'sha256=' + createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+    await browser.fill('[data-testid=webhook-verify-payload]', rawBody);
+    await browser.fill('[data-testid=webhook-verify-signature]', validSignature);
+    await browser.fill('[data-testid=webhook-verify-secret]', webhookSecret);
+    await browser.click('[data-testid=webhook-verify-run]');
+    await browser.waitFor("!!document.querySelector('[data-testid=webhook-verify-valid]')", 'valid signature verified locally');
+    await browser.fill('[data-testid=webhook-verify-signature]', 'sha256=' + '0'.repeat(64));
+    await browser.click('[data-testid=webhook-verify-run]');
+    await browser.waitFor("!!document.querySelector('[data-testid=webhook-verify-invalid]')", 'invalid signature rejected locally');
+    assert.equal(await browser.evaluate("document.querySelector('[data-testid=webhook-verify-secret]').value") !== '', true);
+    await browser.click('[data-testid=webhook-verify-clear-secret]');
+    await browser.waitFor("document.querySelector('[data-testid=webhook-verify-secret]').value === ''", 'webhook secret cleared from memory form');
+
+    await browser.fill('[data-testid=webhook-event-name]', 'push');
+    await browser.fill('[data-testid=webhook-event-input]', JSON.stringify({ ref: 'refs/heads/main', after: 'abcdef1234567890', commits: [{}, {}], repository: { full_name: REPO }, sender: { login: 'e2e-user' } }));
+    await browser.click('[data-testid=webhook-event-classify]');
+    await browser.waitFor("document.querySelector('[data-testid=webhook-event-result]')?.innerText.includes('Normalized push event')", 'webhook event classified locally', 30000);
+    const eventResultText = await browser.evaluate("document.querySelector('[data-testid=webhook-event-result]').innerText");
+    assert.match(eventResultText, /Push to main by e2e-user/i);
+    assert.match(eventResultText, /Trigger/i);
+    await browser.screenshot(join(shots, '34-studio-automation.png'));
+  });
+
   await step('report no browser runtime errors', async () => {
     const relevant = browser.pageErrors.concat(browser.consoleErrors).filter((text) => !text.includes('[vite]'));
     assert.deepEqual(relevant, []);
@@ -1602,6 +2703,9 @@ try {
       if (status) log('  status: ' + status);
       const workspace = await browser.evaluate("(document.querySelector('[data-testid=workspace]')?.innerText || '').slice(0, 600)");
       if (workspace) log('  workspace: ' + workspace);
+      const studio = await browser.evaluate("(document.querySelector('[data-testid^=studio-module-]')?.innerText || '').slice(0, 1400)");
+      if (studio) log('  studio: ' + studio);
+      log('  recent fake requests: ' + fake.requests.slice(-20).map((request) => request.method + ' ' + request.url).join('\n    '));
       const where = await browser.evaluate("location.href + ' | ' + document.body.innerText.slice(0, 500).replace(/\\s+/g, ' ')");
       log('  page: ' + where);
     } catch (err) {

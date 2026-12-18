@@ -33,6 +33,8 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+let bubbleToolbarInstance = 0;
+
 export function createBubbleToolbar(
   editor: Editor,
   _mount: HTMLElement,
@@ -41,6 +43,8 @@ export function createBubbleToolbar(
   let destroyed = false;
   let shown = false;
   let frame: number | null = null;
+  let blurTimer: number | null = null;
+  const paletteId = 'ad-bubble-colours-' + String(++bubbleToolbarInstance);
 
   const root = el('div', {
     class: 'ad-bubble-toolbar',
@@ -80,7 +84,7 @@ export function createBubbleToolbar(
   addButton('bubble-strike', 'Strikethrough (Ctrl+Shift+X)', iconSvg('strike'), () => editor.chain().focus().toggleStrike().run(), () => editor.isActive('strike'));
   addButton('bubble-code', 'Inline code', iconSvg('code'), () => editor.chain().focus().toggleCode().run(), () => editor.isActive('code'));
   addButton('bubble-highlight', 'Highlight', iconSvg('highlight'), () => editor.chain().focus().toggleMark('highlight').run(), () => editor.isActive('highlight'));
-  addButton('bubble-link', 'Link (Ctrl+K)', iconSvg('link'), () => handlers.openLink(), () => editor.isActive('link'));
+  addButton('bubble-link', 'Link (Ctrl+Shift+K)', iconSvg('link'), () => handlers.openLink(), () => editor.isActive('link'));
 
   // Colour popover
   const colourWrap = el('span', { class: 'ad-bubble-colour-wrap' });
@@ -91,14 +95,24 @@ export function createBubbleToolbar(
     'aria-label': 'Text colour',
     'aria-haspopup': 'menu',
     'aria-expanded': 'false',
+    'aria-controls': paletteId,
     'data-testid': 'bubble-color',
   });
   colourButton.innerHTML = iconSvg('color');
-  const palette = el('div', { class: 'ad-bubble-colours', role: 'menu', 'aria-label': 'Text colour', hidden: true });
+  const palette = el('div', {
+    class: 'ad-bubble-colours',
+    id: paletteId,
+    role: 'menu',
+    'aria-label': 'Text colour',
+    hidden: true,
+  });
+  const swatches: Array<{ button: HTMLButtonElement; value: string }> = [];
   for (const [value, label] of COLOURS) {
     const swatch = el('button', {
       type: 'button',
       class: 'ad-bubble-swatch',
+      role: 'menuitemradio',
+      'aria-checked': 'false',
       title: label,
       'aria-label': label,
       'data-testid': 'bubble-colour-' + (value ? value.replace('#', '') : 'default'),
@@ -113,12 +127,53 @@ export function createBubbleToolbar(
       colourButton.setAttribute('aria-expanded', 'false');
       refresh();
     });
+    swatches.push({ button: swatch, value: value.toLowerCase() });
     palette.append(swatch);
   }
+  const paletteButtons = (): HTMLButtonElement[] => swatches.map((entry) => entry.button);
+  const closePalette = (focusTrigger: boolean): void => {
+    palette.hidden = true;
+    colourButton.setAttribute('aria-expanded', 'false');
+    if (focusTrigger) colourButton.focus();
+  };
+  const openPalette = (focusFirst: boolean): void => {
+    palette.hidden = false;
+    colourButton.setAttribute('aria-expanded', 'true');
+    if (focusFirst) {
+      const checked = swatches.find((entry) => entry.button.getAttribute('aria-checked') === 'true');
+      (checked?.button ?? swatches[0]?.button)?.focus();
+    }
+  };
   colourButton.addEventListener('click', (event) => {
     event.preventDefault();
-    palette.hidden = !palette.hidden;
-    colourButton.setAttribute('aria-expanded', palette.hidden ? 'false' : 'true');
+    if (palette.hidden) openPalette(false);
+    else closePalette(false);
+  });
+  colourButton.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openPalette(true);
+      if (event.key === 'ArrowUp') swatches[swatches.length - 1]?.button.focus();
+    }
+  });
+  palette.addEventListener('keydown', (event) => {
+    const list = paletteButtons();
+    const current = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closePalette(true);
+      return;
+    }
+    let next = -1;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1 + list.length) % list.length;
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (current - 1 + list.length) % list.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = list.length - 1;
+    if (next >= 0) {
+      event.preventDefault();
+      list[next]?.focus();
+    }
   });
   colourWrap.append(colourButton, palette);
   root.append(colourWrap);
@@ -135,9 +190,36 @@ export function createBubbleToolbar(
   root.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      palette.hidden = true;
-      colourButton.setAttribute('aria-expanded', 'false');
+      if (!palette.hidden) {
+        closePalette(true);
+        return;
+      }
       editor.commands.focus();
+      return;
+    }
+    if (palette.contains(event.target as Node)) return;
+    if (event.target instanceof HTMLButtonElement && (event.key === 'ArrowRight' || event.key === 'ArrowLeft' || event.key === 'Home' || event.key === 'End')) {
+      const list = Array.from(root.querySelectorAll<HTMLButtonElement>('button:not([disabled])')).filter(
+        (button) => button.offsetParent !== null
+      );
+      const current = list.indexOf(event.target);
+      if (current < 0 || !list.length) return;
+      event.preventDefault();
+      const next =
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? list.length - 1
+            : (current + (event.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
+      list[next]?.focus();
+    }
+  });
+  root.addEventListener('focusin', (event) => {
+    if (event.target instanceof HTMLButtonElement) {
+      root.querySelectorAll<HTMLButtonElement>('.ad-bubble-btn, .ad-bubble-swatch').forEach((button) => {
+        if (button === event.target) button.removeAttribute('tabindex');
+        else if (button.tabIndex === 0) button.tabIndex = -1;
+      });
     }
   });
 
@@ -147,6 +229,12 @@ export function createBubbleToolbar(
     palette.hidden = true;
     colourButton.setAttribute('aria-expanded', 'false');
   };
+
+  // Roving tabindex within the toolbar (arrow keys move between controls).
+  const initialButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('.ad-bubble-btn'));
+  initialButtons.forEach((button, index) => {
+    button.tabIndex = index === 0 ? 0 : -1;
+  });
 
   const canShow = (): boolean => {
     if (destroyed || editor.isDestroyed || !editor.isEditable) return false;
@@ -183,6 +271,10 @@ export function createBubbleToolbar(
                           : 'bold'
       );
       setPressed(button, active);
+    }
+    const currentColor = String((editor.getAttributes('textStyle') as { color?: unknown }).color ?? '').toLowerCase();
+    for (const swatch of swatches) {
+      swatch.button.setAttribute('aria-checked', swatch.value === currentColor ? 'true' : 'false');
     }
   };
 
@@ -234,7 +326,9 @@ export function createBubbleToolbar(
   };
   const onBlur = (): void => {
     // Keep visible while the user interacts with the toolbar itself.
-    window.setTimeout(() => {
+    if (blurTimer !== null) window.clearTimeout(blurTimer);
+    blurTimer = window.setTimeout(() => {
+      blurTimer = null;
       if (destroyed) return;
       if (root.contains(document.activeElement)) return;
       if (!editor.isFocused) hide();
@@ -262,6 +356,7 @@ export function createBubbleToolbar(
       if (destroyed) return;
       destroyed = true;
       if (frame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+      if (blurTimer !== null) window.clearTimeout(blurTimer);
       editor.off('selectionUpdate', onSelection);
       editor.off('transaction', onTransaction);
       editor.off('focus', onFocus);

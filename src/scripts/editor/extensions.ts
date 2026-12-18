@@ -205,7 +205,7 @@ function createMdxBlockExtension(hooks: EditorHooks) {
   });
 }
 
-function createMdxImportExtension() {
+function createMdxImportExtension(hooks: EditorHooks) {
   return Node.create({
     name: NODE.mdxImport,
     group: 'block',
@@ -235,7 +235,8 @@ function createShortcutExtension(hooks: EditorHooks) {
       const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => () =>
         this.editor.chain().focus().setHeading({ level }).run();
       return {
-        'Mod-k': () => {
+        // Ctrl/Cmd+K is reserved for the global command palette; the editor link dialog uses Shift+K.
+        'Mod-Shift-k': () => {
           hooks.openLink();
           return true;
         },
@@ -252,6 +253,8 @@ function createShortcutExtension(hooks: EditorHooks) {
         // Slash menu navigation takes precedence while the menu is open.
         ArrowDown: () => hooks.slashKey('ArrowDown'),
         ArrowUp: () => hooks.slashKey('ArrowUp'),
+        Home: () => hooks.slashKey('Home'),
+        End: () => hooks.slashKey('End'),
         Enter: () => hooks.slashKey('Enter'),
         Tab: () => hooks.slashKey('Tab'),
         Escape: () => hooks.slashKey('Escape'),
@@ -279,7 +282,7 @@ export function buildEditorExtensions(hooks: EditorHooks): Extensions {
     createImageExtension(hooks),
     createAdmonitionExtension(),
     createMdxBlockExtension(hooks),
-    createMdxImportExtension(),
+    createMdxImportExtension(hooks),
     TableKit.configure({ table: { resizable: false, allowTableNodeSelection: true } }),
     TaskList,
     TaskItem.configure({ nested: true }),

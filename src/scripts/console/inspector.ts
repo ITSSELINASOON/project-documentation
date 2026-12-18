@@ -61,9 +61,13 @@ function normaliseMeta(raw: PageMeta): PageMeta {
   };
 }
 
+let inspectorInstance = 0;
+
 export function createInspector(initialMeta: PageMeta, handlers: InspectorHandlers): InspectorController {
   let mode: MetaMode = 'form';
   let formMeta: PageMeta = normaliseMeta(initialMeta);
+  let invalidControl: HTMLElement | null = null;
+  const formErrorId = 'ad-metadata-error-' + String(++inspectorInstance);
 
   /* ------------------------------------------------------------- analysis */
   const statValues: Record<string, HTMLElement> = {};
@@ -94,6 +98,8 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
   const validationSummary = el('p', {
     class: 'ad-inspector-summary',
     'data-testid': 'validation-summary',
+    role: 'status',
+    'aria-live': 'polite',
     text: 'No issues detected.',
   });
   const validationList = el('ul', { class: 'ad-validation-list', 'data-testid': 'validation-list' });
@@ -109,6 +115,8 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
   const draftState = el('p', {
     class: 'ad-inspector-draft-state',
     'data-testid': 'inspector-draft-state',
+    role: 'status',
+    'aria-live': 'polite',
     text: 'Saved to GitHub; no local draft.',
   });
   const draftDetail = el('p', { class: 'ad-inspector-note', 'data-testid': 'inspector-draft-detail' });
@@ -200,7 +208,7 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
     label: 'Hero image path',
   });
   const preservedList = el('ul', { class: 'ad-preserved', 'data-testid': 'preserved-frontmatter' });
-  const formError = el('p', { class: 'ad-error', 'data-testid': 'metadata-error', role: 'alert' });
+  const formError = el('p', { class: 'ad-error', id: formErrorId, 'data-testid': 'metadata-error', role: 'alert' });
   const yamlInput = el('textarea', {
     class: 'ad-textarea ad-yaml-textarea',
     rows: 14,
@@ -272,7 +280,16 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
   );
 
   /* --------------------------------------------------------------- helpers */
-  const showError = (message: string): void => {
+  const showError = (message: string, control?: HTMLElement | null): void => {
+    if (invalidControl && (invalidControl !== control || !message)) {
+      invalidControl.removeAttribute('aria-invalid');
+      invalidControl.removeAttribute('aria-describedby');
+    }
+    invalidControl = message && control ? control : null;
+    if (invalidControl) {
+      invalidControl.setAttribute('aria-invalid', 'true');
+      invalidControl.setAttribute('aria-describedby', formErrorId);
+    }
     formError.textContent = message;
     formError.hidden = !message;
   };
@@ -349,19 +366,20 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
         yamlInput.value = applyMeta(state.frontmatter, readForm(), state.snapshotMeta);
         updatePreserved(yamlInput.value);
       } catch (err) {
-        showError(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        showError(message, message.toLowerCase().includes('order') ? sidebarOrder : title);
         return;
       }
     } else {
       const problem = validateFrontmatterText(yamlInput.value);
       if (problem) {
-        showError(problem);
+        showError(problem, yamlInput);
         return;
       }
       try {
         fillForm(readMeta(yamlInput.value));
       } catch (err) {
-        showError(err instanceof Error ? err.message : String(err));
+        showError(err instanceof Error ? err.message : String(err), yamlInput);
         return;
       }
     }
@@ -383,20 +401,20 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
       const next = readForm();
       const invalid = validateFormMeta(next);
       if (invalid) {
-        showError(invalid);
+        showError(invalid, invalid.includes('order') ? sidebarOrder : title);
         return;
       }
       try {
         handlers.onApplyMeta(next);
         fillForm(next);
       } catch (err) {
-        showError(err instanceof Error ? err.message : String(err));
+        showError(err instanceof Error ? err.message : String(err), title);
       }
       return;
     }
     const problem = validateFrontmatterText(yamlInput.value);
     if (problem) {
-      showError(problem);
+      showError(problem, yamlInput);
       return;
     }
     try {
@@ -404,7 +422,7 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
       fillForm(applied);
       updatePreserved(yamlInput.value);
     } catch (err) {
-      showError(err instanceof Error ? err.message : String(err));
+      showError(err instanceof Error ? err.message : String(err), yamlInput);
     }
   });
 
@@ -468,10 +486,11 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
       statValues['stat-reading'].textContent = s.readingMinutes ? s.readingMinutes + ' min' : '—';
       const errors = analysis.issues.filter((issue) => issue.level === 'error').length;
       const warnings = analysis.issues.filter((issue) => issue.level === 'warning').length;
-      validationSummary.textContent =
+      const nextSummary =
         errors || warnings
           ? errors + ' error' + (errors === 1 ? '' : 's') + ' · ' + warnings + ' warning' + (warnings === 1 ? '' : 's')
           : 'No issues detected.';
+      if (validationSummary.textContent !== nextSummary) validationSummary.textContent = nextSummary;
       validationSummary.className = 'ad-inspector-summary' + (errors ? ' is-error' : warnings ? ' is-warning' : ' is-ok');
       validationList.replaceChildren();
       for (const issue of analysis.issues) {
@@ -501,9 +520,9 @@ export function createInspector(initialMeta: PageMeta, handlers: InspectorHandle
           )
         );
       }
-      draftState.textContent = analysis.draft.label;
+      if (draftState.textContent !== analysis.draft.label) draftState.textContent = analysis.draft.label;
       draftState.className = 'ad-inspector-draft-state is-' + analysis.draft.tone;
-      draftDetail.textContent = analysis.draft.detail;
+      if (draftDetail.textContent !== analysis.draft.detail) draftDetail.textContent = analysis.draft.detail;
     },
     focusTitle() {
       if (mode !== 'form') setMode('form');

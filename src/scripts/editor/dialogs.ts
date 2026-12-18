@@ -44,9 +44,11 @@ interface DialogOptions {
 }
 
 const FOCUSABLE = 'button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])';
+let dialogInstance = 0;
 
 export function openDialog(options: DialogOptions): void {
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const titleId = 'ad-dialog-title-' + String(++dialogInstance);
 
   const error = el('p', { class: 'ad-dialog-error', role: 'alert' });
   error.hidden = true;
@@ -55,10 +57,10 @@ export function openDialog(options: DialogOptions): void {
     class: 'ad-dialog',
     role: 'dialog',
     'aria-modal': 'true',
-    'aria-label': options.title,
+    'aria-labelledby': titleId,
     tabindex: '-1',
   });
-  panel.append(el('h2', { class: 'ad-dialog-title', text: options.title }));
+  panel.append(el('h2', { class: 'ad-dialog-title', id: titleId, text: options.title }));
 
   const body = el('div', { class: 'ad-dialog-body' });
   if (options.description) body.append(el('p', { class: 'ad-dialog-desc', text: options.description }));
@@ -136,7 +138,7 @@ export function openDialog(options: DialogOptions): void {
     }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (!panel.contains(document.activeElement)) {
+    if (document.activeElement === panel || !panel.contains(document.activeElement)) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     } else if (event.shiftKey && document.activeElement === first) {
@@ -445,6 +447,7 @@ export interface ImageDialogOptions {
 }
 
 type ImageTab = 'upload' | 'library' | 'url';
+let imageDialogInstance = 0;
 
 /**
  * Insert image dialog (Upload / Library / URL) and image properties dialog
@@ -456,6 +459,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
   const initial = options.initial ?? {};
   const content = el('div', { class: 'ad-dialog-stack' });
   let activeTab: ImageTab = 'upload';
+  const tabPrefix = 'ad-image-tab-' + String(++imageDialogInstance);
 
   const tabs = el('div', { class: 'ad-dialog-tabs', role: 'tablist', 'aria-label': 'Image source' });
   if (mode === 'insert') {
@@ -465,11 +469,15 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
       ['url', 'From URL', 'image-tab-url'],
     ];
     for (const [tab, label, testid] of tabSpecs) {
+      const active = tab === activeTab;
       const button = el('button', {
         type: 'button',
-        class: 'ad-dialog-tab is-active',
+        class: 'ad-dialog-tab' + (active ? ' is-active' : ''),
+        id: tabPrefix + '-tab-' + tab,
         role: 'tab',
-        'aria-selected': 'true',
+        'aria-selected': active ? 'true' : 'false',
+        'aria-controls': tabPrefix + '-panel-' + tab,
+        tabindex: active ? '0' : '-1',
         'data-testid': testid,
         text: label,
       });
@@ -477,6 +485,22 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
       button.addEventListener('click', () => setTab(tab));
       tabs.append(button);
     }
+    tabs.addEventListener('keydown', (event) => {
+      const tabButtons = Array.from(tabs.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const current = tabButtons.indexOf(document.activeElement as HTMLButtonElement);
+      if (current < 0) return;
+      let next = -1;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1) % tabButtons.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (current - 1 + tabButtons.length) % tabButtons.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = tabButtons.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      const target = tabButtons[next];
+      target.focus();
+      const tab = target.dataset.tab as ImageTab | undefined;
+      if (tab) setTab(tab);
+    });
     content.append(tabs);
   }
 
@@ -494,14 +518,33 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
     el('span', { class: 'ad-drop-zone-hint', text: 'PNG, JPEG, WebP, GIF or AVIF · stored next to the page in images/, up to 8 MB.' }),
     fileInput
   );
-  const uploadPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-upload' });
+  const uploadPanel = el('div', {
+    class: 'ad-dialog-panel',
+    id: tabPrefix + '-panel-upload',
+    role: 'tabpanel',
+    'aria-labelledby': tabPrefix + '-tab-upload',
+    'data-testid': 'image-panel-upload',
+  });
   uploadPanel.append(dropZone);
 
   /* ------------------------------------------------------------- library */
   const librarySearch = textInput({ placeholder: 'Search repository images…', testid: 'image-library-search', label: 'Search images' });
-  const libraryStatus = el('p', { class: 'ad-dialog-hint', 'data-testid': 'image-library-status', text: 'Switch to Repository to load images from this project.' });
+  const libraryStatus = el('p', {
+    class: 'ad-dialog-hint',
+    'data-testid': 'image-library-status',
+    role: 'status',
+    'aria-live': 'polite',
+    text: 'Switch to Repository to load images from this project.',
+  });
   const libraryGrid = el('div', { class: 'ad-image-library', 'data-testid': 'image-library-grid' });
-  const libraryPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-library', hidden: true });
+  const libraryPanel = el('div', {
+    class: 'ad-dialog-panel',
+    id: tabPrefix + '-panel-library',
+    role: 'tabpanel',
+    'aria-labelledby': tabPrefix + '-tab-library',
+    'data-testid': 'image-panel-library',
+    hidden: true,
+  });
   libraryPanel.append(field('Search', librarySearch), libraryStatus, libraryGrid);
 
   /* ----------------------------------------------------------------- url */
@@ -511,7 +554,14 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
     testid: 'image-url',
     label: 'Image URL',
   });
-  const urlPanel = el('div', { class: 'ad-dialog-panel', 'data-testid': 'image-panel-url', hidden: true });
+  const urlPanel = el('div', {
+    class: 'ad-dialog-panel',
+    id: tabPrefix + '-panel-url',
+    role: 'tabpanel',
+    'aria-labelledby': tabPrefix + '-tab-url',
+    'data-testid': 'image-panel-url',
+    hidden: true,
+  });
   urlPanel.append(field('Image URL', urlInput, 'Remote images are allowed but repository images are safer: the console warns about remote sources on save.'));
 
   /* -------------------------------------------------------- edit source */
@@ -546,6 +596,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
     testid: 'image-alt',
     label: 'Alt text',
   });
+  if (mode === 'insert') altInput.setAttribute('aria-required', 'true');
   const titleInput = textInput({
     value: typeof initial.title === 'string' ? initial.title : '',
     placeholder: 'Optional tooltip (title attribute)',
@@ -613,6 +664,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
   let selectedAsset: EditorAsset | null = null;
   const renderLibrary = (): void => {
     libraryGrid.replaceChildren();
+    libraryStatus.classList.remove('is-error');
     if (!options.listAssets) {
       libraryStatus.textContent = 'The repository asset library is unavailable in this context. Use Upload or From URL.';
       return;
@@ -636,6 +688,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
       const button = el('button', {
         type: 'button',
         class: 'ad-image-library-item' + (selectedAsset?.path === asset.path ? ' is-selected' : ''),
+        'aria-pressed': selectedAsset?.path === asset.path ? 'true' : 'false',
         'data-testid': 'image-library-item',
         'data-path': asset.path,
         title: asset.path,
@@ -656,7 +709,9 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
         previewWrap.hidden = false;
         if (!altInput.value.trim()) altInput.value = prettifyFileName(asset.name);
         for (const item of Array.from(libraryGrid.querySelectorAll<HTMLElement>('.ad-image-library-item'))) {
-          item.classList.toggle('is-selected', item.dataset.path === asset.path);
+          const selected = item.dataset.path === asset.path;
+          item.classList.toggle('is-selected', selected);
+          item.setAttribute('aria-pressed', selected ? 'true' : 'false');
         }
       });
       libraryGrid.append(button);
@@ -694,6 +749,7 @@ export function openImageDialog(editor: Editor, upload: UploadImage, options: Im
       const active = button.dataset.tab === tab;
       button.classList.toggle('is-active', active);
       button.setAttribute('aria-selected', active ? 'true' : 'false');
+      button.tabIndex = active ? 0 : -1;
     }
     uploadPanel.hidden = tab !== 'upload';
     libraryPanel.hidden = tab !== 'library';
@@ -967,13 +1023,13 @@ export function openCodeBlockDialog(editor: Editor): void {
         title: titleInput.value.trim() || null,
         highlights: rawHighlights || null,
       });
-      const value = language.value || null;
+      const value = language.value || '';
       if (active) {
-        editor.chain().focus().updateAttributes('codeBlock', { language: value, meta }).run();
+        editor.chain().focus().updateAttributes('codeBlock', { language: value || null, meta }).run();
         return true;
       }
       if (!editor.chain().focus().setCodeBlock({ language: value }).updateAttributes('codeBlock', { meta }).run()) {
-        editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: value, meta } }).run();
+        editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: value || null, meta } }).run();
       }
       return true;
     },

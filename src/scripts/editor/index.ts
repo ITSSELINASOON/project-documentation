@@ -255,7 +255,7 @@ export function createEditorRuntime(options: EditorRuntimeOptions): EditorRuntim
         editor.chain().focus().setHorizontalRule().run();
         return;
       case 'code-block':
-        if (!editor.chain().focus().setCodeBlock({ language: null }).run()) {
+        if (!editor.chain().focus().setCodeBlock({ language: '' }).run()) {
           editor.chain().focus().insertContent({ type: NODE.codeBlock, attrs: { language: null, meta: null } }).run();
         }
         return;

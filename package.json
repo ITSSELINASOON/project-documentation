@@ -8,7 +8,9 @@
     "preview": "astro preview",
     "astro": "astro",
     "test": "node --test \"tests/*.test.ts\"",
-    "test:e2e": "node scripts/e2e-admin.mjs"
+    "test:e2e": "node scripts/e2e-admin.mjs",
+    "test:integration:github": "node scripts/integration/github-real.mjs",
+    "typecheck": "astro check"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.4.0",
@@ -33,5 +35,10 @@
     "node": ">=24",
     "pnpm": ">=11"
   },
-  "packageManager": "pnpm@11.28.5"
+  "packageManager": "pnpm@11.28.5",
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3"
+  }
 }

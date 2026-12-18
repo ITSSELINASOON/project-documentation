@@ -110,11 +110,12 @@ function serializeListItem(item: DocNode, marker: string): string {
   const firstText = first ? serializeInline(first.content ?? []) : '';
   let out = marker + firstText;
   const rest = first ? blocks.slice(1) : blocks;
+  const childIndent = /^\d/.test(marker) ? marker.length : 2;
   for (const block of rest) {
     const text = serializeNode(block);
     if (!text) continue;
     const listBlock = block.type === NODE.bulletList || block.type === NODE.orderedList || block.type === NODE.taskList;
-    out += (listBlock ? '\n' : '\n\n') + indent(text, 2);
+    out += (listBlock ? '\n' : '\n\n') + indent(text, childIndent);
   }
   return out;
 }
@@ -143,7 +144,7 @@ function serializeTable(node: DocNode): string {
   const alignments: string[] = [];
   for (let column = 0; column < columns; column += 1) {
     const align = headerCells[column]?.attrs?.textAlign;
-    alignments.push(align === 'center' ? ':---:' : align === 'right' ? '---:' : '---');
+    alignments.push(align === 'center' ? ':---:' : align === 'right' ? '---:' : align === 'left' ? ':---' : '---');
   }
   const lines: string[] = [];
   lines.push(hasHeader ? cellRow(headerCells, columns) : '| ' + new Array(columns).fill('').join(' | ') + ' |');
@@ -159,12 +160,14 @@ function serializeImage(node: DocNode): string {
   const alt = attrString(node, 'alt');
   const title = attrString(node, 'title');
   const caption = attrString(node, 'caption');
-  const width = attrNumber(node, 'width');
+  const rawWidth = attrNumber(node, 'width');
+  const width = rawWidth === null ? null : Math.max(1, Math.min(100, Math.round(rawWidth)));
   const rawAlign = attrString(node, 'align');
   const align = rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right' ? rawAlign : '';
   if (!width && !caption && !align) {
-    const target = /\s|[()]/.test(src) ? '<' + src.replace(/>/g, '%3E') + '>' : src;
-    return '![' + alt.replace(/[\[\]]/g, '') + '](' + target + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
+    const target = /\s|[()]/.test(src) ? '<' + src.replace(/>/g, '%3E').replace(/</g, '%3C') + '>' : src;
+    const safeTitle = title ? title.replace(/\\/g, '\\\\').replace(/"/g, '\\"') : '';
+    return '![' + alt.replace(/[\[\]]/g, '') + '](' + target + (title ? ' "' + safeTitle + '"' : '') + ')';
   }
   // Width, caption and alignment ride in the Markdown title. A build-time rehype
   // plugin turns that into a styled image or <figure> after Astro optimises the
@@ -205,5 +208,7 @@ export function serializeBody(doc: EditorDocument): string {
     if (!text && !node.attrs?.source) continue;
     out += gap + text;
   }
-  return out + (typeof doc.attrs?.trailing === 'string' ? doc.attrs.trailing : '');
+  const result = out + (typeof doc.attrs?.trailing === 'string' ? doc.attrs.trailing : '');
+  if (doc.attrs?.eol === 'crlf') return result.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  return result;
 }

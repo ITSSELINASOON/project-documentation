@@ -28,6 +28,44 @@ import { createSourceEditor, type SourceEditorController } from './editor/source
 import { iconSvg } from './editor/icons.ts';
 import { createOutline, type OutlineController } from './console/outline.ts';
 import { createInspector, type InspectorController } from './console/inspector.ts';
+import { openCommandCenter, isCommandCenterOpen } from './console/command-center.ts';
+import { createStudioController, type StudioController } from './console/studio/index.ts';
+import { STUDIO_MODULES, type StudioContext, type StudioModuleId, type StudioSnapshot } from './console/studio/types.ts';
+import {
+  DEFAULT_WORKSPACE_PREFERENCES,
+  CMS_PATHS,
+  type ActivityData,
+  type ActivityEvent,
+  type ActivityType,
+  type CmsPermission,
+  type CmsRole,
+  type CommandItem,
+  type SearchDoc,
+  type WorkspacePreferences,
+} from '../lib/cms/models.ts';
+import {
+  DEFAULT_COLLABORATION,
+  resolveActorRole,
+  roleCan,
+  validateCollaborationData,
+} from '../lib/cms/permissions.ts';
+import {
+  loadPreferences,
+  recordCommandUse,
+  recordRecentDocument,
+  savePreferences,
+  visibleDashboardWidgets,
+  workspaceCssVars,
+} from '../lib/cms/workspace.ts';
+import { buildSearchIndex, searchDocuments } from '../lib/cms/search.ts';
+import { CmsStore } from '../lib/cms/store.ts';
+import {
+  buildDraftConflictModel,
+  createDraftConflictView,
+  type DraftConflictModel,
+  type DraftConflictView,
+} from './console/conflict-view.ts';
+import { prepareResolvedDraftContent } from '../lib/console/draft-resolution.ts';
 import {
   GitHubClient,
   GitHubError,
@@ -53,7 +91,7 @@ import {
   validateFrontmatterText,
 } from '../lib/editor/frontmatter.ts';
 import { countWords, validatePage, walkNodes, type Issue } from '../lib/editor/validation.ts';
-import type { EditorDocument, Eol, PageMeta, PreviewMeta } from '../lib/editor/types.ts';
+import type { DocNode, EditorDocument, Eol, PageMeta, PreviewMeta } from '../lib/editor/types.ts';
 import {
   collectDocumentDiagnostics,
   collectOutlineHeadings,
@@ -63,6 +101,7 @@ import {
 import { pageRoute, resolveInternalRoute } from '../lib/editor/routes.ts';
 import { lineColumnAt } from '../lib/editor/source-logic.ts';
 import {
+  draftHasRemoteChanges,
   draftIsRedundant,
   pruneDrafts,
   readDraft,
@@ -72,7 +111,7 @@ import {
   type DraftStorage,
   type LocalDraft,
 } from '../lib/console/drafts.ts';
-import { renderPreviewDocument } from '../lib/editor/preview.ts';
+import { PREVIEW_ACCURACY_NOTE, renderPreviewDocument } from '../lib/editor/preview.ts';
 import { FALLBACK_ACCENT, FALLBACK_ACCENT_LIGHT, hexColor, safeAccent } from '../lib/project-meta.ts';
 import { buildDashboardModel, type DashboardModel } from '../lib/dashboard.ts';
 import {
@@ -165,6 +204,12 @@ interface OpenPage {
   isNew: boolean;
   /** Monotonic edit counter used to detect edits made while work is in flight. */
   revision: number;
+  /**
+   * Complete remote source this session is based on (empty string for an
+   * uncommitted new page). Stored as draft.baseContent so a conflicted draft
+   * can be compared three ways against the latest remote version.
+   */
+  baseRaw: string;
 }
 
 interface PendingImage {
@@ -182,7 +227,7 @@ interface PendingImage {
 
 type EditorMode = 'edit' | 'source' | 'preview';
 type ExplorerSort = 'folder' | 'path' | 'title';
-type ProjectView = 'pages' | 'assets';
+type ProjectView = 'pages' | 'assets' | 'studio';
 type AssetScope = 'project' | 'site';
 
 interface DraftUiState {
@@ -314,6 +359,16 @@ interface ConsoleState {
   imageCheckTimer: number | null;
   missingImages: string[];
   imageVersions: Map<string, number>;
+  /* Phase 6-16 Studio workspace state */
+  studioModule: StudioModuleId;
+  studioFocusPath: string | null;
+  studioFocusAsset: string | null;
+  studioRole: CmsRole;
+  actorLogin: string;
+  studioCommands: CommandItem[];
+  preferences: WorkspacePreferences;
+  snapshotCache: StudioSnapshot | null;
+  searchIndex: SearchDoc[] | null;
 }
 
 const state: ConsoleState = {
@@ -371,7 +426,18 @@ const state: ConsoleState = {
   imageCheckTimer: null,
   missingImages: [],
   imageVersions: new Map(),
+  studioModule: 'overview',
+  studioFocusPath: null,
+  studioFocusAsset: null,
+  studioRole: 'owner',
+  actorLogin: 'token-owner',
+  studioCommands: [],
+  preferences: { ...DEFAULT_WORKSPACE_PREFERENCES },
+  snapshotCache: null,
+  searchIndex: null,
 };
+
+let studioController: StudioController | null = null;
 
 /* ------------------------------------------------------------------ utils */
 
@@ -602,6 +668,46 @@ function toggleTheme(): void {
   if (state.page) schedulePreview(0);
 }
 
+/* --------------------------------------------------- workspace preferences */
+
+function applyWorkspacePreferences(preferences: WorkspacePreferences = state.preferences): void {
+  const root = document.documentElement;
+  const vars = workspaceCssVars(preferences);
+  for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
+  root.dataset.density = preferences.density;
+  root.dataset.workspaceFont = preferences.fontSize;
+  root.dataset.editorFont = preferences.editorFontSize;
+  root.dataset.editorWidth = preferences.editorWidth;
+}
+
+function loadWorkspacePrefs(): void {
+  try {
+    state.preferences = loadPreferences(window.localStorage);
+  } catch {
+    state.preferences = JSON.parse(JSON.stringify(DEFAULT_WORKSPACE_PREFERENCES)) as WorkspacePreferences;
+  }
+  applyWorkspacePreferences();
+}
+
+function saveWorkspacePreferences(next: WorkspacePreferences): void {
+  state.preferences = next;
+  try {
+    savePreferences(window.localStorage, next);
+  } catch {
+    /* private mode: preferences still apply for this tab */
+  }
+  applyWorkspacePreferences(next);
+}
+
+function rememberRecentDocument(path: string): void {
+  state.preferences = recordRecentDocument(state.preferences, path);
+  try {
+    savePreferences(window.localStorage, state.preferences);
+  } catch {
+    /* ignore storage errors for UI preference state */
+  }
+}
+
 /* ----------------------------------------------------------------- token */
 
 function readStoredToken(): { token: string; remembered: boolean } | null {
@@ -713,6 +819,9 @@ function formatError(err: unknown): string {
       case 'rate_limit':
         return 'GitHub rate limit reached (429). Wait a minute and try again.';
       case 'network':
+        // Commit outcomes the client reconciled after a dropped connection carry
+        // a precise, actionable message; plain transport failures stay concise.
+        if (err.commitOutcome) return err.message;
         return 'Could not reach github.com. Check your connection, then retry.';
       case 'server':
         return 'GitHub returned a server error. Retry in a moment.';
@@ -819,7 +928,7 @@ function openDialog(options: DialogOptions): DialogHandle {
     }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (!dialog.contains(document.activeElement)) {
+    if (!dialog.contains(document.activeElement) || document.activeElement === dialog) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     } else if (event.shiftKey && document.activeElement === first) {
@@ -1152,6 +1261,10 @@ function wireChrome(): void {
   });
 
   document.addEventListener('keydown', (event) => {
+    // IME composition owns Enter/Escape and modifier shortcuts until committed.
+    if (event.isComposing || event.keyCode === 229) return;
+    // The command palette / global search overlay owns its own keyboard handling.
+    if (isCommandCenterOpen()) return;
     if (event.key === 'Tab' && state.drawer && state.dialogs.length === 0) {
       const focusable = focusableWithin(state.drawer);
       if (!focusable.length) {
@@ -1160,7 +1273,7 @@ function wireChrome(): void {
       }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (!state.drawer.contains(document.activeElement)) {
+      if (!state.drawer.contains(document.activeElement) || document.activeElement === state.drawer) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
       } else if (event.shiftKey && document.activeElement === first) {
@@ -1185,26 +1298,75 @@ function wireChrome(): void {
       return;
     }
     const modifier = event.metaKey || event.ctrlKey;
+    const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
+    const key = event.key.toLowerCase();
+    const blocked = state.dialogs.length > 0 || !!state.drawer || editorDialogOpen;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const editing = !!target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+    if (!modifier && !event.altKey && event.key === '?' && !blocked && !editing) {
+      event.preventDefault();
+      openShortcutsDialog();
+      return;
+    }
+    if (modifier && !event.altKey && !event.shiftKey && key === 'k') {
+      if (!blocked) {
+        event.preventDefault();
+        openCommandPalette();
+      }
+      return;
+    }
+    if (modifier && !event.altKey && event.shiftKey && key === 'f') {
+      if (!blocked) {
+        event.preventDefault();
+        openGlobalSearch();
+      }
+      return;
+    }
+    if (modifier && event.altKey && !event.shiftKey && key === 'n') {
+      if (!blocked && state.project) {
+        event.preventDefault();
+        openNewPageDialog();
+      }
+      return;
+    }
+    if (modifier && event.altKey && !event.shiftKey && key === 'h') {
+      if (!blocked && state.page) {
+        event.preventDefault();
+        void openStudioModule('history', { path: state.page.path });
+      }
+      return;
+    }
+    if (modifier && !event.altKey && event.shiftKey && key === 'o') {
+      if (!blocked && state.page && state.mode === 'edit') {
+        event.preventDefault();
+        state.outlineOpen = !state.outlineOpen;
+        updateWorkspacePanels();
+      }
+      return;
+    }
+    if (modifier && event.altKey && !event.shiftKey && key === 'm') {
+      if (!blocked && state.page) {
+        event.preventDefault();
+        setMode(state.mode === 'edit' ? 'source' : state.mode === 'source' ? 'preview' : 'edit');
+      }
+      return;
+    }
     if (modifier && !event.altKey && (event.key === 's' || event.key === 'S')) {
       event.preventDefault();
-      const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
       if (state.page && !state.busy && state.dialogs.length === 0 && !state.drawer && !editorDialogOpen) {
         // Ctrl/Cmd+S saves the local draft synchronously before opening the commit review.
         saveDraftNow('shortcut');
         void openReview();
       }
     }
-    if (modifier && !event.altKey && event.key.toLowerCase() === 'f') {
-      if (state.page && editorUi && state.dialogs.length === 0 && !state.drawer) {
-        const editorDialogOpen = document.querySelector('.ad-dialog-backdrop') !== null;
-        if (!editorDialogOpen) {
-          if (state.mode === 'source' && editorUi.sourceEditor) {
-            event.preventDefault();
-            editorUi.sourceEditor.focusFind();
-          } else if (state.mode === 'edit' && state.runtime) {
-            event.preventDefault();
-            openVisualFind();
-          }
+    if (modifier && !event.altKey && !event.shiftKey && key === 'f') {
+      if (state.page && editorUi && state.dialogs.length === 0 && !state.drawer && !editorDialogOpen) {
+        if (state.mode === 'source' && editorUi.sourceEditor) {
+          event.preventDefault();
+          editorUi.sourceEditor.focusFind();
+        } else if (state.mode === 'edit' && state.runtime) {
+          event.preventDefault();
+          openVisualFind();
         }
       }
     }
@@ -1226,6 +1388,7 @@ function setRailOpen(open: boolean): void {
 
 export function start(config: ConsoleConfig): void {
   state.config = config;
+  loadWorkspacePrefs();
   wireChrome();
   const stored = readStoredToken();
   if (!stored) {
@@ -1263,6 +1426,11 @@ async function boot(): Promise<void> {
   renderShell();
   setStatus('idle', 'Loading projects…');
   await loadProjects();
+  try {
+    await refreshStudioIdentity();
+  } catch {
+    /* identity falls back to the advisory single-owner default */
+  }
   if (!state.page && state.rail === 'projects') await openDashboard();
 }
 
@@ -1483,6 +1651,388 @@ function thisBrowserOnly(remembered: boolean): string {
   return remembered ? 'this browser’s local storage' : 'this browser tab (session storage)';
 }
 
+/* ------------------------------------------- studio workspace (Phases 6-16) */
+
+function invalidateRepositoryCaches(): void {
+  state.snapshotCache = null;
+  state.searchIndex = null;
+}
+
+function destroyStudio(): void {
+  if (studioController) {
+    try {
+      studioController.destroy();
+    } catch {
+      /* controller already disposed */
+    }
+    studioController = null;
+  }
+  state.studioCommands = [];
+}
+
+async function collectStudioSnapshot(client: GitHubClient, force = false): Promise<StudioSnapshot> {
+  if (!force && state.snapshotCache) return state.snapshotCache;
+  const pagePaths: string[] = [];
+  const images: Array<{ path: string; sha: string }> = [];
+  const visit = async (dir: string, depth: number, inImages: boolean): Promise<void> => {
+    const entries = await client.listDir(dir);
+    for (const entry of entries) {
+      if (entry.type === 'dir') {
+        if (depth > 0) await visit(entry.path, depth - 1, inImages || entry.name === 'images');
+      } else if (inImages) {
+        if (/\.(png|jpe?g|webp|gif|avif|svg)$/i.test(entry.name)) images.push({ path: entry.path, sha: entry.sha });
+      } else if (/\.mdx?$/i.test(entry.name)) {
+        pagePaths.push(entry.path);
+      }
+    }
+  };
+  await visit(state.config.contentRoot, 6, false);
+  pagePaths.sort();
+  images.sort((a, b) => a.path.localeCompare(b.path));
+  const pages: Array<{ path: string; text: string; sha: string }> = [];
+  for (let start = 0; start < pagePaths.length; start += 6) {
+    const chunk = pagePaths.slice(start, start + 6);
+    const files = await Promise.all(chunk.map((path) => client.readText(path)));
+    for (let index = 0; index < chunk.length; index += 1) {
+      const file = files[index];
+      if (file) pages.push({ path: chunk[index], text: file.text, sha: file.sha });
+    }
+  }
+  const headSha = await client.resolveHead();
+  const snapshot: StudioSnapshot = {
+    loadedAt: new Date().toISOString(),
+    pages,
+    imagePaths: images.map((image) => image.path),
+    images,
+    headSha,
+  };
+  state.snapshotCache = snapshot;
+  return snapshot;
+}
+
+async function refreshStudioIdentity(): Promise<void> {
+  const client = clientOrNull();
+  if (!client) return;
+  let login = state.actorLogin || 'token-owner';
+  try {
+    const user = await client.getAuthenticatedUser();
+    if (user && typeof user.login === 'string' && user.login.trim()) login = user.login.trim();
+  } catch {
+    login = state.actorLogin || 'token-owner';
+  }
+  state.actorLogin = login;
+  let collaboration = DEFAULT_COLLABORATION;
+  try {
+    const read = await new CmsStore(client).readJson(CMS_PATHS.collaboration, DEFAULT_COLLABORATION, validateCollaborationData);
+    collaboration = read.data;
+  } catch {
+    // A missing/invalid collaboration file keeps the single-owner default; the
+    // Collaboration module surfaces the parse error when opened.
+  }
+  state.studioRole = resolveActorRole(collaboration, login).role;
+}
+
+function buildStudioContext(): StudioContext {
+  const client = requireClient();
+  const context: StudioContext = {
+    client,
+    config: state.config,
+    project: state.project,
+    projects: state.projects,
+    actor: state.actorLogin,
+    role: state.studioRole,
+    can: (permission) => roleCan(state.studioRole, permission),
+    toast: (kind, title, message, href) => toast(kind, title, message, href),
+    setStatus: (kind, text, href) => setStatus(kind, text, href),
+    confirm: (options) => confirmDialog(options),
+    openPage: async (path) => {
+      await openPage(path);
+    },
+    openModule: async (id, options) => {
+      await openStudioModule(id, options ?? {});
+    },
+    reloadPages: async () => {
+      await loadPages();
+    },
+    refresh: async () => {
+      await openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset });
+    },
+    logActivity: async (event) => {
+      await logStudioActivity(event);
+    },
+    getSnapshot: (force) => collectStudioSnapshot(requireClient(), force === true),
+    repositoryChanged: async () => {
+      invalidateRepositoryCaches();
+      await loadPages();
+    },
+    get preferences() {
+      return state.preferences;
+    },
+    savePreferences: (next) => saveWorkspacePreferences(next),
+    registerCommands: (commands) => {
+      state.studioCommands = commands;
+    },
+    focusPath: state.studioFocusPath,
+    focusAsset: state.studioFocusAsset,
+    siteUrl: SITE,
+    actionsUrl: ACTIONS_URL,
+    repoUrl: REPO_URL,
+  };
+  return context;
+}
+
+async function logStudioActivity(event: {
+  type: ActivityType;
+  summary: string;
+  targetPath?: string;
+  commitSha?: string;
+  metadata?: Record<string, string | number | boolean | null>;
+}): Promise<void> {
+  const client = state.client;
+  if (!client) return;
+  try {
+    const { ACTIVITY_FALLBACK, appendActivityEvent, validateActivityData } = await import('../lib/cms/activity.ts');
+    const record: ActivityEvent = {
+      id: 'act-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+      type: event.type,
+      actor: state.actorLogin || 'token-owner',
+      at: new Date().toISOString(),
+      summary: String(event.summary ?? '').slice(0, 500),
+      ...(event.targetPath ? { targetPath: event.targetPath } : {}),
+      ...(event.commitSha ? { commitSha: event.commitSha } : {}),
+      ...(event.metadata ? { metadata: event.metadata } : {}),
+    };
+    const store = new CmsStore(client);
+    await store.updateJson(
+      CMS_PATHS.activity,
+      ACTIVITY_FALLBACK,
+      validateActivityData,
+      (current) => ({ next: appendActivityEvent(current, record), message: 'chore(cms): record activity' }),
+      { maxAttempts: 2 }
+    );
+    state.snapshotCache = null;
+  } catch {
+    // Activity history is best effort and must never block the operation itself.
+  }
+}
+
+async function openStudioModule(
+  module: StudioModuleId,
+  options: { path?: string | null; assetPath?: string | null } = {}
+): Promise<void> {
+  if (!(await guardDirty())) return;
+  destroyRuntime();
+  closeMetadataPanel();
+  destroyStudio();
+  state.page = null;
+  state.pending.clear();
+  state.projectView = 'studio';
+  state.studioModule = module;
+  state.studioFocusPath = options.path ?? null;
+  state.studioFocusAsset = options.assetPath ?? null;
+  state.rail = 'pages';
+  setRailOpen(false);
+  invalidateRepositoryCaches();
+  renderRail();
+  const workspace = maybe('workspace');
+  if (!workspace) return;
+  workspace.replaceChildren(
+    h('div', { class: 'ad-dash-state' }, h('p', { class: 'ad-empty-title', text: 'Opening Documentation Studio…' }))
+  );
+  setBusy(true);
+  setStatus('idle', 'Opening Studio ' + module + '…');
+  try {
+    await refreshStudioIdentity();
+    const controller = createStudioController(buildStudioContext());
+    studioController = controller;
+    await controller.render(workspace, module, {
+      path: options.path ?? undefined,
+      assetPath: options.assetPath ?? undefined,
+    });
+    setStatus('ok', 'Studio: ' + module);
+  } catch (err) {
+    const message = formatError(err);
+    workspace.replaceChildren(
+      h(
+        'div',
+        { class: 'ad-empty' },
+        h('p', { class: 'ad-empty-title', text: 'Studio could not open' }),
+        h('p', { class: 'ad-empty-text', text: message })
+      )
+    );
+    setStatus('err', 'Studio did not open: ' + message);
+    toast('err', 'Studio did not open', message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+/* ------------------------------------- global search + command palette */
+
+async function ensureSearchIndex(): Promise<SearchDoc[]> {
+  if (state.searchIndex) return state.searchIndex;
+  const client = requireClient();
+  const snapshot = await collectStudioSnapshot(client);
+  const store = new CmsStore(client);
+  const safeRead = async <T>(path: string, fallback: T, validate: (value: unknown) => T): Promise<T> => {
+    try {
+      return (await store.readJson(path, fallback, validate)).data;
+    } catch {
+      return fallback;
+    }
+  };
+  const content = await import('../lib/cms/content.ts');
+  const activity = await import('../lib/cms/activity.ts');
+  const redirects = await import('../lib/cms/redirects.ts');
+  const [templates, snippets, blocks, redirectRules, activityData, collaboration] = await Promise.all([
+    safeRead(CMS_PATHS.templates, { version: 1 as const, templates: [] }, content.validateTemplatesData),
+    safeRead(CMS_PATHS.snippets, { version: 1 as const, snippets: [] }, content.validateSnippetsData),
+    safeRead(CMS_PATHS.blocks, { version: 1 as const, blocks: [] }, content.validateBlocksData),
+    safeRead(CMS_PATHS.redirects, { version: 1 as const, redirects: [] }, redirects.validateRedirectsData),
+    safeRead(CMS_PATHS.activity, { version: 1 as const, events: [] }, activity.validateActivityData),
+    safeRead(CMS_PATHS.collaboration, DEFAULT_COLLABORATION, validateCollaborationData),
+  ]);
+  const healthByPath: Record<string, { errors: number; warnings: number }> = {};
+  const searchPages = snapshot.pages.map((page) => {
+    let title = '';
+    let errors = 0;
+    let warnings = 0;
+    try {
+      const parsed = parsePage(page.text);
+      title = parsed.meta.title;
+      for (const issue of validatePage(parsed.document, parsed.meta)) {
+        if (issue.level === 'error') errors += 1;
+        else if (issue.level === 'warning') warnings += 1;
+      }
+    } catch {
+      errors += 1;
+    }
+    healthByPath[page.path] = { errors, warnings };
+    const rel = page.path.startsWith(state.config.contentRoot + '/')
+      ? page.path.slice(state.config.contentRoot.length + 1)
+      : page.path;
+    const project = rel.includes('/') ? rel.split('/')[0] : '';
+    return { path: page.path, text: page.text, title, project };
+  });
+  const docs = buildSearchIndex({
+    pages: searchPages,
+    assets: snapshot.images.map((image) => ({
+      path: image.path,
+      name: image.path.slice(image.path.lastIndexOf('/') + 1),
+      sha: image.sha,
+    })),
+    templates: content.mergeTemplates(templates).templates,
+    snippets: snippets.snippets,
+    blocks: blocks.blocks,
+    comments: collaboration.comments,
+    reviews: collaboration.reviews,
+    activity: activityData.events,
+    redirects: redirectRules.redirects,
+    healthByPath,
+  });
+  state.searchIndex = docs;
+  return docs;
+}
+
+function hasOpenModal(): boolean {
+  return state.dialogs.length > 0 || document.querySelector('.ad-dialog-backdrop') !== null || isCommandCenterOpen();
+}
+
+function buildPaletteCommands(): CommandItem[] {
+  const commands: CommandItem[] = [];
+  const can = (permission?: CmsPermission): boolean => !permission || roleCan(state.studioRole, permission);
+  const add = (command: CommandItem): void => {
+    if (can(command.permission)) commands.push(command);
+  };
+  const recent = state.preferences.recentDocuments.slice(0, 5);
+  recent.forEach((path, index) => {
+    add({
+      id: 'recent:' + path,
+      title: 'Open recent: ' + pageLabel(path),
+      category: 'Navigate',
+      keywords: ['recent', 'open', path],
+      shortcut: index === 0 ? 'Recent' : undefined,
+      run: () => openPage(path),
+    });
+  });
+  add({ id: 'dashboard', title: 'Open Dashboard', category: 'Navigate', keywords: ['home', 'overview', 'stats'], run: () => openDashboard() });
+  add({ id: 'projects', title: 'All projects', category: 'Navigate', keywords: ['project list', 'repositories'], run: () => goProjects() });
+  add({ id: 'studio-search', title: 'Search documentation…', category: 'Navigate', keywords: ['find', 'global search', 'content'], shortcut: 'Ctrl+Shift+F', run: () => openGlobalSearch() });
+  add({ id: 'assets', title: 'Open Assets', category: 'Navigate', keywords: ['images', 'media', 'asset manager'], run: () => openAssetsManager() });
+  if (state.project) {
+    add({ id: 'project-pages', title: 'Open project pages', category: 'Navigate', keywords: ['explorer', 'home', state.project.slug], run: () => openProjectWorkspace() });
+    add({ id: 'new-page', title: 'New page', category: 'Document', keywords: ['create', 'document', 'page'], permission: 'create', run: () => openNewPageDialog() });
+  }
+  if (state.page) {
+    add({ id: 'page-history', title: 'Revision history of ' + pageLabel(state.page.path), category: 'Document', keywords: ['history', 'restore', 'compare', 'revisions'], run: () => openStudioModule('history', { path: state.page?.path ?? null }) });
+  }
+  add({ id: 'studio-overview', title: 'Studio: Overview', category: 'Studio', keywords: ['studio', 'project overview'], run: () => openStudioModule('overview') });
+  for (const def of STUDIO_MODULES) {
+    if (def.id === 'overview') continue;
+    add({
+      id: 'studio-' + def.id,
+      title: 'Studio: ' + def.label,
+      category: 'Studio',
+      keywords: ['studio', def.group.toLowerCase(), def.label.toLowerCase()],
+      ...(def.permission ? { permission: def.permission } : {}),
+      run: () => openStudioModule(def.id),
+    });
+  }
+  add({ id: 'theme', title: 'Toggle light / dark theme', category: 'View', keywords: ['appearance', 'dark', 'light'], run: () => toggleTheme() });
+  add({ id: 'shortcuts', title: 'Keyboard shortcuts', category: 'View', keywords: ['help', 'keys'], run: () => openShortcutsDialog() });
+  add({ id: 'reload-pages', title: 'Reload pages from GitHub', category: 'Workspace', keywords: ['refresh', 'sync'], run: () => loadPages() });
+  for (const command of state.studioCommands) add(command);
+  return commands;
+}
+
+async function handleSearchSelection(doc: SearchDoc): Promise<void> {
+  if (doc.kind === 'page' && doc.path) {
+    await openPage(doc.path);
+    return;
+  }
+  if (doc.kind === 'asset') {
+    await openAssetsManager();
+    return;
+  }
+  if (doc.kind === 'template' || doc.kind === 'snippet' || doc.kind === 'block') {
+    await openStudioModule('content', { path: doc.path ?? null });
+    return;
+  }
+  if (doc.kind === 'review' || doc.kind === 'comment' || doc.kind === 'activity') {
+    await openStudioModule('collaboration');
+    return;
+  }
+  if (doc.kind === 'redirect') {
+    await openStudioModule('seo');
+    return;
+  }
+  await openStudioModule('overview');
+}
+
+function commandCenterOptions(mode: 'commands' | 'search', initialQuery?: string) {
+  return {
+    mode,
+    ...(initialQuery !== undefined ? { initialQuery } : {}),
+    projects: state.projects.map((project) => ({ slug: project.slug, name: project.name })),
+    getCommands: () => buildPaletteCommands(),
+    search: async ({ query, filters }: { query: string; filters: Parameters<typeof searchDocuments>[2] }) => {
+      const docs = await ensureSearchIndex();
+      return searchDocuments(docs, query, filters, { limit: 60 }).results;
+    },
+    onSelectResult: (doc: SearchDoc) => handleSearchSelection(doc),
+  };
+}
+
+function openCommandPalette(): void {
+  if (!state.client || hasOpenModal()) return;
+  openCommandCenter(commandCenterOptions('commands'));
+}
+
+function openGlobalSearch(initialQuery?: string): void {
+  if (!state.client || (hasOpenModal() && !isCommandCenterOpen())) return;
+  openCommandCenter(commandCenterOptions('search', initialQuery));
+}
+
 /* ------------------------------------------------------------------ shell */
 
 function renderShell(): void {
@@ -1525,6 +2075,7 @@ function renderShell(): void {
 
 function renderWorkspaceEmpty(title: string, text: string, actions: HTMLElement[]): void {
   destroyRuntime();
+  destroyStudio();
   const workspace = maybe('workspace');
   if (!workspace) return;
   workspace.replaceChildren(
@@ -1672,12 +2223,23 @@ function renderRail(): void {
       },
     }),
     h('button', {
+      class: 'ad-btn ghost small' + (state.projectView === 'studio' ? ' is-active' : ''),
+      type: 'button',
+      text: 'Studio',
+      title: 'History, publishing, content tools, health, SEO, insights, collaboration, automation and portability',
+      'data-testid': 'open-studio',
+      onclick: () => {
+        void openStudioModule(state.studioModule);
+      },
+    }),
+    h('button', {
       class: 'ad-btn ghost small',
       type: 'button',
       text: 'Reload',
       'data-testid': 'reload-pages',
       onclick: () => {
         if (state.projectView === 'assets') void loadAssets();
+        else if (state.projectView === 'studio') void openStudioModule(state.studioModule, { path: state.studioFocusPath, assetPath: state.studioFocusAsset });
         else void loadPages();
       },
     })
@@ -1751,6 +2313,8 @@ function resetExplorerSelection(): void {
 }
 
 function resetProjectViewState(): void {
+  destroyStudio();
+  invalidateRepositoryCaches();
   state.projectView = 'pages';
   state.assets = null;
   state.assetsError = '';
@@ -2429,7 +2993,7 @@ function openMoveDialog(paths: string[]): void {
         class: 'ad-hint',
         text: 'Only Markdown links and standalone image blocks are rewritten, using the same route resolver as the dashboard. Links inside preserved raw MDX/HTML blocks are left untouched and listed below when they look like they target a moved page.',
       }),
-      warningList,
+      ...(warningList ? [warningList] : []),
       h('p', {
         class: 'ad-hint',
         text: 'If you decline, every link is left exactly as it is and may break until you fix it by hand. Moved pages and rewritten links appear on the live site only after the next GitHub Pages rebuild finishes.',
@@ -2716,6 +3280,7 @@ function renderProjectWorkspace(): void {
   const project = state.project;
   const workspace = maybe('workspace');
   if (!project || !workspace) return;
+  destroyStudio();
   const folders = new Set<string>();
   for (const entry of state.pages) {
     const rel = pageRelative(entry.path);
@@ -2760,6 +3325,16 @@ function renderProjectWorkspace(): void {
         },
       }),
       h('button', {
+        class: 'ad-btn small',
+        type: 'button',
+        text: 'Studio',
+        title: 'Open Documentation Studio: history, publishing, content, health, SEO, insights, collaboration, automation and portability',
+        'data-testid': 'project-studio',
+        onclick: () => {
+          void openStudioModule('overview');
+        },
+      }),
+      h('button', {
         class: 'ad-btn ghost small',
         type: 'button',
         text: 'Refresh',
@@ -2788,7 +3363,7 @@ function renderProjectWorkspace(): void {
     }),
     h('p', {
       class: 'ad-dash-card-note',
-      text: 'The console does not read build or deployment status because the token only has repository content permissions.',
+      text: 'Open Documentation Studio → Publishing to read real workflow runs, deployments and Pages builds (requires Actions/Pages read permissions on the token), queue scheduled updates, and review preview artifacts. A commit alone never claims the live site has updated.',
     })
   );
   const explorerHelp = h(
@@ -3236,6 +3811,7 @@ function renderAssetCard(asset: AssetEntry, inventory: AssetInventory, scopeSlug
 function renderAssetsWorkspace(): void {
   const workspace = maybe('workspace');
   if (!workspace || state.projectView !== 'assets') return;
+  destroyStudio();
   const config = state.config;
   const scopeSlug = assetScopeSlug();
   const scopeName = scopeSlug ? state.project?.name ?? scopeSlug : 'All site images';
@@ -3662,6 +4238,7 @@ async function loadPages(): Promise<void> {
     if (sequence !== openSequence) return;
     const pages = loaded[0];
     state.pages = pages;
+    invalidateRepositoryCaches();
     pruneSelection();
     if (requestedProject) requestedProject.pages = pages.length;
     renderRail();
@@ -3670,7 +4247,7 @@ async function loadPages(): Promise<void> {
       'ok',
       plural(state.pages.length, 'page') + (state.project ? ' in ' + state.project.slug : ' on the site home')
     );
-    if (!state.page) {
+    if (!state.page && state.projectView !== 'studio') {
       if (state.project && state.projectView === 'assets') renderAssetsWorkspace();
       else if (state.project) renderProjectWorkspace();
       else renderWorkspaceEmpty('Site home', 'Choose a page in the rail, or create one.', []);
@@ -3869,7 +4446,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
     })();
   });
 
-  if (remove) {
+  if (remove && project) {
     remove.addEventListener('click', () => {
       void runDeleteProject(project, handle, remove, opError);
     });
@@ -4204,6 +4781,7 @@ function saveDraftNow(reason: 'auto' | 'manual' | 'shortcut' | 'beforeunload' = 
     branch: state.config.branch,
     path: page.path,
     baseSha: page.isNew ? null : page.sha,
+    baseContent: page.isNew ? '' : page.baseRaw,
     content,
     updatedAt: Date.now(),
     pending: pendingDraftImages(),
@@ -4268,7 +4846,7 @@ function renderDraftBanner(): void {
     return;
   }
   ui.draftBannerHost.hidden = false;
-  const remoteChanged = Boolean(draft.baseSha && page.sha && draft.baseSha !== page.sha);
+  const remoteChanged = draftHasRemoteChanges(draft, page.sha);
   const pendingCount = draft.pending.length;
   const message =
     'Local draft from ' +
@@ -4277,7 +4855,7 @@ function renderDraftBanner(): void {
     (pendingCount ? ' with ' + plural(pendingCount, 'staged image') : '') +
     '. ' +
     (remoteChanged
-      ? 'Remote changes detected: GitHub has a newer version than the one this draft was based on.'
+      ? 'Remote changes detected: GitHub has a newer version than the one this draft was based on. Compare and merge (or choose a version) before restoring.'
       : 'The loaded page still shows the GitHub version until you restore it.');
   ui.draftBannerHost.replaceChildren(
     h(
@@ -4299,12 +4877,12 @@ function renderDraftBanner(): void {
         h('button', {
           class: 'ad-btn primary small',
           type: 'button',
-          text: remoteChanged ? 'Restore anyway' : 'Restore draft',
+          text: remoteChanged ? 'Compare & resolve…' : 'Restore draft',
           title: remoteChanged
-            ? 'Restore the local draft over the newer GitHub version; committing will overwrite the remote changes unless you copy them first.'
+            ? 'Compare the local draft with the latest GitHub version, merge compatible changes, or explicitly choose a version.'
             : 'Load the local draft into the editor (not committed yet)',
           'data-testid': 'draft-restore',
-          onclick: () => restoreAvailableDraft(),
+          onclick: () => restoreDraftOrResolve(),
         }),
         h('button', {
           class: 'ad-btn ghost small',
@@ -4681,7 +5259,13 @@ function openVisualFind(): void {
     'data-testid': 'visual-find-input',
     spellcheck: 'false',
   });
-  const count = h('span', { class: 'ad-visual-find-count', 'data-testid': 'visual-find-count', text: '0 matches' });
+  const count = h('span', {
+    class: 'ad-visual-find-count',
+    'data-testid': 'visual-find-count',
+    role: 'status',
+    'aria-live': 'polite',
+    text: '0 matches',
+  });
   const prev = h('button', { class: 'ad-btn ghost small', type: 'button', text: 'Prev', title: 'Previous match (Shift+Enter)' });
   const next = h('button', { class: 'ad-btn ghost small', type: 'button', text: 'Next', title: 'Next match (Enter)' });
   const close = h('button', { class: 'ad-x', type: 'button', text: '×', 'aria-label': 'Close find' });
@@ -4733,6 +5317,7 @@ function openVisualFind(): void {
     count.textContent = !input.value ? '0 matches' : matches.length ? matches.length + ' match' + (matches.length === 1 ? '' : 'es') : 'No matches';
   });
   input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       step(event.shiftKey);
@@ -4753,11 +5338,14 @@ function openVisualFind(): void {
 /* -------------------------------------------------------- shortcut reference */
 
 const SHORTCUT_REFERENCE: Array<[string, string]> = [
+  ['Command palette', 'Ctrl/Cmd + K'],
+  ['Global search', 'Ctrl/Cmd + Shift + F'],
+  ['Keyboard shortcuts', '?'],
   ['Bold', 'Ctrl/Cmd + B'],
   ['Italic', 'Ctrl/Cmd + I'],
   ['Underline', 'Ctrl/Cmd + U'],
   ['Strikethrough', 'Ctrl/Cmd + Shift + X'],
-  ['Insert / edit link', 'Ctrl/Cmd + K'],
+  ['Insert / edit link (visual editor)', 'Ctrl/Cmd + Shift + K'],
   ['Heading 1–6', 'Ctrl/Cmd + Alt + 1–6'],
   ['Numbered list', 'Ctrl/Cmd + Shift + 7'],
   ['Bullet list', 'Ctrl/Cmd + Shift + 8'],
@@ -4765,6 +5353,10 @@ const SHORTCUT_REFERENCE: Array<[string, string]> = [
   ['Undo / Redo', 'Ctrl/Cmd + Z / Ctrl/Cmd + Shift + Z'],
   ['Save local draft & review commit', 'Ctrl/Cmd + S'],
   ['Find in source / document', 'Ctrl/Cmd + F'],
+  ['New page', 'Ctrl/Cmd + Alt + N'],
+  ['Revision history', 'Ctrl/Cmd + Alt + H'],
+  ['Toggle outline (visual editor)', 'Ctrl/Cmd + Shift + O'],
+  ['Switch editor mode', 'Ctrl/Cmd + Alt + M'],
   ['Close dialog, menu or find bar', 'Escape'],
 ];
 
@@ -5011,6 +5603,7 @@ function renderDashboardError(message: string): void {
 function renderDashboard(model: DashboardModel, loadedAt: Date): void {
   const workspace = maybe('workspace');
   if (!workspace) return;
+  destroyStudio();
   const config = state.config;
   const repoUrl = isHttpUrl(REPO_URL) ? REPO_URL : 'https://github.com/' + config.repo;
   const actionsUrl = isHttpUrl(ACTIONS_URL) ? ACTIONS_URL : repoUrl + '/actions';
@@ -5252,7 +5845,7 @@ function renderDashboard(model: DashboardModel, loadedAt: Date): void {
       text:
         'This site is a static Astro + Starlight build published from ' +
         config.branch +
-        ' with GitHub Pages. New commits trigger the Pages build workflow; the console does not read workflow or deployment status because the token only has repository content permissions.',
+        ' with GitHub Pages. New commits trigger the Pages build workflow. The dashboard does not read workflow or deployment status; open Studio → Publishing for real workflow runs, deployments and Pages builds when the token has Actions/Pages read access. A commit is not proof the live site updated.',
     }),
     h(
       'ul',
@@ -5263,20 +5856,236 @@ function renderDashboard(model: DashboardModel, loadedAt: Date): void {
     )
   );
 
+  /* ------------------------------------------------ additional widgets */
+  const recentDocuments = state.preferences.recentDocuments.slice(0, 6);
+  const recentCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-recent-documents' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Recent documents' }),
+      h('span', { class: 'ad-dash-pill', text: 'this browser' })
+    ),
+    recentDocuments.length
+      ? h(
+          'div',
+          { class: 'ad-dash-links' },
+          ...recentDocuments.map((path) =>
+            h('button', {
+              class: 'ad-btn ghost small',
+              type: 'button',
+              text: pageDisplayPath(path, config.contentRoot),
+              title: path,
+              onclick: () => {
+                void openPage(path);
+              },
+            })
+          )
+        )
+      : h('p', { class: 'ad-dash-card-note', text: 'Pages you open in the editor will appear here. Recent documents are stored only in this browser.' })
+  );
+
+  let localDraftCount = 0;
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      if ((localStorage.key(index) ?? '').startsWith('vw.docs.draft:')) localDraftCount += 1;
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  const draftsCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-drafts' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Local drafts' }),
+      h('span', { class: 'ad-dash-pill', text: 'this browser' })
+    ),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: localDraftCount
+        ? plural(localDraftCount, 'saved local draft') + ' found in this browser. Drafts are never published until you review and commit them.'
+        : 'No saved local drafts in this browser. Drafts created in the editor stay local until you review and commit them.',
+    })
+  );
+
+  const makeAsyncCard = (testid: string, title: string, pillText: string): { card: HTMLElement; body: HTMLElement } => {
+    const body = h('div', { class: 'ad-dash-widget-body' }, h('p', { class: 'ad-dash-card-note', text: 'Loading…' }));
+    const card = h(
+      'section',
+      { class: 'ad-dash-card', 'data-testid': testid },
+      h(
+        'div',
+        { class: 'ad-dash-card-head' },
+        h('h2', { class: 'ad-dash-card-title', text: title }),
+        h('span', { class: 'ad-dash-pill', text: pillText })
+      ),
+      body
+    );
+    return { card, body };
+  };
+
+  const reviews = makeAsyncCard('dashboard-reviews', 'Reviews', 'collaboration');
+  const analytics = makeAsyncCard('dashboard-analytics', 'Analytics', 'settings');
+  const assetsCard = h(
+    'section',
+    { class: 'ad-dash-card', 'data-testid': 'dashboard-assets' },
+    h(
+      'div',
+      { class: 'ad-dash-card-head' },
+      h('h2', { class: 'ad-dash-card-title', text: 'Assets' }),
+      h('span', { class: 'ad-dash-pill', text: 'repository' })
+    ),
+    h('p', {
+      class: 'ad-dash-card-note',
+      text: plural(model.totals.images, 'image') + ' found under images/ folders in this snapshot. Use Assets or Studio → Import & export for asset management and archive exports.',
+    })
+  );
+
+  const widgetCards: Record<string, HTMLElement> = {
+    publishing: deployCard,
+    health: healthCard,
+    'recent-documents': recentCard,
+    reviews: reviews.card,
+    drafts: draftsCard,
+    analytics: analytics.card,
+    assets: assetsCard,
+    activity: activityCard,
+    projects: projectsCard,
+  };
+  const orderedCards = visibleDashboardWidgets(state.preferences)
+    .map((widget) => widgetCards[widget.id])
+    .filter((card): card is HTMLElement => Boolean(card));
+
   workspace.replaceChildren(
     h(
       'div',
       { class: 'ad-dash', 'data-testid': 'dashboard' },
       header,
       stats,
-      h(
-        'div',
-        { class: 'ad-dash-grid' },
-        h('div', { class: 'ad-dash-col' }, activityCard, projectsCard),
-        h('div', { class: 'ad-dash-col' }, healthCard, deployCard)
-      )
+      orderedCards.length
+        ? h(
+            'div',
+            { class: 'ad-dash-grid', 'data-testid': 'dashboard-widgets' },
+            h('div', { class: 'ad-dash-col' }, ...orderedCards.filter((_, index) => index % 2 === 0)),
+            h('div', { class: 'ad-dash-col' }, ...orderedCards.filter((_, index) => index % 2 === 1))
+          )
+        : h('div', { class: 'ad-empty' }, h('p', { class: 'ad-empty-title', text: 'All dashboard widgets are hidden.' }), h('p', { class: 'ad-empty-text', text: 'Use Studio → Workspace to show widgets again.' }))
     )
   );
+
+  const client = clientOrNull();
+  if (client) {
+    void (async () => {
+      try {
+        const read = await new CmsStore(client).readJson(CMS_PATHS.collaboration, DEFAULT_COLLABORATION, validateCollaborationData);
+        if (!reviews.card.isConnected) return;
+        const open = read.data.reviews.filter((review) => review.status === 'open' || review.status === 'changes_requested');
+        const pendingComments = read.data.comments.filter((comment) => !comment.resolved).length;
+        const body: Array<string | Node> = [
+          h('p', {
+            class: 'ad-dash-card-note',
+            text:
+              plural(open.length, 'open review request') +
+              ' · ' +
+              plural(pendingComments, 'unresolved comment') +
+              '. Workspace roles are advisory guards in this static console; GitHub token permissions remain the write boundary.',
+          }),
+        ];
+        if (open.length) {
+          body.push(
+            h(
+              'ul',
+              { class: 'ad-dash-commits' },
+              ...open.slice(0, 4).map((review) =>
+                h(
+                  'li',
+                  { class: 'ad-dash-commit' },
+                  h('div', { class: 'ad-dash-commit-msg', text: review.title }),
+                  h('div', { class: 'ad-dash-commit-meta' }, h('span', { text: pageDisplayPath(review.path, config.contentRoot) }), h('span', { text: review.status }))
+                )
+              )
+            )
+          );
+        }
+        body.push(
+          h('button', {
+            class: 'ad-btn ghost small',
+            type: 'button',
+            text: 'Open collaboration',
+            onclick: () => {
+              void openStudioModule('collaboration');
+            },
+          })
+        );
+        reviews.body.replaceChildren(...body);
+      } catch {
+        if (!reviews.card.isConnected) return;
+        reviews.body.replaceChildren(
+          h('p', { class: 'ad-dash-card-note', text: 'Collaboration data could not be read (missing file, permissions or invalid JSON). Open Studio → Collaboration for details.' }),
+          h('button', {
+            class: 'ad-btn ghost small',
+            type: 'button',
+            text: 'Open collaboration',
+            onclick: () => {
+              void openStudioModule('collaboration');
+            },
+          })
+        );
+      }
+    })();
+
+    void (async () => {
+      try {
+        const read = await new CmsStore(client).readJson(
+          CMS_PATHS.settings,
+          { version: 1 as const, analytics: { provider: '' as const, siteId: '' } },
+          (value: unknown) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid settings');
+            const record = value as { version?: unknown; analytics?: { provider?: unknown; siteId?: unknown } };
+            if (record.version !== 1) throw new Error('Invalid settings version');
+            const provider = ['', 'plausible', 'umami', 'ga4'].includes(String(record.analytics?.provider))
+              ? (record.analytics?.provider as '' | 'plausible' | 'umami' | 'ga4')
+              : '';
+            return { version: 1 as const, analytics: { provider, siteId: typeof record.analytics?.siteId === 'string' ? record.analytics.siteId : '' } };
+          }
+        );
+        if (!analytics.card.isConnected) return;
+        const configured = read.data.analytics.provider && read.data.analytics.siteId;
+        analytics.body.replaceChildren(
+          h('p', {
+            class: 'ad-dash-card-note',
+            text: configured
+              ? 'Analytics provider configured: ' + read.data.analytics.provider + ' (' + read.data.analytics.siteId + '). Open Insights to fetch real traffic data; no numbers are shown until a live fetch succeeds.'
+              : 'No analytics provider is configured. Traffic data is never estimated or fabricated; open Insights to configure a provider and check external/CSP requirements.',
+          }),
+          h('button', {
+            class: 'ad-btn ghost small',
+            type: 'button',
+            text: 'Open Insights',
+            onclick: () => {
+              void openStudioModule('insights');
+            },
+          })
+        );
+      } catch {
+        if (!analytics.card.isConnected) return;
+        analytics.body.replaceChildren(
+          h('p', { class: 'ad-dash-card-note', text: 'Analytics settings could not be read. Open Insights for details.' }),
+          h('button', {
+            class: 'ad-btn ghost small',
+            type: 'button',
+            text: 'Open Insights',
+            onclick: () => {
+              void openStudioModule('insights');
+            },
+          })
+        );
+      }
+    })();
+  }
 }
 
 async function loadDashboard(sequence: number): Promise<void> {
@@ -5372,7 +6181,12 @@ async function openPage(
       dirty: false,
       isNew: options.isNew === true,
       revision: 0,
+      baseRaw: options.isNew ? '' : (raw ?? ''),
     };
+    // Keep page.meta separate from snapshot.meta: serializePage compares the two
+    // to decide whether frontmatter fields changed, so sharing one object would
+    // hide title/description edits made directly in the editor.
+    state.page.meta = { ...snapshot.meta };
     state.pending.clear();
     state.imageCache.clear();
     state.missingImages = [];
@@ -5391,14 +6205,14 @@ async function openPage(
         setDraftUi('idle', 'No local draft', 'This page matches the loaded GitHub state.', false);
       } else {
         state.availableDraft = stored;
-        const remoteChanged = Boolean(stored.baseSha && state.page.sha && stored.baseSha !== state.page.sha);
+        const remoteChanged = draftHasRemoteChanges(stored, state.page.sha);
         setDraftUi(
           'warn',
           remoteChanged ? 'Remote changes detected' : 'Local draft available',
           remoteChanged
             ? 'A local draft from ' +
                 formatDraftTime(stored.updatedAt) +
-                ' exists, but GitHub has a newer version than the one it was based on. Restore or discard it explicitly.'
+                ' exists, but GitHub has a newer version than the one it was based on. Compare and resolve it, or discard it explicitly.'
             : 'A local draft from ' +
                 formatDraftTime(stored.updatedAt) +
                 ' differs from the loaded page. Restore or discard it explicitly.',
@@ -5414,6 +6228,10 @@ async function openPage(
       state.pages.sort(byPath);
       renderRail();
     }
+    state.mode = state.preferences.defaultEditorMode;
+    state.projectView = 'pages';
+    invalidateRepositoryCaches();
+    if (!options.isNew) rememberRecentDocument(path);
     renderEditorWorkspace();
     setStatus('ok', 'Editing ' + pageDisplayPath(path, state.config.contentRoot));
   } catch (err) {
@@ -5530,10 +6348,10 @@ function checkEditorLink(href: string, page: OpenPage): LinkFeedback | null {
 function applyEditorMeta(next: PageMeta): void {
   const page = state.page;
   if (!page) return;
-  page.meta = next;
+  page.meta = { ...next };
   if (editorUi) {
     editorUi.title.value = next.title;
-    editorUi.inspector?.syncMeta(next);
+    editorUi.inspector?.syncMeta(page.meta);
   }
   markDirty();
   schedulePreview(0);
@@ -5551,8 +6369,8 @@ function applyEditorYaml(frontmatter: string, page: OpenPage): PageMeta {
   } catch (err) {
     throw new Error(formatError(err));
   }
-  page.snapshot = { ...page.snapshot, frontmatter: clean, meta };
-  page.meta = meta;
+  page.snapshot = { ...page.snapshot, frontmatter: clean, meta: { ...meta } };
+  page.meta = { ...meta };
   if (editorUi) {
     editorUi.title.value = meta.title;
     editorUi.inspector?.syncFromPage(meta);
@@ -5574,7 +6392,7 @@ function applySourceBuffer(options: { silent?: boolean } = {}): boolean {
   try {
     const parsed = parsePage(raw);
     page.snapshot = parsed;
-    page.meta = parsed.meta;
+    page.meta = { ...parsed.meta };
     state.runtime?.setDocument(parsed.document);
     state.runtime?.refreshImages();
     if (ui.title) ui.title.value = parsed.meta.title;
@@ -5637,6 +6455,369 @@ function syncModeUi(): void {
 
 /* -------------------------------------------------------- draft recovery */
 
+/** Load pending staged images stored in a draft into the live pending map. */
+function setDraftPending(draft: LocalDraft): void {
+  state.pending.clear();
+  for (const entry of draft.pending) {
+    if (!entry || typeof entry.src !== 'string' || typeof entry.repoPath !== 'string' || typeof entry.base64 !== 'string') continue;
+    const mime =
+      typeof entry.type === 'string' && entry.type
+        ? entry.type
+        : mimeForAssetExtension(assetExtension(entry.repoPath)) || 'image/png';
+    state.pending.set(entry.src, {
+      src: entry.src,
+      repoPath: entry.repoPath,
+      base64: entry.base64,
+      dataUrl: 'data:' + mime + ';base64,' + entry.base64,
+      mime,
+      bytes: typeof entry.bytes === 'number' ? entry.bytes : 0,
+      alt: typeof entry.alt === 'string' ? entry.alt : '',
+      title: typeof entry.title === 'string' ? entry.title : null,
+      caption: typeof entry.caption === 'string' ? entry.caption : null,
+      width: typeof entry.width === 'number' ? entry.width : null,
+    });
+  }
+}
+
+/** Remove one draft from browser storage and detach it from the open banner. */
+function removeAvailableDraft(draft: LocalDraft): void {
+  cancelDraftTimer();
+  const storage = draftStorageOrNull();
+  if (storage) removeDraft(storage, state.config.repo, state.config.branch, draft.path);
+  if (state.availableDraft === draft || (state.availableDraft && state.availableDraft.path === draft.path)) {
+    state.availableDraft = null;
+  }
+}
+
+/** Banner action: restore directly when the remote base is unchanged, else open conflict resolution. */
+function restoreDraftOrResolve(): void {
+  const page = state.page;
+  const draft = state.availableDraft;
+  if (!page || !draft || draft.path !== page.path) return;
+  if (!draftHasRemoteChanges(draft, page.sha)) {
+    restoreAvailableDraft();
+    return;
+  }
+  openDraftConflictDialog(draft, page);
+}
+
+/** Resolve the original base content for a draft, falling back to the Git Blobs API for legacy drafts. */
+async function resolveDraftBaseText(draft: LocalDraft): Promise<string | null> {
+  if (typeof draft.baseContent === 'string') return draft.baseContent;
+  if (draft.baseSha === null) return '';
+  try {
+    const client = requireClient();
+    const base = await client.readBlobText(draft.baseSha);
+    return typeof base === 'string' ? base : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Replace the loaded page/editor with the latest remote version (explicit "Use remote version"). */
+function applyRemoteContentToPage(page: OpenPage, fresh: RepoText): void {
+  const parsed = parsePage(fresh.text);
+  if (state.page !== page) throw new Error('The open page changed while this dialog was open.');
+  page.sha = fresh.sha;
+  page.isNew = false;
+  page.baseRaw = fresh.text;
+  page.snapshot = parsed;
+  page.meta = { ...parsed.meta };
+  page.dirty = false;
+  page.revision = 0;
+  state.pending.clear();
+  state.missingImages = [];
+  state.runtime?.setDocument(parsed.document);
+  state.runtime?.refreshImages();
+  if (editorUi) {
+    editorUi.title.value = parsed.meta.title;
+    editorUi.inspector?.syncFromPage(parsed.meta);
+    if (editorUi.sourceEditor) {
+      editorUi.sourceEditor.setValue(fresh.text.replace(/\r\n/g, '\n'));
+      if (state.mode === 'source') refreshSourceDiagnostics();
+    }
+  }
+}
+
+/**
+ * Apply an explicitly resolved draft (Keep local version or merged result) against
+ * the latest remote version. Parsing and validation run before any page state is
+ * mutated so a bad merge never destroys the open page or the saved draft.
+ */
+function applyResolvedDraftContent(page: OpenPage, draft: LocalDraft, candidate: string, latest: RepoText): void {
+  const { raw, parsed } = prepareResolvedDraftContent(candidate, latest.text, page.snapshot.eol);
+  if (state.page !== page) throw new Error('The open page changed while this dialog was open.');
+  page.sha = latest.sha;
+  page.isNew = false;
+  page.baseRaw = latest.text;
+  page.snapshot = parsed;
+  page.meta = { ...parsed.meta };
+  setDraftPending(draft);
+  state.missingImages = [];
+  state.runtime?.setDocument(parsed.document);
+  state.runtime?.refreshImages();
+  if (editorUi) {
+    editorUi.title.value = parsed.meta.title;
+    editorUi.inspector?.syncFromPage(parsed.meta);
+    if (editorUi.sourceEditor) {
+      editorUi.sourceEditor.setValue(raw.replace(/\r\n/g, '\n'));
+      if (state.mode === 'source') refreshSourceDiagnostics();
+    }
+  }
+  state.availableDraft = null;
+  page.dirty = true;
+  page.revision += 1;
+  setDraftUi(
+    'warn',
+    'Resolved draft applied',
+    'Resolved draft applied over remote ' +
+      latest.sha.slice(0, 7) +
+      ' at ' +
+      formatDraftTime(Date.now()) +
+      '. Stored in this browser and not committed yet; Save to commit to GitHub.',
+    true
+  );
+  // The original draft stays in storage until this write succeeds; from here on
+  // the resolved content and latest remote base are preserved as the draft.
+  saveDraftNow('auto');
+  refreshEditorChrome();
+  renderDraftBanner();
+  schedulePreview(0);
+  scheduleAnalysis(0);
+  toast(
+    'ok',
+    'Resolved draft applied',
+    'The resolved draft is in the editor and saved as a local draft. Nothing is committed until Save.'
+  );
+}
+
+function openDraftConflictDialog(initialDraft: LocalDraft, page: OpenPage): void {
+  if (state.busy) return;
+  const bodyHost = h('div', { class: 'ad-conflict-host' });
+  const footerHost = h('div', { class: 'ad-conflict-footer' });
+  footerHost.style.width = '100%';
+  let view: DraftConflictView | null = null;
+  let latestRemote: RepoText | null = null;
+  let destroyed = false;
+  let resolving = false;
+  let loadSeq = 0;
+  const handle = openDialog({
+    title: 'Resolve local draft changes',
+    subtitle: pageDisplayPath(page.path, state.config.contentRoot),
+    body: bodyHost,
+    footer: footerHost,
+    dialogClass: 'ad-conflict-dialog',
+    testId: 'draft-conflict-dialog',
+    onClose: () => {
+      destroyed = true;
+      loadSeq += 1;
+    },
+  });
+
+  const showCancelFooter = (): void => {
+    footerHost.replaceChildren(
+      h('button', {
+        class: 'ad-btn ghost',
+        type: 'button',
+        text: 'Cancel',
+        'data-testid': 'conflict-cancel',
+        onclick: () => handle.close(),
+      })
+    );
+  };
+
+  const showLoading = (message: string): void => {
+    showCancelFooter();
+    bodyHost.replaceChildren(
+      h(
+        'div',
+        { class: 'ad-conflict-loading', 'data-testid': 'conflict-loading', role: 'status' },
+        h('span', { class: 'ad-conflict-spinner', 'aria-hidden': 'true' }),
+        h('span', { text: message })
+      )
+    );
+  };
+
+  const showLoadError = (message: string): void => {
+    const retry = h('button', {
+      class: 'ad-btn primary',
+      type: 'button',
+      text: 'Retry',
+      'data-testid': 'conflict-retry',
+      onclick: () => {
+        void load();
+      },
+    });
+    const cancel = h('button', {
+      class: 'ad-btn ghost',
+      type: 'button',
+      text: 'Cancel',
+      'data-testid': 'conflict-cancel',
+      onclick: () => handle.close(),
+    });
+    footerHost.replaceChildren(cancel, h('span', { class: 'ad-spacer' }), retry);
+    bodyHost.replaceChildren(
+      h(
+        'div',
+        { class: 'ad-conflict-error-state', 'data-testid': 'conflict-load-error', role: 'alert' },
+        h('p', { class: 'ad-error', text: message }),
+        h('p', {
+          class: 'ad-hint',
+          text: 'Your local draft and any staged images have been kept in this browser. Nothing was changed on GitHub.',
+        })
+      )
+    );
+  };
+
+  const buildModel = (baseText: string | null, remote: RepoText): DraftConflictModel =>
+    buildDraftConflictModel(initialDraft, remote.text, remote.sha, baseText, formatDraftTime(initialDraft.updatedAt));
+
+  const applyRemote = async (): Promise<void> => {
+    if (!latestRemote) throw new Error('The latest GitHub version has not been loaded yet. Retry the comparison.');
+    applyRemoteContentToPage(page, latestRemote);
+    removeAvailableDraft(initialDraft);
+    setDraftUi(
+      'idle',
+      'Using remote version',
+      'Local draft discarded from this browser; the latest GitHub version is open. Nothing was committed.',
+      false
+    );
+    renderDraftBanner();
+    refreshEditorChrome();
+    schedulePreview(0);
+    scheduleAnalysis(0);
+    handle.close();
+    const staged = initialDraft.pending.length
+      ? ' and ' + plural(initialDraft.pending.length, 'staged image')
+      : '';
+    toast('ok', 'Using latest GitHub version', 'Local draft' + staged + ' discarded from this browser. Nothing on GitHub changed.');
+  };
+
+  async function routeResolve(kind: 'remote' | 'local' | 'merge', text?: string): Promise<void> {
+    if (resolving || destroyed) return;
+    resolving = true;
+    let comparisonRefreshed = false;
+    handle.setBusy(true);
+    view?.setError('');
+    try {
+      const client = requireClient();
+      if (state.page !== page) throw new Error('The open page changed while this dialog was open.');
+      const fresh = await client.readText(page.path);
+      if (destroyed) return;
+      if (!fresh) {
+        throw new Error('This page no longer exists on GitHub. The local draft was kept in this browser.');
+      }
+      if (!latestRemote || fresh.sha !== latestRemote.sha) {
+        latestRemote = fresh;
+        comparisonRefreshed = true;
+        const nextModel = buildModel(baseText, fresh);
+        view?.setModel(
+          nextModel,
+          'GitHub changed again while you were resolving. The comparison has been refreshed against the newest remote version; review the changes and resolve them again. Nothing was applied.'
+        );
+        toast('warn', 'Remote changed again', 'Comparison refreshed. Your local draft is unchanged; review and resolve again before applying.');
+        return;
+      }
+      if (kind === 'remote') {
+        await applyRemote();
+        return;
+      }
+      const candidate = kind === 'local' ? initialDraft.content : text ?? '';
+      applyResolvedDraftContent(page, initialDraft, candidate, fresh);
+      handle.close();
+    } catch (err) {
+      if (destroyed) return;
+      const message = formatError(err);
+      if (view) view.setError(message);
+      else toast('err', 'Draft conflict could not be resolved', message);
+      setStatus('err', message);
+    } finally {
+      resolving = false;
+      if (!destroyed) {
+        handle.setBusy(false);
+        // setBusy(false) restores the pre-request disabled state; after a
+        // refreshed comparison the reset conflict choices must win.
+        if (comparisonRefreshed) view?.refreshControls();
+      }
+    }
+  }
+
+  let baseText: string | null = null;
+  const mountConflict = (base: string | null, remote: RepoText, notice?: string): void => {
+    baseText = base;
+    latestRemote = remote;
+    const model = buildModel(base, remote);
+    const viewRef = createDraftConflictView(model, {
+      onCancel: () => handle.close(),
+      onUseRemote: () => {
+        if (resolving) return;
+        void (async () => {
+          const staged = initialDraft.pending.length
+            ? ' and ' + plural(initialDraft.pending.length, 'staged image')
+            : '';
+          const confirmed = await confirmDialog({
+            title: 'Use latest GitHub version?',
+            message: 'Discard the local draft for “' + pageDisplayPath(page.path, state.config.contentRoot) + '” from this browser?',
+            detail:
+              'The local draft' +
+              staged +
+              ' will be deleted from this browser and the latest GitHub version will be shown. Nothing on GitHub is deleted or changed.',
+            confirmLabel: 'Discard draft and use remote',
+            danger: true,
+          });
+          if (!confirmed || destroyed) return;
+          await routeResolve('remote');
+        })();
+      },
+      onKeepLocal: () => {
+        void routeResolve('local');
+      },
+      onApplyMerge: (merged) => {
+        void routeResolve('merge', merged);
+      },
+    });
+    view = viewRef;
+    bodyHost.replaceChildren(viewRef.body);
+    footerHost.replaceChildren(viewRef.footer);
+    if (notice) viewRef.setModel(model, notice);
+  };
+
+  async function load(notice?: string): Promise<void> {
+    if (destroyed) return;
+    const token = ++loadSeq;
+    showLoading('Checking the latest GitHub version…');
+    try {
+      const client = requireClient();
+      const latest = await client.readText(page.path);
+      if (destroyed || token !== loadSeq) return;
+      if (state.page !== page) {
+        handle.close();
+        return;
+      }
+      if (!latest) {
+        showLoadError('This page no longer exists on GitHub. The local draft has been kept in this browser.');
+        return;
+      }
+      if (!draftHasRemoteChanges(initialDraft, latest.sha)) {
+        // The remote base is unchanged after all (or was reverted): restore directly.
+        page.sha = latest.sha;
+        page.baseRaw = latest.text;
+        handle.close();
+        restoreAvailableDraft();
+        return;
+      }
+      const base = await resolveDraftBaseText(initialDraft);
+      if (destroyed || token !== loadSeq) return;
+      mountConflict(base, latest, notice);
+    } catch (err) {
+      if (destroyed || token !== loadSeq) return;
+      showLoadError(formatError(err));
+    }
+  }
+
+  void load();
+}
+
 function restoreAvailableDraft(): void {
   const page = state.page;
   const draft = state.availableDraft;
@@ -5645,27 +6826,8 @@ function restoreAvailableDraft(): void {
   try {
     const parsed = parsePage(draft.content);
     page.snapshot = parsed;
-    page.meta = parsed.meta;
-    state.pending.clear();
-    for (const entry of draft.pending) {
-      if (!entry || typeof entry.src !== 'string' || typeof entry.repoPath !== 'string' || typeof entry.base64 !== 'string') continue;
-      const mime =
-        typeof entry.type === 'string' && entry.type
-          ? entry.type
-          : mimeForAssetExtension(assetExtension(entry.repoPath)) || 'image/png';
-      state.pending.set(entry.src, {
-        src: entry.src,
-        repoPath: entry.repoPath,
-        base64: entry.base64,
-        dataUrl: 'data:' + mime + ';base64,' + entry.base64,
-        mime,
-        bytes: typeof entry.bytes === 'number' ? entry.bytes : 0,
-        alt: typeof entry.alt === 'string' ? entry.alt : '',
-        title: typeof entry.title === 'string' ? entry.title : null,
-        caption: typeof entry.caption === 'string' ? entry.caption : null,
-        width: typeof entry.width === 'number' ? entry.width : null,
-      });
-    }
+    page.meta = { ...parsed.meta };
+    setDraftPending(draft);
     state.runtime?.setDocument(parsed.document);
     state.runtime?.refreshImages();
     if (ui.title) ui.title.value = parsed.meta.title;
@@ -5756,6 +6918,7 @@ function renderEditorWorkspace(): void {
   const workspace = maybe('workspace');
   if (!page || !workspace) return;
 
+  destroyStudio();
   destroyRuntime();
   const display = pageDisplayPath(page.path, state.config.contentRoot);
   const live = page.isNew ? null : liveUrlForPage(page.path, state.config.contentRoot, state.config.siteBase);
@@ -5856,6 +7019,16 @@ function renderEditorWorkspace(): void {
     'data-testid': 'source-button',
     onclick: () => openSourceDialog(),
   });
+  const historyButton = h('button', {
+    class: 'ad-btn ghost small',
+    type: 'button',
+    text: 'History',
+    title: 'View revision history, compare revisions and restore this page',
+    'data-testid': 'page-history',
+    onclick: () => {
+      void openStudioModule('history', { path: page.path });
+    },
+  });
   const move = h('button', {
     class: 'ad-btn ghost small',
     type: 'button',
@@ -5911,6 +7084,7 @@ function renderEditorWorkspace(): void {
       inspectorButton,
       details,
       source,
+      historyButton,
       move,
       duplicate,
       remove,
@@ -5991,7 +7165,10 @@ function renderEditorWorkspace(): void {
       { class: 'ad-preview-bar' },
       h('span', { text: 'Preview' }),
       h('span', { class: 'ad-spacer' }),
-      h('span', { text: 'approximate Starlight · production build is authoritative' })
+      h('span', {
+        title: PREVIEW_ACCURACY_NOTE,
+        text: 'Approximate preview · MDX not rendered · production build is authoritative',
+      })
     ),
     preview
   );
@@ -6421,7 +7598,7 @@ function openSourceDialog(): void {
       const raw = toPageEol(textarea.value, page.snapshot.eol);
       const parsed = parsePage(raw);
       page.snapshot = parsed;
-      page.meta = parsed.meta;
+      page.meta = { ...parsed.meta };
       state.runtime?.setDocument(parsed.document);
       if (editorUi) {
         editorUi.title.value = parsed.meta.title;
@@ -6768,7 +7945,8 @@ async function reloadPageFromGitHub(path: string): Promise<void> {
   state.missingImages = [];
   state.availableDraft = null;
   await openPage(path);
-  if (state.page && state.page.path === path) {
+  const reopened = state.page as OpenPage | null;
+  if (reopened && reopened.path === path) {
     setDraftUi('idle', 'No local draft', 'Reloaded the latest committed version from GitHub; local draft and unsaved edits were discarded.', false);
     paintDraftIndicator();
     renderDraftBanner();
@@ -6800,13 +7978,24 @@ async function commitPage(plan: CommitPlan): Promise<void> {
   if (blocking.length) {
     throw new Error('Save blocked: ' + blocking.map((issue) => issue.message).join(' '));
   }
+  // Keep a local draft before any write attempt so conflicts, dropped
+  // connections and ambiguous commit outcomes never lose the local work.
+  if (page.dirty || page.isNew || state.pending.size > 0) saveDraftNow('auto');
   setBusy(true);
   try {
     const files: CommitFile[] = [{ path: page.path, content: plan.content }];
     for (const image of plan.pending) {
       files.push({ path: image.repoPath, content: { base64: image.base64 }, encoding: 'base64' });
     }
-    const result = await client.commitFiles({ message: plan.message, files, expectedShas: plan.expected });
+    // Pin the branch head read immediately before the commit; commitFiles
+    // re-reads it and rejects the commit if the branch moved in between.
+    const expectedHeadSha = await client.resolveHead();
+    const result = await client.commitFiles({
+      message: plan.message,
+      files,
+      expectedShas: plan.expected,
+      expectedHeadSha,
+    });
     const fresh = await readTextStable(page.path, plan.content);
     if (!fresh || fresh.text !== plan.content) {
       throw new Error(
@@ -6820,6 +8009,8 @@ async function commitPage(plan: CommitPlan): Promise<void> {
     const wasNew = page.isNew;
     page.sha = fresh.sha;
     page.isNew = false;
+    page.baseRaw = plan.content;
+    const networkNote = result.reconciled ? ' GitHub confirmed the commit after a network interruption.' : '';
     const entry = state.pages.find((item) => item.path === page.path);
     if (entry) entry.sha = page.sha;
     else state.pages.push({ path: page.path, name: page.path.split('/').pop() ?? page.path, sha: page.sha });
@@ -6839,13 +8030,21 @@ async function commitPage(plan: CommitPlan): Promise<void> {
       scheduleDraftSave(250);
       setStatus(
         'warn',
-        'Saved the reviewed version of ' + pageDisplayPath(page.path, state.config.contentRoot) + '; newer edits are not committed.',
+        'Saved the reviewed version of ' +
+          pageDisplayPath(page.path, state.config.contentRoot) +
+          '; newer edits are not committed.' +
+          networkNote,
         result.commitUrl
       );
-      toast('warn', 'Saved; newer edits remain', 'Changes made while saving were kept and are not committed yet.', result.commitUrl);
+      toast(
+        'warn',
+        'Saved; newer edits remain',
+        'Changes made while saving were kept and are not committed yet.' + networkNote,
+        result.commitUrl
+      );
     } else {
       page.snapshot = parsed;
-      page.meta = parsed.meta;
+      page.meta = { ...parsed.meta };
       page.dirty = false;
       page.revision = 0;
       if (editorUi) editorUi.title.value = page.meta.title;
@@ -6874,7 +8073,8 @@ async function commitPage(plan: CommitPlan): Promise<void> {
         'Committed ' +
           pageDisplayPath(page.path, state.config.contentRoot) +
           '.' +
-          (wasNew ? ' The new page appears on the live site only after the next GitHub Pages rebuild.' : ''),
+          (wasNew ? ' The new page appears on the live site only after the next GitHub Pages rebuild.' : '') +
+          networkNote,
         result.commitUrl
       );
       toast(
@@ -6883,7 +8083,8 @@ async function commitPage(plan: CommitPlan): Promise<void> {
         plural(files.length, 'file') +
           ' in one commit: ' +
           result.commitSha.slice(0, 7) +
-          (wasNew ? '. New pages appear on the live site only after the next Pages rebuild.' : ''),
+          (wasNew ? '. New pages appear on the live site only after the next Pages rebuild.' : '') +
+          networkNote,
         result.commitUrl
       );
     }

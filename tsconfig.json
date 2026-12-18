@@ -1,0 +1,15 @@
+{
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "files": [".astro/types.d.ts"],
+  "include": [
+    "src/**/*",
+    "tests/**/*",
+    "scripts/**/*",
+    "astro.config.mjs",
+    "site.config.mjs"
+  ],
+  "exclude": ["dist", "node_modules", ".astro", ".git"]
+}

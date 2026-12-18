@@ -55,6 +55,12 @@ export interface SourceEditorController {
 
 const PAIR_CHARS = new Set(['(', ')', '[', ']', '{', '}', '"', "'", '`']);
 
+let sourceEditorInstance = 0;
+
+function isImeKey(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -94,12 +100,20 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
   let currentMatch = -1;
   let lastBalance = '';
   let onCursor: SourceCursorInfo = { line: 1, column: 1, selectionLength: 0, bracket: '' };
+  const idPrefix = 'ad-source-' + String(++sourceEditorInstance);
+  const diagnosticId = idPrefix + '-diagnostic';
+  const helpId = idPrefix + '-help';
 
   mount.replaceChildren();
   const root = el('div', { class: 'ad-source-editor', 'data-testid': 'source-editor' });
 
   /* ------------------------------------------------------------- find bar */
-  const findBar = el('div', { class: 'ad-source-find', 'data-testid': 'source-find-bar', role: 'search' });
+  const findBar = el('div', {
+    class: 'ad-source-find',
+    'data-testid': 'source-find-bar',
+    role: 'search',
+    'aria-label': 'Find and replace in source',
+  });
   findBar.hidden = true;
   const findInput = el('input', {
     type: 'text',
@@ -117,7 +131,13 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
     'aria-label': 'Replace with',
     'data-testid': 'source-replace',
   });
-  const findCount = el('span', { class: 'ad-source-find-count', 'data-testid': 'source-find-count', text: '0 matches' });
+  const findCount = el('span', {
+    class: 'ad-source-find-count',
+    'data-testid': 'source-find-count',
+    role: 'status',
+    'aria-live': 'polite',
+    text: '0 matches',
+  });
   const caseLabel = el('label', { class: 'ad-checkbox ad-source-find-case' });
   const caseInput = el('input', { type: 'checkbox', 'aria-label': 'Match case', 'data-testid': 'source-find-case' });
   caseLabel.append(caseInput, el('span', { text: 'Aa' }));
@@ -142,13 +162,26 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
     autocapitalize: 'off',
     autocomplete: 'off',
     'aria-label': 'Markdown and MDX source editor',
+    'aria-describedby': helpId + ' ' + diagnosticId,
     'data-testid': 'source-editor-textarea',
   });
   textarea.value = value;
   const surface = el('div', { class: 'ad-source-surface' }, highlightPre, textarea);
   const body = el('div', { class: 'ad-source-body' }, gutter, surface);
 
-  const diagnosticNode = el('div', { class: 'ad-source-diagnostic', 'data-testid': 'source-diagnostic', role: 'status', hidden: true });
+  const diagnosticNode = el('div', {
+    class: 'ad-source-diagnostic',
+    id: diagnosticId,
+    'data-testid': 'source-diagnostic',
+    role: 'status',
+    'aria-live': 'polite',
+    hidden: true,
+  });
+  const sourceHelp = el('span', {
+    class: 'ad-visually-hidden',
+    id: helpId,
+    text: 'Markdown and MDX source editor. Press Control+F to find and replace, Tab or Shift+Tab to indent, and Escape in the find bar to return to the editor.',
+  });
   const foot = el('div', { class: 'ad-source-foot' },
     el('span', { class: 'ad-source-position', 'data-testid': 'source-position', text: 'Ln 1, Col 1' }),
     el('span', { class: 'ad-source-bracket', 'data-testid': 'source-bracket' }),
@@ -156,7 +189,7 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
     el('span', { class: 'ad-spacer' }),
     el('span', { class: 'ad-source-eol', text: 'Line endings preserved on apply · Ctrl+F find · Tab / Shift+Tab indent' })
   );
-  root.append(findBar, diagnosticNode, body, foot);
+  root.append(findBar, diagnosticNode, body, foot, sourceHelp);
   mount.append(root);
 
   /* --------------------------------------------------------------- helpers */
@@ -382,7 +415,7 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.isComposing) return;
+    if (isImeKey(event)) return;
     const mod = event.ctrlKey || event.metaKey;
     if (mod && !event.altKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
@@ -421,20 +454,22 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
 
   findInput.addEventListener('input', () => refreshMatches());
   findInput.addEventListener('keydown', (event) => {
+    if (isImeKey(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       if (event.shiftKey) stepMatch(-1);
       else stepMatch(1);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      closeFind();
     }
   });
   replaceInput.addEventListener('keydown', (event) => {
+    if (isImeKey(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       doReplaceOne();
-    } else if (event.key === 'Escape') {
+    }
+  });
+  findBar.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !isImeKey(event)) {
       event.preventDefault();
       closeFind();
     }
@@ -495,8 +530,13 @@ export function createSourceEditor(mount: HTMLElement, options: SourceEditorOpti
       diagnosticNode.textContent = message ?? '';
       diagnosticNode.classList.toggle('is-error', Boolean(message));
       root.classList.toggle('has-diagnostic', Boolean(message));
-      if (diagnostic) diagnosticNode.dataset.invalid = 'true';
-      else delete diagnosticNode.dataset.invalid;
+      if (diagnostic) {
+        diagnosticNode.dataset.invalid = 'true';
+        textarea.setAttribute('aria-invalid', 'true');
+      } else {
+        delete diagnosticNode.dataset.invalid;
+        textarea.removeAttribute('aria-invalid');
+      }
     },
     getDiagnostic(): string | null {
       return diagnostic;

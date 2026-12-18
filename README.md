@@ -70,7 +70,11 @@ meta tokens, and images can be uploaded, picked from the repository asset librar
 inserted by URL with alt/title/caption/width/alignment. Unsaved work autosaves to a
 browser-local draft (including pending staged images); a banner offers explicit restore
 or discard on reopen and warns when GitHub has newer changes, since local drafts are
-never applied automatically and are never committed until Save. GFM table limits
+never applied automatically and are never committed until Save. When GitHub changed
+while a draft was pending, **Compare & resolve…** opens a three-way comparison
+(base / local draft / latest remote) that auto-merges compatible edits, lists
+overlapping sections for an explicit Keep local/Keep remote choice, and re-checks the
+remote SHA before applying so stale resolutions are rejected. GFM table limits
 (merged cells, header columns, widths) are explained in the UI and lossy controls are
 disabled. The workspace and its limitations are documented in
 [docs/EDITOR.md](docs/EDITOR.md).
@@ -92,14 +96,57 @@ review dialog) and never claim success.
 
 The **Dashboard** shows totals and content-health checks computed from the repository files
 plus recent commits from the GitHub API, with the time of the snapshot and links to the
-live site and workflow runs. It does not read Actions or deployment status (that needs
-`Actions: read`, which the console does not request), so publishing is described as an
-Astro + Starlight rebuild rather than reported as a deploy state. Because the site is a
-static Astro + Starlight Pages build, created, moved, duplicated or deleted pages and
+live site and workflow runs. Its widgets (publishing, health, recent documents, reviews,
+drafts, analytics settings, assets, activity and projects) can be shown, hidden and
+reordered from **Studio → Workspace** (stored in this browser only). Because the site is
+a static Astro + Starlight Pages build, created, moved, duplicated or deleted pages and
 changed images are committed to GitHub straight away but appear on the live site only
-after the next Pages rebuild finishes; the console says so in its operation results and
-does not pretend to know when that build has completed. The `/admin/` page is `noindex`,
-excluded from the sitemap and disallowed in `public/robots.txt`.
+after the next Pages rebuild finishes; commits never claim the live site has updated.
+Real workflow runs, deployments and Pages builds are read from GitHub when the token can
+read Actions/Pages; missing permissions are reported honestly. The `/admin/` page is
+`noindex`, excluded from the sitemap and disallowed in `public/robots.txt`.
+
+### Documentation Studio (Phases 6–16)
+
+**Studio** in the document rail or project home opens a lazy-loaded workspace over
+repository-backed `.docs-cms/*.json` files (no extra database). Every mutation still
+goes through the guarded GitHub commit path with a pinned branch head (`expectedHeadSha`),
+per-file `expectedShas`, and conflict errors instead of force updates:
+
+- **History** – page revision comparison (side-by-side/unified + word highlights), restore
+  as a new commit, bounded deleted-document scan/recovery, and asset revision restore.
+- **Publishing** – real workflow runs/jobs, deployments, Pages build and preview pull
+  requests (when the token can read them), deploy dispatch/rerun, preview PR creation and a
+  scheduled-publish queue. Preview builds upload a PR artifact; the GitHub Actions workflows
+  are local files until the owner commits and pushes them.
+- **Content** – custom templates (plus built-in templates), snippets, synchronized
+  reusable blocks, folder metadata and guarded folder duplicate/copy operations.
+- **Health & graph** – documentation graph explorer, backlinks/orphans, deterministic health
+  checks, consistency review and dependency-impact analysis.
+- **SEO** – metadata editing, repository SEO audit, redirect manager (static HTML redirect
+  pages), sitemap inspection and navigation checks.
+- **Insights** – documentation statistics, content performance, optional analytics provider
+  integration with explicit unconfigured/CSP/error states, and real CSV/Excel/HTML/PDF report
+  exports.
+- **Collaboration** – repository-backed roles/members, review requests, anchored comments
+  and activity log. Workspace roles are **advisory client-side workflow guards**, not a
+  security boundary: the GitHub token's repository permissions remain authoritative.
+  Real multi-user authorization needs a server-side auth backend and is external infra.
+- **Automation** – rules for deterministic health checks, signed outgoing HTTPS webhooks
+  and release notes, run history, schedule overview, and local webhook signature/event
+  utilities. Scheduled/manual runs execute in GitHub Actions, not in the browser.
+- **Import & export** – migration assistant for Markdown/MDX and common docs exports,
+  ZIP validation with traversal/zip-bomb/symlink protections, project/document archives,
+  backup export and restore into new paths only.
+- **Workspace** – density/fonts/default editor mode, dashboard widgets, shortcut reference
+  and recent documents, saved in browser localStorage.
+
+Global productivity shortcuts: Ctrl/Cmd+K opens the command palette, Ctrl/Cmd+Shift+F
+opens global search, Ctrl/Cmd+Alt+N creates a page, Ctrl/Cmd+Alt+H opens page history,
+Ctrl/Cmd+Alt+M cycles editor modes and `?` opens the shortcut dialog when not typing. The
+visual editor link dialog uses Ctrl/Cmd+Shift+K. See [docs/STUDIO.md](docs/STUDIO.md) for
+architecture, repository config files, workflows, external infrastructure setup,
+security boundaries and known limitations.
 
 The editor is described in [docs/EDITOR.md](docs/EDITOR.md): conversion rules, raw-MDX
 handling, save workflow, security limits and known limitations.
@@ -107,9 +154,11 @@ handling, save workflow, security limits and known limitations.
 Requires **Node 24** or newer and **pnpm 11** or newer (`engines` in `package.json`).
 
 ```bash
-pnpm test        # conversion, Phase 3 console ops, Phase 4 editor/draft logic, GitHub client, preview tests
-pnpm test:e2e    # headless browser run against a mocked GitHub API (Phase 3 + Phase 4 workspace flows)
-pnpm build       # production Astro build
+pnpm typecheck   # Astro check with the strict tsconfig (src, tests, scripts, config)
+pnpm test        # conversion, console ops, editor/GitHub client, CMS libraries, schedule/automation runners
+pnpm test:e2e    # headless browser run against a mocked GitHub API (Phase 3–16 flows)
+pnpm build       # production Astro build (also expands shared blocks and writes static redirects)
+pnpm test:integration:github  # opt-in real GitHub test; needs GITHUB_INTEGRATION_TOKEN + GITHUB_INTEGRATION_REPO (separate scratch repo)
 ```
 
 `pnpm test:e2e` uses an installed Chrome/Edge (override with `E2E_BROWSER`), can reuse a
@@ -125,30 +174,56 @@ src/lib/projects.ts           data merged with the content folders
 src/lib/project-meta.ts       accent colour validation and fallbacks
 src/lib/dashboard.ts          pure dashboard totals and content-health model
 src/lib/console/              path policy, link rewriting, page/asset operations, local draft storage
+src/lib/cms/                  pure CMS libraries (models/store, history diff, publishing, content,
+                              intelligence, SEO/redirects/analytics/reporting, permissions/activity,
+                              automation/webhooks/schedule, import/export/ZIP, build outputs)
 src/lib/editor/               MDX conversion, frontmatter, GitHub client, preview, URL policy,
                               code-fence meta, document stats/diagnostics, slash commands, source logic
 src/pages/admin.astro         console shell (noindex, CSP, runtime config)
 src/scripts/admin.ts          console shell, explorer, asset manager, dashboard, editor workspace and save workflow
-src/scripts/console/          outline and inspector/frontmatter panel controllers
+src/scripts/console/          outline, inspector, command palette/global search and Studio shell/modules
 src/scripts/editor/           Tiptap editor runtime, toolbar, bubble/slash menus, source editor, dialogs, node views
 src/styles/tokens.css         palette and fonts for both themes
 src/styles/theme.css          site styling, imported by Starlight
 src/styles/admin.css          console shell and dashboard styling
+src/styles/studio.css         Documentation Studio workspace styling
 src/styles/editor.css         editor/toolbar styling
+scripts/scheduled-publish.mjs    due schedule queue runner used by the workflow
+scripts/cms-automation-runner.mjs automation rule runner used by the workflow
 site.config.mjs               site/repository identity shared by build, console, e2e and tests
-astro.config.mjs              site config, generated sidebar, fonts, sitemap integration
+astro.config.mjs              site config, generated sidebar, fonts, sitemap/build output integration
 .github/workflows/ci.yml      pull-request / manual CI: install, test, build
 .github/workflows/deploy.yml  main-branch test gate + Pages build and deploy
+.github/workflows/preview.yml pull-request preview build artifact (no production deploy)
+.github/workflows/scheduled-publish.yml  every-15-minute due scheduled page updates
+.github/workflows/cms-automation.yml     daily/manual automation rule runs + webhook delivery
+.docs-cms/                    optional repository CMS JSON created on first save (templates, snippets,
+                              blocks, folders, redirects, settings, schedule, automation, collaboration, activity)
 ```
 
 ## Deploy
 
-Push to `main`. `.github/workflows/deploy.yml` runs `pnpm test`, builds with pnpm and
-publishes `dist/` to Pages. Pull requests and manual runs use `.github/workflows/ci.yml`.
-No TypeScript typecheck step is wired up yet (it would need `typescript` and
-`@astrojs/check` as dev dependencies); the Astro build and Node test runner are the
-current gates.
+Push to `main`. `.github/workflows/deploy.yml` installs with a frozen lockfile, runs
+`pnpm typecheck`, `pnpm test` and `pnpm build`, and then publishes `dist/` to Pages; a
+failed check stops the deploy. Pull requests and manual runs use
+`.github/workflows/ci.yml`, which runs the same checks plus an `e2e` job against the
+preinstalled Chrome. `pnpm typecheck` runs `astro check` with the strict `tsconfig.json`
+added in Phase 5 (`typescript`, `@astrojs/check` and `@types/node` are dev
+dependencies). The opt-in real-GitHub integration test (`scripts/integration/github-real.mjs`)
+requires a separate scratch repository and explicit environment variables and is not
+run in CI.
 
 The site URL, base path, repository, branch and file locations live in `site.config.mjs`.
 `astro.config.mjs`, the console and the e2e suite import it; a custom Astro integration
 keeps `/admin/` out of the generated sitemap while `public/robots.txt` disallows it.
+At build time another hook expands synchronized reusable-block markers from
+`.docs-cms/blocks.json` in generated HTML and writes static redirect pages from
+`.docs-cms/redirects.json` (meta refresh + canonical + JS, never an HTTP 301; existing
+routes are never overwritten).
+
+The workflows added for Studio (preview artifact, scheduled publish and CMS automation)
+are committed files only in this workspace until the owner commits and pushes them. They
+need the default `GITHUB_TOKEN` permissions configured in those YAML files; automation
+webhooks additionally need an optional `CMS_WEBHOOK_SECRET` repository secret. The admin
+token scopes and external infrastructure (live webhook receiver, analytics proxy/auth,
+server-side authorization) are documented in [docs/STUDIO.md](docs/STUDIO.md).

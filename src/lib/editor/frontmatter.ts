@@ -18,7 +18,7 @@ export interface SplitPageResult {
   hasFrontmatter: boolean;
 }
 
-const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const FRONTMATTER_RE = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 
 export function detectEol(text: string): Eol {
   return text.includes('\r\n') ? 'crlf' : 'lf';
@@ -35,7 +35,7 @@ export function splitPage(raw: string): SplitPageResult {
   const match = FRONTMATTER_RE.exec(text);
   if (!match) return { frontmatter: '', body: text, eol, bom, hasFrontmatter: false };
   return {
-    frontmatter: match[1],
+    frontmatter: match[1] ?? '',
     body: text.slice(match[0].length),
     eol,
     bom,
@@ -47,8 +47,9 @@ export interface JoinPageOptions { eol?: Eol; bom?: boolean }
 
 /** Rebuild a page file. The body is kept byte-for-byte apart from line endings. */
 export function joinPage(frontmatter: string, body: string, options: JoinPageOptions = {}): string {
-  const fm = frontmatter.replace(/\r\n/g, '\n').trimEnd();
-  const lf = '---\n' + fm + '\n---\n' + body.replace(/\r\n/g, '\n');
+  const fm = frontmatter.replace(/\r\n/g, '\n');
+  const fmBlock = fm ? fm + '\n' : '';
+  const lf = '---\n' + fmBlock + '---\n' + body.replace(/\r\n/g, '\n');
   const prefix = options.bom ? '\uFEFF' : '';
   return prefix + (options.eol === 'crlf' ? lf.replace(/\n/g, '\r\n') : lf);
 }
@@ -83,7 +84,11 @@ export function validateFrontmatterText(frontmatter: string): string | null {
   const doc = parseDocument(frontmatter);
   if (doc.errors.length) return 'Frontmatter is not valid YAML: ' + doc.errors[0].message;
   const data = doc.toJS();
-  if (data !== null && (typeof data !== 'object' || Array.isArray(data))) {
+  if (data === null) {
+    if (doc.contents === null) return null;
+    return 'Frontmatter must be a YAML mapping of key: value pairs.';
+  }
+  if (typeof data !== 'object' || Array.isArray(data)) {
     return 'Frontmatter must be a YAML mapping of key: value pairs.';
   }
   return null;
@@ -147,14 +152,18 @@ export function readPreviewMeta(frontmatter: string): PreviewMeta {
   };
 }
 
+function mapIsEmpty(doc: ReturnType<typeof parseDocument>, key: string): boolean {
+  const value = doc.get(key) as unknown as { items?: unknown[] } | null;
+  if (!value || typeof value !== 'object') return false;
+  return Array.isArray(value.items) && value.items.length === 0;
+}
+
 function sidebarIsEmpty(doc: ReturnType<typeof parseDocument>): boolean {
-  const sidebar = doc.get('sidebar') as unknown as { items?: unknown[] } | null;
-  return !sidebar || !Array.isArray(sidebar.items) || sidebar.items.length === 0;
+  return mapIsEmpty(doc, 'sidebar');
 }
 
 function heroIsEmpty(doc: ReturnType<typeof parseDocument>): boolean {
-  const hero = doc.get('hero') as unknown as { items?: unknown[] } | null;
-  return !hero || !Array.isArray(hero.items) || hero.items.length === 0;
+  return mapIsEmpty(doc, 'hero');
 }
 
 /**

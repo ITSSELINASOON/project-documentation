@@ -61,6 +61,12 @@ interface MenuSpec {
 
 type AnyChain = Record<string, (...args: unknown[]) => AnyChain> & { run: () => boolean };
 
+let toolbarInstance = 0;
+
+function isImeKey(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229;
+}
+
 function currentBlockValue(editor: Editor): string {
   const parent = editor.state.selection.$from.parent;
   if (parent.type.name === 'heading') return 'h' + String(parent.attrs.level ?? 1);
@@ -162,12 +168,16 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
   toolbar.setAttribute('aria-label', 'Formatting');
 
   const refreshers: Array<() => void> = [];
-  const menus: Array<{ menu: HTMLButtonElement; wrap: HTMLElement; trigger: HTMLButtonElement }> = [];
+  const menus: Array<{ menu: HTMLDivElement; wrap: HTMLElement; trigger: HTMLButtonElement }> = [];
   let openMenu: HTMLElement | null = null;
+  const toolbarId = ++toolbarInstance;
+  let menuSeq = 0;
+  let codeCopyTimer: number | null = null;
 
   const closeMenus = (): void => {
     for (const entry of menus) {
       entry.menu.hidden = true;
+      entry.menu.style.left = '';
       entry.trigger.setAttribute('aria-expanded', 'false');
       entry.wrap.classList.remove('is-open');
     }
@@ -209,19 +219,50 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
   const addMenu = (parent: HTMLElement, spec: MenuSpec): void => {
     const wrap = el('span', { class: 'ad-tool-menu-wrap' });
     wrap.dataset.menu = spec.testid;
+    const menuId = 'ad-tool-menu-' + toolbarId + '-' + (++menuSeq);
     const trigger = el('button', {
       type: 'button',
-      class: 'ad-tool-btn ad-tool-menu-trigger',
+      class: 'ad-tool-btn ad-tool-menu-trigger' + (spec.triggerText ? ' has-text' : ''),
       'data-testid': spec.testid,
       title: spec.title,
       'aria-label': spec.label,
       'aria-haspopup': 'menu',
       'aria-expanded': 'false',
+      'aria-controls': menuId,
     });
     trigger.innerHTML = spec.icon + (spec.triggerText ? '<span class="ad-tool-btn-text">' + spec.triggerText + '</span>' : '<span class="ad-tool-caret" aria-hidden="true">▾</span>');
-    const menu = el('div', { class: 'ad-tool-menu', role: 'menu', 'aria-label': spec.label, 'data-testid': spec.testid + '-menu' });
+    const menu = el('div', {
+      class: 'ad-tool-menu',
+      id: menuId,
+      role: 'menu',
+      'aria-label': spec.label,
+      'data-testid': spec.testid + '-menu',
+    });
     menu.hidden = true;
     const itemStates: Array<{ button: HTMLButtonElement; spec: MenuItemSpec }> = [];
+    const enabledItems = (): HTMLButtonElement[] =>
+      itemStates.filter((item) => !item.button.disabled).map((item) => item.button);
+    const open = (): void => {
+      const willOpen = menu.hidden;
+      closeMenus();
+      if (!willOpen) return;
+      menu.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      wrap.classList.add('is-open');
+      openMenu = wrap;
+      // Keep the menu inside the viewport on narrow panes.
+      const rect = menu.getBoundingClientRect();
+      const overflowRight = rect.right - (window.innerWidth - 8);
+      if (overflowRight > 0) {
+        menu.style.left = -Math.min(overflowRight, Math.max(0, rect.left - 8)) + 'px';
+      }
+    };
+    const focusEdge = (edge: 'first' | 'last'): void => {
+      const available = enabledItems();
+      if (menu.hidden) open();
+      const button = edge === 'first' ? available[0] : available[available.length - 1];
+      button?.focus();
+    };
     for (const item of spec.items) {
       const button = el('button', {
         type: 'button',
@@ -239,7 +280,9 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
       button.addEventListener('mousedown', (event) => event.preventDefault());
       button.addEventListener('click', () => {
         if (button.disabled) return;
+        const hadFocus = wrap.contains(document.activeElement);
         closeMenus();
+        if (hadFocus) trigger.focus();
         item.onClick();
       });
       menu.append(button);
@@ -248,31 +291,48 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     trigger.addEventListener('mousedown', (event) => event.preventDefault());
     trigger.addEventListener('click', (event) => {
       event.preventDefault();
-      const willOpen = menu.hidden;
-      closeMenus();
-      if (willOpen) {
-        menu.hidden = false;
-        trigger.setAttribute('aria-expanded', 'true');
-        wrap.classList.add('is-open');
-        openMenu = wrap;
-      }
+      open();
     });
     trigger.addEventListener('keydown', (event) => {
+      if (isImeKey(event)) return;
       if (event.key === 'Escape' && !menu.hidden) {
         event.preventDefault();
         closeMenus();
         trigger.focus();
-      } else if (event.key === 'ArrowDown' && !menu.hidden) {
+      } else if (event.key === 'ArrowDown') {
         event.preventDefault();
-        const enabled = itemStates.find((item) => !item.button.disabled);
-        enabled?.button.focus();
+        focusEdge('first');
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        focusEdge('last');
       }
     });
     menu.addEventListener('keydown', (event) => {
+      if (isImeKey(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
         closeMenus();
         trigger.focus();
+        return;
+      }
+      if (event.key === 'Tab') {
+        closeMenus();
+        trigger.focus();
+        return;
+      }
+      const available = enabledItems();
+      const current = available.indexOf(document.activeElement as HTMLButtonElement);
+      if (current < 0) return;
+      let next = -1;
+      if (event.key === 'ArrowDown') next = (current + 1) % available.length;
+      else if (event.key === 'ArrowUp') next = (current - 1 + available.length) % available.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = available.length - 1;
+      if (next >= 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        available[next]?.focus();
       }
     });
     wrap.append(trigger, menu);
@@ -406,7 +466,7 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
   addButton(marks, {
     testid: 'toolbar-link',
     label: 'Link',
-    title: 'Insert or edit link (Ctrl+K)',
+    title: 'Insert or edit link (Ctrl+Shift+K)',
     icon: iconSvg('link'),
     onClick: handlers.openLink,
     active: () => editor.isActive('link'),
@@ -702,17 +762,25 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     type: 'button',
     class: 'ad-btn ghost small ad-toolbar-text-btn',
     title: 'Copy code',
+    'aria-label': 'Copy code block',
     'data-testid': 'code-copy-button',
   });
   codeCopy.innerHTML = iconSvg('copy') + '<span>Copy</span>';
+  const codeCopyStatus = el('span', {
+    class: 'ad-visually-hidden',
+    role: 'status',
+    'aria-live': 'polite',
+    'data-testid': 'code-copy-status',
+  });
   const codeDelete = el('button', {
     type: 'button',
     class: 'ad-btn ghost small ad-toolbar-text-btn',
     title: 'Remove code block',
+    'aria-label': 'Remove code block',
     'data-testid': 'code-delete-button',
     text: 'Remove',
   });
-  codeRow.append(languageSelect, codeTitleInput, codeHighlightInput, codeCopy, codeDelete);
+  codeRow.append(languageSelect, codeTitleInput, codeHighlightInput, codeCopy, codeCopyStatus, codeDelete);
   toolbar.append(codeRow);
 
   languageSelect.addEventListener('change', () => {
@@ -732,10 +800,12 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     const rawHighlights = codeHighlightInput.value.trim();
     if (rawHighlights && !/^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$/.test(rawHighlights)) {
       codeHighlightInput.classList.add('is-invalid');
+      codeHighlightInput.setAttribute('aria-invalid', 'true');
       codeHighlightInput.title = 'Use line numbers or ranges such as 1,3-5.';
       return;
     }
     codeHighlightInput.classList.remove('is-invalid');
+    codeHighlightInput.removeAttribute('aria-invalid');
     codeHighlightInput.title = '';
     const meta = updateCodeMeta(block.meta, {
       title: codeTitleInput.value.trim() || null,
@@ -746,6 +816,7 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
   codeTitleInput.addEventListener('change', applyCodeMetaFromInputs);
   codeHighlightInput.addEventListener('change', applyCodeMetaFromInputs);
   codeTitleInput.addEventListener('keydown', (event) => {
+    if (isImeKey(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       codeTitleInput.blur();
@@ -755,6 +826,7 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     }
   });
   codeHighlightInput.addEventListener('keydown', (event) => {
+    if (isImeKey(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       codeHighlightInput.blur();
@@ -769,10 +841,14 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     copyText(block.node.textContent);
     codeCopy.classList.add('is-active');
     codeCopy.querySelector('span')!.textContent = 'Copied';
-    window.setTimeout(() => {
+    codeCopyStatus.textContent = 'Copied code block to clipboard';
+    if (codeCopyTimer !== null) window.clearTimeout(codeCopyTimer);
+    codeCopyTimer = window.setTimeout(() => {
+      codeCopyTimer = null;
       codeCopy.classList.remove('is-active');
       const span = codeCopy.querySelector('span');
       if (span) span.textContent = 'Copy';
+      codeCopyStatus.textContent = '';
     }, 1200);
   });
   codeDelete.addEventListener('click', () => {
@@ -830,6 +906,7 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     editor.chain().focus().updateAttributes('admonition', { title: calloutTitle.value.trim() || null }).run();
   });
   calloutTitle.addEventListener('keydown', (event) => {
+    if (isImeKey(event)) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       calloutTitle.blur();
@@ -855,12 +932,38 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     closeMenus();
   };
   const onDocumentKey = (event: KeyboardEvent): void => {
+    if (isImeKey(event)) return;
     if (event.key === 'Escape' && openMenu) {
       closeMenus();
     }
   };
+  const onWindowResize = (): void => {
+    if (openMenu) closeMenus();
+  };
+  const onToolbarKey = (event: KeyboardEvent): void => {
+    if (event.defaultPrevented || isImeKey(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement) || !toolbar.contains(target)) return;
+    if (target.closest('.ad-tool-menu')) return;
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft' && event.key !== 'Home' && event.key !== 'End') return;
+    const buttons = Array.from(toolbar.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')).filter(
+      (button) => button.offsetParent !== null
+    );
+    const current = buttons.indexOf(target);
+    if (current < 0 || !buttons.length) return;
+    event.preventDefault();
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? buttons.length - 1
+          : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+  };
   document.addEventListener('pointerdown', onDocumentPointer, true);
   document.addEventListener('keydown', onDocumentKey, true);
+  window.addEventListener('resize', onWindowResize);
+  toolbar.addEventListener('keydown', onToolbarKey);
 
   /* ------------------------------------------------------------- syncing */
   const refresh = (): void => {
@@ -879,6 +982,7 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
       if (document.activeElement !== codeHighlightInput) {
         codeHighlightInput.value = parsed.highlightSpec;
         codeHighlightInput.classList.remove('is-invalid');
+        codeHighlightInput.removeAttribute('aria-invalid');
       }
     }
     if (!calloutRow.hidden) {
@@ -902,6 +1006,10 @@ export function createToolbar(toolbar: HTMLElement, editor: Editor, handlers: To
     destroy: () => {
       document.removeEventListener('pointerdown', onDocumentPointer, true);
       document.removeEventListener('keydown', onDocumentKey, true);
+      window.removeEventListener('resize', onWindowResize);
+      toolbar.removeEventListener('keydown', onToolbarKey);
+      if (codeCopyTimer !== null) window.clearTimeout(codeCopyTimer);
+      codeCopyTimer = null;
       editor.off('transaction', onTransaction);
       editor.off('selectionUpdate', onSelection);
       editor.off('focus', onFocus);

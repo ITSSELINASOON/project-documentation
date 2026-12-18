@@ -12,6 +12,15 @@
  * turned into a GitHubError, and nothing is ever logged.
  */
 
+import type {
+  DeploymentInfo,
+  DeploymentStatusInfo,
+  PagesBuildInfo,
+  WorkflowInfo,
+  WorkflowJobInfo,
+  WorkflowRunInfo,
+} from '../cms/models.ts';
+
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type GitHubErrorKind =
@@ -24,15 +33,24 @@ export type GitHubErrorKind =
   | 'validation'
   | 'server';
 
+export type CommitOutcome = 'applied' | 'not_applied' | 'unknown';
+
 export class GitHubError extends Error {
   readonly status: number;
   readonly kind: GitHubErrorKind;
+  readonly commitOutcome?: CommitOutcome;
 
-  constructor(kind: GitHubErrorKind, status: number, message: string) {
+  constructor(
+    kind: GitHubErrorKind,
+    status: number,
+    message: string,
+    options?: { commitOutcome?: CommitOutcome }
+  ) {
     super(message);
     this.name = 'GitHubError';
     this.kind = kind;
     this.status = status;
+    if (options?.commitOutcome) this.commitOutcome = options.commitOutcome;
   }
 }
 
@@ -97,6 +115,8 @@ export interface CommitResult {
   treeSha: string;
   files: string[];
   deleted: string[];
+  /** True when the ref update response was lost but the commit was confirmed on GitHub. */
+  reconciled?: boolean;
 }
 
 export interface CommitSummary {
@@ -107,10 +127,276 @@ export interface CommitSummary {
   htmlUrl: string;
 }
 
+export type CommitFileStatus =
+  | 'added'
+  | 'removed'
+  | 'modified'
+  | 'renamed'
+  | 'copied'
+  | 'changed'
+  | 'unchanged';
+
+export interface CommitDetailFile {
+  filename: string;
+  previousFilename?: string;
+  status: CommitFileStatus;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch?: string;
+}
+
+export interface CommitDetails {
+  sha: string;
+  message: string;
+  authorName: string;
+  authorLogin: string;
+  date: string;
+  htmlUrl: string;
+  parents: string[];
+  files: CommitDetailFile[];
+}
+
+export interface PullRequestInfo {
+  number: number;
+  title: string;
+  state: string;
+  branch: string;
+  sha: string;
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+  draft: boolean;
+}
+
+export interface PagesInfo {
+  htmlUrl?: string;
+  status?: string;
+  cname?: string;
+  buildType?: string;
+  sourceBranch?: string;
+  sourcePath?: string;
+}
+
 const DEFAULT_BASE_URL = 'https://api.github.com';
 const API_VERSION = '2022-11-28';
 const MAX_PATH_LENGTH = 300;
+const MAX_BRANCH_LENGTH = 120;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const INVALID_BRANCH_CHARS = /[\s~^:?*\[\]\\]/;
+const COMMIT_FILE_STATUSES: CommitFileStatus[] = [
+  'added',
+  'removed',
+  'modified',
+  'renamed',
+  'copied',
+  'changed',
+  'unchanged',
+];
+
+function requireRef(ref: unknown, what = 'A git ref'): string {
+  if (typeof ref !== 'string' || ref.trim() === '') {
+    throw new GitHubError('validation', 0, what + ' is required.');
+  }
+  const value = ref.trim();
+  if (CONTROL_CHARS.test(value)) {
+    throw new GitHubError('validation', 0, what + ' may not contain control characters.');
+  }
+  return value;
+}
+
+function requireId(value: unknown, what: string): string {
+  const text =
+    typeof value === 'number' && Number.isFinite(value)
+      ? String(value)
+      : typeof value === 'string'
+        ? value.trim()
+        : '';
+  if (!text) throw new GitHubError('validation', 0, what + ' is required.');
+  return text;
+}
+
+function assertBranchName(branchName: string): string {
+  if (typeof branchName !== 'string' || branchName.length === 0) {
+    throw new GitHubError('validation', 0, 'A branch name is required.');
+  }
+  if (branchName.length > MAX_BRANCH_LENGTH) {
+    throw new GitHubError(
+      'validation',
+      0,
+      'Branch names may not be longer than ' + MAX_BRANCH_LENGTH + ' characters.'
+    );
+  }
+  if (CONTROL_CHARS.test(branchName) || INVALID_BRANCH_CHARS.test(branchName)) {
+    throw new GitHubError('validation', 0, 'Branch names may not contain spaces or special characters.');
+  }
+  if (branchName.startsWith('/') || branchName.endsWith('/') || branchName.includes('//')) {
+    throw new GitHubError('validation', 0, 'Branch names may not start or end with a slash or contain empty segments.');
+  }
+  if (branchName.includes('..') || branchName.includes('@{') || branchName.endsWith('.')) {
+    throw new GitHubError('validation', 0, 'Branch names contain an unsafe path segment.');
+  }
+  for (const segment of branchName.split('/')) {
+    if (segment === '' || segment.startsWith('.') || segment.endsWith('.lock')) {
+      throw new GitHubError('validation', 0, 'Branch names contain an unsafe path segment.');
+    }
+  }
+  return branchName;
+}
+
+function responseItems(data: unknown, key: string): unknown[] {
+  if (Array.isArray(data)) return data;
+  const record = asRecord(data);
+  return record && Array.isArray(record[key]) ? record[key] : [];
+}
+
+function normalizeCommitFileStatus(value: unknown): CommitFileStatus {
+  return typeof value === 'string' && (COMMIT_FILE_STATUSES as string[]).includes(value)
+    ? (value as CommitFileStatus)
+    : 'modified';
+}
+
+function countField(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function textFromContents(path: string, data: unknown): RepoText | null {
+  if (!data) return null;
+  const entry = asRecord(data);
+  if (!entry || typeof entry.content !== 'string') {
+    throw new GitHubError(
+      'validation',
+      200,
+      'GitHub did not return inline content for ' + path + '; the file may be too large to read through the Contents API.'
+    );
+  }
+  return { text: decodeUtf8Base64(entry.content), sha: typeof entry.sha === 'string' ? entry.sha : '' };
+}
+
+function binaryFromContents(path: string, data: unknown): RepoBlob | null {
+  if (!data) return null;
+  const entry = asRecord(data);
+  if (!entry || typeof entry.content !== 'string') {
+    throw new GitHubError(
+      'validation',
+      200,
+      'GitHub did not return inline content for ' + path + '; the file may be too large to read through the Contents API.'
+    );
+  }
+  const base64 = entry.content;
+  const size = typeof entry.size === 'number' ? entry.size : base64ToBytes(base64).length;
+  return { base64, sha: typeof entry.sha === 'string' ? entry.sha : '', size };
+}
+
+function mapWorkflow(value: unknown): WorkflowInfo | null {
+  const item = asRecord(value);
+  if (!item || typeof item.id !== 'number' || !Number.isFinite(item.id)) return null;
+  const workflow: WorkflowInfo = {
+    id: item.id,
+    name: typeof item.name === 'string' ? item.name : '',
+    path: typeof item.path === 'string' ? item.path : '',
+    state: typeof item.state === 'string' ? item.state : '',
+  };
+  if (typeof item.html_url === 'string') workflow.htmlUrl = item.html_url;
+  return workflow;
+}
+
+function mapWorkflowRun(value: unknown): WorkflowRunInfo | null {
+  const run = asRecord(value);
+  if (!run) return null;
+  const mapped: WorkflowRunInfo = {
+    id: finiteNumber(run.id, 0),
+    name: typeof run.name === 'string' ? run.name : '',
+    runNumber: finiteNumber(run.run_number, 0),
+    event: typeof run.event === 'string' ? run.event : '',
+    status: typeof run.status === 'string' ? run.status : '',
+    conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+    branch: typeof run.head_branch === 'string' ? run.head_branch : '',
+    headSha: typeof run.head_sha === 'string' ? run.head_sha : '',
+    htmlUrl: typeof run.html_url === 'string' ? run.html_url : '',
+    createdAt: typeof run.created_at === 'string' ? run.created_at : '',
+    updatedAt: typeof run.updated_at === 'string' ? run.updated_at : '',
+  };
+  if (typeof run.workflow_id === 'number' && Number.isFinite(run.workflow_id)) mapped.workflowId = run.workflow_id;
+  if (typeof run.display_title === 'string') mapped.displayTitle = run.display_title;
+  return mapped;
+}
+
+function mapWorkflowJob(value: unknown): WorkflowJobInfo | null {
+  const job = asRecord(value);
+  if (!job) return null;
+  const steps: WorkflowJobInfo['steps'] = [];
+  if (Array.isArray(job.steps)) {
+    for (const rawStep of job.steps) {
+      const step = asRecord(rawStep);
+      if (!step) continue;
+      steps.push({
+        number: finiteNumber(step.number, 0),
+        name: typeof step.name === 'string' ? step.name : '',
+        status: typeof step.status === 'string' ? step.status : '',
+        conclusion: typeof step.conclusion === 'string' ? step.conclusion : null,
+      });
+    }
+  }
+  return {
+    id: finiteNumber(job.id, 0),
+    name: typeof job.name === 'string' ? job.name : '',
+    status: typeof job.status === 'string' ? job.status : '',
+    conclusion: typeof job.conclusion === 'string' ? job.conclusion : null,
+    startedAt: typeof job.started_at === 'string' ? job.started_at : null,
+    completedAt: typeof job.completed_at === 'string' ? job.completed_at : null,
+    htmlUrl: typeof job.html_url === 'string' ? job.html_url : '',
+    steps,
+  };
+}
+
+function mapDeploymentStatus(value: unknown): DeploymentStatusInfo | null {
+  const status = asRecord(value);
+  if (!status) return null;
+  return {
+    id: finiteNumber(status.id, 0),
+    state: typeof status.state === 'string' ? status.state : '',
+    description: typeof status.description === 'string' ? status.description : '',
+    environmentUrl: typeof status.environment_url === 'string' ? status.environment_url : '',
+    createdAt: typeof status.created_at === 'string' ? status.created_at : '',
+    updatedAt: typeof status.updated_at === 'string' ? status.updated_at : '',
+  };
+}
+
+function latestDeploymentStatus(statuses: DeploymentStatusInfo[]): DeploymentStatusInfo | null {
+  let latest: DeploymentStatusInfo | null = null;
+  for (const status of statuses) {
+    if (
+      !latest ||
+      status.createdAt > latest.createdAt ||
+      (status.createdAt === latest.createdAt && status.id > latest.id)
+    ) {
+      latest = status;
+    }
+  }
+  return latest;
+}
+
+function mapPullRequest(value: unknown): PullRequestInfo | null {
+  const pull = asRecord(value);
+  if (!pull) return null;
+  const head = asRecord(pull.head) ?? {};
+  return {
+    number: finiteNumber(pull.number, 0),
+    title: typeof pull.title === 'string' ? pull.title : '',
+    state: typeof pull.state === 'string' ? pull.state : '',
+    branch: typeof head.ref === 'string' ? head.ref : '',
+    sha: typeof head.sha === 'string' ? head.sha : '',
+    htmlUrl: typeof pull.html_url === 'string' ? pull.html_url : '',
+    createdAt: typeof pull.created_at === 'string' ? pull.created_at : '',
+    updatedAt: typeof pull.updated_at === 'string' ? pull.updated_at : '',
+    draft: pull.draft === true,
+  };
+}
 
 /** Encode a repo path once, segment by segment: slashes stay literal. */
 function encodePath(path: string): string {
@@ -243,34 +529,46 @@ export class GitHubClient {
 
   /** Decoded UTF-8 file and its blob sha, or null when the file is absent. */
   async readText(path: string): Promise<RepoText | null> {
-    const data = await this.readContents(path);
-    if (!data) return null;
-    const entry = asRecord(data);
-    if (!entry || typeof entry.content !== 'string') {
-      throw new GitHubError(
-        'validation',
-        200,
-        'GitHub did not return inline content for ' + path + '; the file may be too large to read through the Contents API.'
-      );
-    }
-    return { text: decodeUtf8Base64(entry.content), sha: typeof entry.sha === 'string' ? entry.sha : '' };
+    return textFromContents(path, await this.readContents(path));
+  }
+
+  /** Decoded UTF-8 file at an explicit ref (branch, tag or commit), or null when absent. */
+  async readTextAt(path: string, ref: string): Promise<RepoText | null> {
+    return textFromContents(path, await this.readContentsAt(path, ref));
   }
 
   /** Raw base64 payload and size of a binary file, or null when it is absent. */
   async readBinary(path: string): Promise<RepoBlob | null> {
-    const data = await this.readContents(path);
-    if (!data) return null;
-    const entry = asRecord(data);
-    if (!entry || typeof entry.content !== 'string') {
+    return binaryFromContents(path, await this.readContents(path));
+  }
+
+  /** Raw base64 payload and size of a binary file at an explicit ref, or null when absent. */
+  async readBinaryAt(path: string, ref: string): Promise<RepoBlob | null> {
+    return binaryFromContents(path, await this.readContentsAt(path, ref));
+  }
+
+  /** Decoded UTF-8 text of a git blob by sha, or null when the blob is absent. */
+  async readBlobText(sha: string): Promise<string | null> {
+    const value = typeof sha === 'string' ? sha.trim() : '';
+    if (!value) {
+      throw new GitHubError('validation', 0, 'A blob sha is required.');
+    }
+    let data: any;
+    try {
+      data = await this.request('GET', this.repoUrl() + '/git/blobs/' + encodeURIComponent(value));
+    } catch (error) {
+      if (error instanceof GitHubError && error.kind === 'not_found') return null;
+      throw error;
+    }
+    const blob = asRecord(data);
+    if (!blob || typeof blob.content !== 'string') {
       throw new GitHubError(
         'validation',
         200,
-        'GitHub did not return inline content for ' + path + '; the file may be too large to read through the Contents API.'
+        this.scrub('GitHub did not return content for blob ' + value + '.')
       );
     }
-    const base64 = entry.content;
-    const size = typeof entry.size === 'number' ? entry.size : base64ToBytes(base64).length;
-    return { base64, sha: typeof entry.sha === 'string' ? entry.sha : '', size };
+    return decodeUtf8Base64(blob.content);
   }
 
   /** Current commit SHA of the configured branch. */
@@ -387,6 +685,50 @@ export class GitHubClient {
           'The branch changed on the server while saving. Reload the page and try again.'
         );
       }
+      if (error instanceof GitHubError && error.kind === 'network') {
+        // The response was lost after GitHub may have applied the ref update.
+        // Re-read the head instead of blindly retrying the PATCH.
+        let currentHead: string;
+        try {
+          currentHead = await this.resolveHead();
+        } catch (recheckError) {
+          throw new GitHubError(
+            'network',
+            0,
+            this.scrub(
+              'The commit outcome could not be confirmed: the save request failed and the branch head could not be re-read. Reload the page before retrying. ' +
+                errorMessage(recheckError)
+            ),
+            { commitOutcome: 'unknown' }
+          );
+        }
+        if (currentHead === commitSha) {
+          return {
+            commitSha,
+            commitUrl: this.commitUrl(commitSha),
+            treeSha,
+            files: written,
+            deleted: deletions.slice(),
+            reconciled: true,
+          };
+        }
+        if (currentHead === headSha) {
+          throw new GitHubError(
+            'network',
+            0,
+            this.scrub(
+              'The save request failed and the branch did not move: nothing was written and the operation can be retried. ' +
+                errorMessage(error)
+            ),
+            { commitOutcome: 'not_applied' }
+          );
+        }
+        throw new GitHubError(
+          'conflict',
+          409,
+          'The branch moved concurrently while saving, so this save is not confirmed. Reload the page and try again.'
+        );
+      }
       throw error;
     }
 
@@ -400,7 +742,7 @@ export class GitHubClient {
   }
 
   /** Recent commits on the branch, newest first (optionally for one path). */
-  async listCommits(options: { limit?: number; path?: string } = {}): Promise<CommitSummary[]> {
+  async listCommits(options: { limit?: number; path?: string; page?: number } = {}): Promise<CommitSummary[]> {
     const requested = Number.isFinite(options.limit) ? Math.floor(options.limit as number) : 10;
     const limit = Math.max(1, Math.min(30, requested));
     let url =
@@ -414,6 +756,8 @@ export class GitHubClient {
       assertRepoPath(path);
       url += '&path=' + encodeURIComponent(path);
     }
+    const page = typeof options.page === 'number' && Number.isFinite(options.page) ? Math.floor(options.page) : 1;
+    if (page > 1) url += '&page=' + String(page);
     const data = await this.request('GET', url);
     if (!Array.isArray(data)) return [];
     const commits: CommitSummary[] = [];
@@ -451,15 +795,397 @@ export class GitHubClient {
     return commits;
   }
 
+  /** Full details and changed files for one commit ref. */
+  async getCommitDetails(ref: string): Promise<CommitDetails> {
+    const value = requireRef(ref, 'A commit ref');
+    const data =
+      asRecord(await this.request('GET', this.repoUrl() + '/commits/' + encodeURIComponent(value))) ?? {};
+    const commit = asRecord(data.commit) ?? {};
+    const author = asRecord(commit.author) ?? {};
+    const committer = asRecord(commit.committer) ?? {};
+    const topAuthor = asRecord(data.author) ?? {};
+    const sha = typeof data.sha === 'string' ? data.sha : '';
+    const parents: string[] = [];
+    if (Array.isArray(data.parents)) {
+      for (const parent of data.parents) {
+        const record = asRecord(parent);
+        if (record && typeof record.sha === 'string' && record.sha !== '') parents.push(record.sha);
+      }
+    }
+    const files: CommitDetailFile[] = [];
+    if (Array.isArray(data.files)) {
+      for (const rawFile of data.files) {
+        const file = asRecord(rawFile);
+        if (!file) continue;
+        const mapped: CommitDetailFile = {
+          filename: typeof file.filename === 'string' ? file.filename : '',
+          status: normalizeCommitFileStatus(file.status),
+          additions: countField(file.additions),
+          deletions: countField(file.deletions),
+          changes: countField(file.changes),
+        };
+        if (typeof file.previous_filename === 'string' && file.previous_filename !== '') {
+          mapped.previousFilename = file.previous_filename;
+        }
+        if (typeof file.patch === 'string') mapped.patch = file.patch;
+        files.push(mapped);
+      }
+    }
+    return {
+      sha,
+      message: typeof commit.message === 'string' ? commit.message : '',
+      authorName: typeof author.name === 'string' ? author.name : '',
+      authorLogin: typeof topAuthor.login === 'string' ? topAuthor.login : '',
+      date:
+        typeof committer.date === 'string'
+          ? committer.date
+          : typeof author.date === 'string'
+            ? author.date
+            : '',
+      htmlUrl:
+        typeof data.html_url === 'string' ? data.html_url : sha ? this.commitUrl(sha) : '',
+      parents,
+      files,
+    };
+  }
+
+  /** Login and optional display name of the token's user. */
+  async getAuthenticatedUser(): Promise<{ login: string; name?: string }> {
+    const data = asRecord(await this.request('GET', this.baseUrl + '/user')) ?? {};
+    const user: { login: string; name?: string } = {
+      login: typeof data.login === 'string' ? data.login : '',
+    };
+    if (typeof data.name === 'string' && data.name !== '') user.name = data.name;
+    return user;
+  }
+
+  /* ---------------------------------------------------------------- actions */
+
+  async listWorkflows(): Promise<WorkflowInfo[]> {
+    const data = await this.request('GET', this.repoUrl() + '/actions/workflows');
+    const workflows: WorkflowInfo[] = [];
+    for (const item of responseItems(data, 'workflows')) {
+      const workflow = mapWorkflow(item);
+      if (workflow) workflows.push(workflow);
+    }
+    return workflows;
+  }
+
+  async listWorkflowRuns(
+    options: {
+      workflowId?: number | string;
+      branch?: string;
+      event?: string;
+      perPage?: number;
+      page?: number;
+    } = {}
+  ): Promise<WorkflowRunInfo[]> {
+    const workflowId = options.workflowId;
+    const hasWorkflowId =
+      (typeof workflowId === 'number' && Number.isFinite(workflowId)) ||
+      (typeof workflowId === 'string' && workflowId.trim() !== '');
+    let path = '/actions/runs';
+    if (hasWorkflowId) {
+      path = '/actions/workflows/' + encodeURIComponent(String(workflowId).trim()) + '/runs';
+    }
+    const params: string[] = [];
+    const branch = typeof options.branch === 'string' ? options.branch.trim() : '';
+    if (branch) params.push('branch=' + encodeURIComponent(branch));
+    const event = typeof options.event === 'string' ? options.event.trim() : '';
+    if (event) params.push('event=' + encodeURIComponent(event));
+    if (typeof options.perPage === 'number' && Number.isFinite(options.perPage)) {
+      const perPage = Math.max(1, Math.min(100, Math.floor(options.perPage)));
+      params.push('per_page=' + String(perPage));
+    }
+    if (typeof options.page === 'number' && Number.isFinite(options.page)) {
+      const page = Math.floor(options.page);
+      if (page > 1) params.push('page=' + String(page));
+    }
+    const url = this.repoUrl() + path + (params.length ? '?' + params.join('&') : '');
+    const data = await this.request('GET', url);
+    const runs: WorkflowRunInfo[] = [];
+    for (const item of responseItems(data, 'workflow_runs')) {
+      const run = mapWorkflowRun(item);
+      if (run) runs.push(run);
+    }
+    return runs;
+  }
+
+  async getWorkflowRun(runId: number | string): Promise<WorkflowRunInfo> {
+    const id = requireId(runId, 'A workflow run id');
+    const data = await this.request('GET', this.repoUrl() + '/actions/runs/' + encodeURIComponent(id));
+    const run = mapWorkflowRun(data);
+    if (!run) throw new GitHubError('validation', 200, 'GitHub did not return workflow run details.');
+    return run;
+  }
+
+  async listWorkflowRunJobs(runId: number | string): Promise<WorkflowJobInfo[]> {
+    const id = requireId(runId, 'A workflow run id');
+    const data = await this.request(
+      'GET',
+      this.repoUrl() + '/actions/runs/' + encodeURIComponent(id) + '/jobs'
+    );
+    const jobs: WorkflowJobInfo[] = [];
+    for (const item of responseItems(data, 'jobs')) {
+      const job = mapWorkflowJob(item);
+      if (job) jobs.push(job);
+    }
+    return jobs;
+  }
+
+  async dispatchWorkflow(
+    workflowId: number | string,
+    ref: string,
+    inputs?: Record<string, string>
+  ): Promise<void> {
+    const id = requireId(workflowId, 'A workflow id');
+    const targetRef = requireRef(ref);
+    const payload: { ref: string; inputs?: Record<string, string> } = { ref: targetRef };
+    if (inputs !== undefined) {
+      const record = asRecord(inputs);
+      if (!record) throw new GitHubError('validation', 0, 'Workflow inputs must be an object of strings.');
+      const normalized: Record<string, string> = {};
+      for (const [key, value] of Object.entries(record)) {
+        if (typeof value !== 'string') {
+          throw new GitHubError('validation', 0, 'Workflow input ' + key + ' must be a string.');
+        }
+        normalized[key] = value;
+      }
+      payload.inputs = normalized;
+    }
+    await this.request(
+      'POST',
+      this.repoUrl() + '/actions/workflows/' + encodeURIComponent(id) + '/dispatches',
+      payload
+    );
+  }
+
+  async rerunWorkflow(runId: number | string): Promise<void> {
+    const id = requireId(runId, 'A workflow run id');
+    await this.request('POST', this.repoUrl() + '/actions/runs/' + encodeURIComponent(id) + '/rerun');
+  }
+
+  async cancelWorkflowRun(runId: number | string): Promise<void> {
+    const id = requireId(runId, 'A workflow run id');
+    await this.request('POST', this.repoUrl() + '/actions/runs/' + encodeURIComponent(id) + '/cancel');
+  }
+
+  /* ------------------------------------------------- deployments & pages */
+
+  async listDeployments(options: { environment?: string; perPage?: number } = {}): Promise<DeploymentInfo[]> {
+    const requested =
+      typeof options.perPage === 'number' && Number.isFinite(options.perPage) ? Math.floor(options.perPage) : 10;
+    const perPage = Math.max(1, Math.min(30, requested));
+    let url = this.repoUrl() + '/deployments?per_page=' + String(perPage);
+    const environment = typeof options.environment === 'string' ? options.environment.trim() : '';
+    if (environment) url += '&environment=' + encodeURIComponent(environment);
+    const data = await this.request('GET', url);
+    if (!Array.isArray(data)) return [];
+    const deployments: DeploymentInfo[] = [];
+    for (const item of data) {
+      const deployment = asRecord(item);
+      if (!deployment) continue;
+      const id =
+        typeof deployment.id === 'number' && Number.isFinite(deployment.id) ? deployment.id : null;
+      if (id === null) continue;
+      const creator = asRecord(deployment.creator) ?? {};
+      const payload = asRecord(deployment.payload) ?? {};
+      let statuses: DeploymentStatusInfo[] = [];
+      try {
+        statuses = await this.listDeploymentStatuses(id);
+      } catch {
+        statuses = [];
+      }
+      const latest = latestDeploymentStatus(statuses);
+      deployments.push({
+        id,
+        environment: typeof deployment.environment === 'string' ? deployment.environment : '',
+        ref: typeof deployment.ref === 'string' ? deployment.ref : '',
+        sha: typeof deployment.sha === 'string' ? deployment.sha : '',
+        creator: typeof creator.login === 'string' ? creator.login : '',
+        createdAt: typeof deployment.created_at === 'string' ? deployment.created_at : '',
+        updatedAt: typeof deployment.updated_at === 'string' ? deployment.updated_at : '',
+        description:
+          typeof deployment.description === 'string'
+            ? deployment.description
+            : typeof payload.description === 'string'
+              ? payload.description
+              : '',
+        latestState: latest ? latest.state : '',
+        latestDescription: latest ? latest.description : '',
+        environmentUrl: latest ? latest.environmentUrl : '',
+        statuses,
+      });
+    }
+    return deployments;
+  }
+
+  async listDeploymentStatuses(id: number | string): Promise<DeploymentStatusInfo[]> {
+    const value = requireId(id, 'A deployment id');
+    const data = await this.request(
+      'GET',
+      this.repoUrl() + '/deployments/' + encodeURIComponent(value) + '/statuses?per_page=10'
+    );
+    if (!Array.isArray(data)) return [];
+    const statuses: DeploymentStatusInfo[] = [];
+    for (const item of data) {
+      const status = mapDeploymentStatus(item);
+      if (status) statuses.push(status);
+    }
+    return statuses;
+  }
+
+  async getPagesInfo(): Promise<PagesInfo | null> {
+    let data: unknown;
+    try {
+      data = await this.request('GET', this.repoUrl() + '/pages');
+    } catch (error) {
+      if (error instanceof GitHubError && error.kind === 'not_found') return null;
+      throw error;
+    }
+    const pages = asRecord(data) ?? {};
+    const info: PagesInfo = {};
+    if (typeof pages.html_url === 'string') info.htmlUrl = pages.html_url;
+    if (typeof pages.status === 'string') info.status = pages.status;
+    if (typeof pages.cname === 'string') info.cname = pages.cname;
+    if (typeof pages.build_type === 'string') info.buildType = pages.build_type;
+    const source = asRecord(pages.source) ?? {};
+    if (typeof source.branch === 'string') info.sourceBranch = source.branch;
+    if (typeof source.path === 'string') info.sourcePath = source.path;
+    return info;
+  }
+
+  async getLatestPagesBuild(): Promise<PagesBuildInfo | null> {
+    let data: unknown;
+    try {
+      data = await this.request('GET', this.repoUrl() + '/pages/builds/latest');
+    } catch (error) {
+      if (error instanceof GitHubError && error.kind === 'not_found') return null;
+      throw error;
+    }
+    const build = asRecord(data) ?? {};
+    const errorInfo = asRecord(build.error) ?? {};
+    const info: PagesBuildInfo = {
+      status: typeof build.status === 'string' ? build.status : '',
+      errorMessage: typeof errorInfo.message === 'string' ? errorInfo.message : '',
+      commit: typeof build.commit === 'string' ? build.commit : '',
+      createdAt: typeof build.created_at === 'string' ? build.created_at : '',
+      updatedAt: typeof build.updated_at === 'string' ? build.updated_at : '',
+      duration: typeof build.duration === 'number' && Number.isFinite(build.duration) ? build.duration : 0,
+    };
+    if (typeof build.url === 'string' && build.url !== '') info.url = build.url;
+    return info;
+  }
+
+  /* ------------------------------------------------ pulls & branches */
+
+  async listPullRequests(
+    options: { state?: 'open' | 'closed' | 'all'; perPage?: number; page?: number } = {}
+  ): Promise<PullRequestInfo[]> {
+    const params: string[] = [];
+    if (options.state !== undefined) {
+      if (options.state !== 'open' && options.state !== 'closed' && options.state !== 'all') {
+        throw new GitHubError('validation', 0, 'Pull request state must be open, closed or all.');
+      }
+      params.push('state=' + options.state);
+    }
+    if (typeof options.perPage === 'number' && Number.isFinite(options.perPage)) {
+      const perPage = Math.max(1, Math.min(100, Math.floor(options.perPage)));
+      params.push('per_page=' + String(perPage));
+    }
+    if (typeof options.page === 'number' && Number.isFinite(options.page)) {
+      const page = Math.floor(options.page);
+      if (page > 1) params.push('page=' + String(page));
+    }
+    const url = this.repoUrl() + '/pulls' + (params.length ? '?' + params.join('&') : '');
+    const data = await this.request('GET', url);
+    if (!Array.isArray(data)) return [];
+    const pulls: PullRequestInfo[] = [];
+    for (const item of data) {
+      const pull = mapPullRequest(item);
+      if (pull) pulls.push(pull);
+    }
+    return pulls;
+  }
+
+  async createPullRequest(request: {
+    title: string;
+    head: string;
+    base?: string;
+    body?: string;
+    draft?: boolean;
+  }): Promise<PullRequestInfo> {
+    const title = typeof request.title === 'string' ? request.title.trim() : '';
+    if (!title) throw new GitHubError('validation', 0, 'A pull request title is required.');
+    if (typeof request.head !== 'string' || request.head.trim() === '') {
+      throw new GitHubError('validation', 0, 'A pull request head branch is required.');
+    }
+    const head = request.head.trim();
+    if (CONTROL_CHARS.test(head)) {
+      throw new GitHubError('validation', 0, 'A pull request head branch may not contain control characters.');
+    }
+    let base = this.branch;
+    if (request.base !== undefined) {
+      if (typeof request.base !== 'string' || request.base.trim() === '') {
+        throw new GitHubError('validation', 0, 'A pull request base branch is invalid.');
+      }
+      base = request.base.trim();
+      if (CONTROL_CHARS.test(base)) {
+        throw new GitHubError('validation', 0, 'A pull request base branch may not contain control characters.');
+      }
+    }
+    const payload: { title: string; head: string; base: string; body?: string; draft?: boolean } = {
+      title,
+      head,
+      base,
+    };
+    if (request.body !== undefined) {
+      if (typeof request.body !== 'string') {
+        throw new GitHubError('validation', 0, 'A pull request body must be a string.');
+      }
+      payload.body = request.body;
+    }
+    if (request.draft !== undefined) {
+      if (typeof request.draft !== 'boolean') {
+        throw new GitHubError('validation', 0, 'A pull request draft flag must be a boolean.');
+      }
+      payload.draft = request.draft;
+    }
+    const data = await this.request('POST', this.repoUrl() + '/pulls', payload);
+    const pull = mapPullRequest(data);
+    if (!pull) throw new GitHubError('validation', 200, 'GitHub did not return pull request details.');
+    return pull;
+  }
+
+  async createBranchRef(branchName: string, sha: string): Promise<{ ref: string; sha: string }> {
+    const name = assertBranchName(branchName);
+    if (typeof sha !== 'string' || sha.trim() === '') {
+      throw new GitHubError('validation', 0, 'A commit sha is required to create a branch.');
+    }
+    const commitSha = sha.trim();
+    if (CONTROL_CHARS.test(commitSha) || /\s/.test(commitSha)) {
+      throw new GitHubError('validation', 0, 'A commit sha may not contain whitespace or control characters.');
+    }
+    const data = await this.request('POST', this.repoUrl() + '/git/refs', {
+      ref: 'refs/heads/' + name,
+      sha: commitSha,
+    });
+    const record = asRecord(data) ?? {};
+    const ref =
+      typeof record.ref === 'string' && record.ref !== '' ? record.ref : 'refs/heads/' + name;
+    const resultSha = this.requireSha(record.object ?? record, 'the new branch ref');
+    return { ref, sha: resultSha };
+  }
+
   /* ------------------------------------------------------------ internals */
 
   repoUrl(): string {
     return this.baseUrl + '/repos/' + encodePath(this.repo);
   }
 
-  contentsUrl(path: string): string {
+  contentsUrl(path: string, ref: string = this.branch): string {
     const encoded = encodePath(path);
-    return this.repoUrl() + '/contents' + (encoded ? '/' + encoded : '') + '?ref=' + encodeURIComponent(this.branch);
+    return this.repoUrl() + '/contents' + (encoded ? '/' + encoded : '') + '?ref=' + encodeURIComponent(ref);
   }
 
   commitUrl(sha: string): string {
@@ -511,9 +1237,27 @@ export class GitHubClient {
     }
   }
 
+  /** GET a Contents API entry at an explicit ref, or null when the path does not exist. */
+  async readContentsAt(path: string, ref: string): Promise<any | null> {
+    const targetRef = requireRef(ref);
+    try {
+      return await this.request('GET', this.contentsUrl(path, targetRef));
+    } catch (error) {
+      if (error instanceof GitHubError && error.kind === 'not_found') return null;
+      throw error;
+    }
+  }
+
   /** Blob sha for a path, or null when it does not exist. */
   async remoteSha(path: string): Promise<string | null> {
     const data = await this.readContents(path);
+    const entry = asRecord(data);
+    return entry && typeof entry.sha === 'string' ? entry.sha : null;
+  }
+
+  /** Blob sha for a path at an explicit ref, or null when it does not exist. */
+  async remoteShaAt(path: string, ref: string): Promise<string | null> {
+    const data = await this.readContentsAt(path, ref);
     const entry = asRecord(data);
     return entry && typeof entry.sha === 'string' ? entry.sha : null;
   }
