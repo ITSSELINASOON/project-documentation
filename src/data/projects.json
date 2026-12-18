@@ -3,8 +3,8 @@
     "slug": "voxelworld",
     "name": "Voxel World",
     "description": "A chunked voxel data layer for Roblox written in Luau: store, edit, query, raycast, mesh and export block worlds.",
-    "accent": "#bfe97e",
-    "accentLight": "#3d6a12",
+    "accent": "#a8c0e8",
+    "accentLight": "#3f5f8a",
     "order": 1
   }
 ]

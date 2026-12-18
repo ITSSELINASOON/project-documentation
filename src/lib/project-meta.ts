@@ -4,8 +4,8 @@
  * apply the same rule and both can be unit-tested in Node.
  */
 
-export const FALLBACK_ACCENT = '#bfe97e';
-export const FALLBACK_ACCENT_LIGHT = '#3d6a12';
+export const FALLBACK_ACCENT = '#a8c0e8';
+export const FALLBACK_ACCENT_LIGHT = '#3f5f8a';
 
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 

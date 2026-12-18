@@ -4424,7 +4424,7 @@ function openProjectDialog(project: ProjectMeta | null): void {
       if (isNew && state.projects.some((item) => item.slug === slug)) {
         return showError('A project with that slug already exists.');
       }
-      if (!accent || !accentLight) return showError('Accents must be plain six-digit hex values, like #bfe97e.');
+      if (!accent || !accentLight) return showError('Accents must be plain six-digit hex values, like #a8c0e8.');
       if (!Number.isInteger(order) || order < 0 || order > 9999) {
         return showError('Order must be a whole number between 0 and 9999.');
       }

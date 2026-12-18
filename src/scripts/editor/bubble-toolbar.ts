@@ -21,9 +21,9 @@ export interface BubbleToolbarController {
 
 const COLOURS: Array<[string, string]> = [
   ['', 'Default colour'],
-  [tokenColor('--vw-accent', '#bfe97e'), 'Accent'],
-  [tokenColor('--vw-ink', '#edf0e8'), 'Ink'],
-  [tokenColor('--vw-ink-2', '#a7b1a2'), 'Muted'],
+  [tokenColor('--vw-accent', '#a8c0e8'), 'Accent'],
+  [tokenColor('--vw-ink', '#e8eaf0'), 'Ink'],
+  [tokenColor('--vw-ink-2', '#b6bccb'), 'Muted'],
   ['#e0746c', 'Signal red'],
   ['#d8a94a', 'Amber'],
   ['#7aa2f7', 'Blue'],

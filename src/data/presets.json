@@ -1,4 +1,5 @@
 [
+  { "id": "mist", "name": "Mist", "dark": "#a8c0e8", "light": "#3f5f8a" },
   { "id": "lime", "name": "Lime", "dark": "#bfe97e", "light": "#3d6a12" },
   { "id": "moss", "name": "Moss", "dark": "#a6cf8e", "light": "#3f6b34" },
   { "id": "ember", "name": "Ember", "dark": "#f0a883", "light": "#a04a24" },

@@ -539,12 +539,12 @@ test('previewStyles differs per theme and carries the palette', () => {
   const dark = previewStyles('dark');
   const light = previewStyles('light');
   assert.notEqual(dark, light);
-  assert.ok(dark.includes('#bfe97e'));
-  assert.ok(dark.includes('#0b0e0c'));
-  assert.ok(dark.includes('#11150f'));
-  assert.ok(dark.includes('#edf0e8'));
-  assert.ok(dark.includes('#a7b1a2'));
-  assert.ok(light.includes('#3d6a12'));
+  assert.ok(dark.includes('#a8c0e8'));
+  assert.ok(dark.includes('#1c1e24'));
+  assert.ok(dark.includes('#23262e'));
+  assert.ok(dark.includes('#e8eaf0'));
+  assert.ok(dark.includes('#b6bccb'));
+  assert.ok(light.includes('#3f5f8a'));
   assert.ok(light.includes('#fbfaf4'));
   assert.ok(light.includes('#f5f4ea'));
   assert.ok(light.includes('#131711'));

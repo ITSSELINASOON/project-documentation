@@ -100,7 +100,7 @@ test('dashboard totals, project summaries and health checks come from the page s
   assert.equal(alpha.words, 16);
   assert.equal(alpha.warnings, 1);
   assert.equal(alpha.errors, 1);
-  assert.equal(beta.accent, '#bfe97e');
+  assert.equal(beta.accent, '#a8c0e8');
   assert.equal(beta.pages, 1);
   assert.equal(beta.errors, 1);
   assert.equal(beta.warnings, 0);

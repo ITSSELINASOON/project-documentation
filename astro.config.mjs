@@ -159,7 +159,7 @@ export default defineConfig({
           attrs: { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: true },
         },
         { tag: 'link', attrs: { rel: 'stylesheet', href: FONTS } },
-        { tag: 'meta', attrs: { name: 'theme-color', content: '#0b0e0c' } },
+        { tag: 'meta', attrs: { name: 'theme-color', content: '#1c1e24' } },
       ],
     }),
     // Registered after Starlight so its build hook runs after Starlight's sitemap.

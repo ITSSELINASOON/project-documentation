@@ -141,11 +141,11 @@ nav.sidebar .caret {
 }
 
 :root[data-theme='dark'] .sl-markdown-content :where(p, li, td) code {
-  color: #d7efb8;
+  color: #d7e2f5;
 }
 
 :root[data-theme='light'] .sl-markdown-content :where(p, li, td) code {
-  color: #2f5410;
+  color: #2f4c73;
 }
 
 .sl-markdown-content table {
